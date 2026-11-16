@@ -39,7 +39,9 @@ always be made again from them.
   gyldan-catalog, and every operating-system call is gyldan-files'. A journal
   is made with gyldan-journal's creation through the catalogue (JRN-16
   there). So everything it does with journals and with the catalogue runs on
-  a folder in memory.
+  a folder in memory. It supplies each catalogue instance with the journal,
+  segment and root header readers from gyldan-journal and gyldan-mapped
+  (CAT-23); it does not interpret those private formats itself.
 - **SHR-4.** The segment space is a collaborator that a test replaces. In
   production it is the segment files of gyldan-mapped. In a test it can be a
   segment space in ordinary memory, so that opening, recovery and rebuilding
@@ -47,7 +49,9 @@ always be made again from them.
   segment space is SHR-6.
 - **SHR-5.** On a segment space in ordinary memory, a rebuild is made in a
   new space, which takes the place of the old one only when it is complete.
-  A rebuild that fails leaves the old space as it was. A power loss is
+  A rebuild that fails preserves the old space's payload and published
+  generation; its availability remains governed by SHR-102, so preserving
+  those bytes does not expose an incomplete or untrusted state. A power loss is
   simulated there by keeping only the durable bytes of each journal and
   giving the database either an empty space or the old space under another
   boot identity.
@@ -56,7 +60,8 @@ always be made again from them.
   besides that whether the space is to be trusted (SHR-43), recording the
   current boot (SHR-34), the replaced mark (SHR-43, SHR-53), checking a
   segment against its seal (SHR-47, SHR-48), the number a seal holds
-  (SHR-47) and looking for seals another process wrote (SHR-96). The
+  (SHR-47), refreshing logical and durable seal state (SHR-96), and observing
+  and publishing rebuild availability (SHR-102). The
   segment files of gyldan-mapped meet it. For its tests gyldan-shared has a
   segment space of its own that meets it in ordinary memory: its segments
   are heap segments, and its boot record, its replaced mark and what its
@@ -69,6 +74,23 @@ always be made again from them.
   system reaches the caller as the I/O error of gyldan-files under such a
   name, with the operation that failed, the system's error code and the name
   of the file or folder (FILES-8 there).
+
+  A first-demand segment attachment may allocate resources, map a file and
+  fail, in checked and unchecked pointer access alike (GEN-22, GEN-23 and
+  GEN-29; MAP-15 and MAP-71). Its I/O failure propagates through this same
+  storage boundary to the caller, including the Python wrapper, preserving
+  operation and cause. It is not translated into a missing value, an empty
+  result, a successful commit or a rollback. Once mapping and all required
+  first-use validation are complete, access keeps generations' fast-path
+  guarantees. A physical mapping alone does not establish that state: the
+  provider performs any required body-checksum validation before exposing
+  its body pointer (MAP-41). Checksum damage retains MAP-70's named failure,
+  distinct from MAP-71's I/O error, in checked and unchecked access alike.
+  A handle's initial load maps its existing
+  segments as SHR-65 requires; demand attachment covers later growth seen by
+  a session already open. A read or read-only mapping failure alone does not make the
+  session stale under SHR-100; failures during commit follow its separate
+  rules.
 - **SHR-8.** The journals are the authority. Nothing in a working copy is
   believed against its journal, and no journal is ever changed to agree with
   a working copy. With every file of a working copy removed, the next open
@@ -87,16 +109,49 @@ always be made again from them.
 
 - **SHR-10.** A database is created at a place the caller names and opened
   from it. Its files are in the folder named `.gyldan` there (CAT-36 of
-  gyldan-catalog). That folder may hold several databases; opening names the
-  one wanted unless there is only one.
-- **SHR-11.** Opening asks the catalogue for the database's files. A journal
-  that is missing or damaged refuses, by name, the use of its own unit and of
-  every unit that reads through it. It does not refuse a unit that does not
+  gyldan-catalog). That folder may hold several databases. A database's
+  symbolic name is the filename stem of its root handle's journal. An open
+  given only the directory selects its sole database, refuses if there is
+  none, and requires an explicit root-journal filename or stem if there are
+  several; it never chooses an arbitrary first database. Selection counts
+  root-handle journals, not every unit's journal or mapped root file. The
+  catalogue identifies the root-handle role from the common header. Two root
+  journals claiming the same database are a conflict, not two databases to
+  choose between. Selection by database UUID may also be offered.
+- **SHR-98.** Creating a database takes its symbolic stem and gives it to
+  the catalogue. Every newly created related file carries that same stem,
+  including files made later for child units or during a rebuild. The
+  catalogue supplies distinguishing suffixes and type extensions; shared
+  neither constructs them nor interprets a filename as proof of membership.
+  The headers and UUID relationships remain authoritative. The complete
+  filename grammar is not fixed here. Listing reports the symbolic stem,
+  root-journal filename and stored database UUID so a caller can select one.
+- **SHR-11.** Every database open first asks the catalogue to scan all files
+  in the database directory and build an inventory from their header
+  metadata. This applies to directory-only opening and to an explicit stem,
+  root-journal filename or database UUID. The inventory identifies each
+  recognised file's UUID, database and owning unit/handle, and reports the
+  catalogue's problems. Temporary names, unrelated files, damaged headers,
+  I/O failures and files changed during the scan follow the catalogue's
+  existing rules. A journal that is missing or damaged refuses, by name,
+  the use of its own unit and of every unit that reads through it. It does
+  not refuse a unit that does not
   depend on it (SHR-61). A missing or damaged segment file is not a reason to
   refuse; see SHR-40.
 - **SHR-12.** A database can be opened to read and write, or to read only.
-- **SHR-13.** When the working copy is to be trusted, opening costs time that
-  does not grow with the size of the database or the length of its history.
+- **SHR-13.** Opening always pays for the directory inventory of SHR-11,
+  even when the selected database and its working copy are already known
+  and trusted. That work grows with directory entries and the header
+  metadata read. A supplied selector, a cached inventory, a locator or a
+  manifest does not replace the scan. After it, known files may be looked
+  up directly in the inventory. The scan reads common headers and the
+  bounded kind-header metadata interpreted by their owners (CAT-23); the
+  inventory reads no journal records or segment bodies. Journal
+  validation, recovery, replay and required segment-content checks keep
+  their separate rules and costs. Loading a handle additionally maps all
+  existing segments of its selected active working set (SHR-65); this is
+  separate from the database-wide header inventory and does not require a
+  blanket body checksum audit or journal replay.
 - **SHR-14.** Creating a database, interrupted at any instant, leaves either
   nothing that is listed as a database or a database that opens empty. The
   journal exists and is durable before any other file of the database is
@@ -130,6 +185,11 @@ always be made again from them.
   gyldan-generations (GEN-102 and GEN-103 there); gyldan-shared adds no
   limit of its own. A read-only open makes no segment, and a size given to
   it means nothing.
+  In the first build every segment of a unit uses that unit's fixed
+  configured size. An allocation too large to fit is refused by generations
+  before it changes allocator state or creates a segment file; shared does
+  not request a dedicated larger segment. Oversized-object support is
+  deferred, as recorded in [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
 
 ### One writer
 
@@ -164,7 +224,9 @@ always be made again from them.
   SHR-22 afresh.
 - **SHR-27.** An open to read and write does not fail because a writer in
   another process holds the unit's lock. When the working copy is to be
-  trusted it succeeds and gives the state last published. Anything the
+  trusted and ready it succeeds and gives the state last published. A
+  rebuild is different: SHR-28 and SHR-102 require refusal while its
+  affected state is unavailable. Anything the
   journal holds beyond that state is applied when this open first takes the
   lock (SHR-22, SHR-23).
 - **SHR-28.** A rebuild replaces a unit's working copy only while it holds
@@ -175,10 +237,12 @@ always be made again from them.
   open that needs a rebuild while another such open exists is refused in the
   same way, and with no other such open the next open rebuilds. For this,
   every open to read and write holds the lock of the database's opens
-  (CAT-67 of gyldan-catalog) shared for as long as it is open (FILES-39 of
-  gyldan-files), a rebuild takes that lock alone, and an open that took it
-  alone makes it shared (FILES-72). Whether this second part stands is open
-  decision 2.
+  (CAT-67 of gyldan-catalog) shared while it retains writing capability
+  (FILES-39 of gyldan-files), a rebuild takes that lock alone, and an open
+  that took it alone makes it shared only after complete publication
+  (FILES-72). This exclusion includes healthy idle writable opens. A stale
+  session releases that capability as SHR-100 requires. No additional
+  database-global writer lock is introduced.
 - **SHR-29.** A unit's writer's lock is taken once, by gyldan-shared: the
   lock of gyldan-files, on the lock file gyldan-catalog names for the unit
   (CAT-61 there). That one held lock serves everything that writes the unit.
@@ -187,9 +251,14 @@ always be made again from them.
   writes under it as a lock its caller already holds. Nothing beneath takes
   a second lock for the unit.
 - **SHR-96.** Each time it takes a unit's writer's lock, and before it
-  writes, gyldan-shared asks the unit's segment space to look for the seals
-  of the segments it has mapped for writing (MAP-86 of gyldan-mapped), so
-  that it keeps no writable mapping of a segment another process sealed.
+  writes, gyldan-shared gives the unit's segment space the current ready
+  publication's allocation mark and asks it to refresh seal state (MAP-86
+  of gyldan-mapped). A segment below that published allocation frontier is
+  logically sealed even when its durable seal is still pending or invalid;
+  it must not remain mapped for writing or be reused. The provider reads
+  mutable seal metadata through the file handle and separately validates
+  durable seal state. Neither the frontier nor filesystem read-only
+  protection proves the body checksum or a durable seal.
 
 ### Durability
 
@@ -200,9 +269,66 @@ always be made again from them.
   making of the root, the making of a child and the closing of a handle.
 - **SHR-32.** If the outcome of a commit is not known, the storage refuses
   further changes, in every unit and not only in the one the commit was made
-  in, and the next open settles it from the journal. The outcome is learned
-  by reading the journal (JRN-45 of gyldan-journal), never by asking a
-  writer.
+  in, and becomes stale under SHR-100. The error carries the UUID of the
+  handle whose journal records the attempt and the UUID of that transaction,
+  as gyldan-core defines. The caller reopens the same database location and
+  asks for that attempt's outcome through SHR-99. Ordinary opening performs its required recovery;
+  it does not promise that every attempt's outcome can be established.
+  Outcome evidence comes from the journal's reader (JRN-45), never from
+  asking a writer.
+- **SHR-100.** A commit that fails with an I/O error, or whose outcome is
+  unknown, leaves the existing storage session and its handles stale. They
+  retain the backing state needed to read existing objects and views under
+  gyldan-core's retention contract (CORE-143). Such reads do not establish
+  that pending edits were published or durable, and do not promise a current
+  view of the reopened database. Readability is not limited to values already
+  cached by a wrapper.
+
+  Through that stale session or any of its handles, opening another handle,
+  starting a transaction or making a change is refused with gyldan-core's
+  state error and the named reason `stale_after_io_failure`. A fresh open
+  produces a separate usable session after its normal validation and
+  recovery; it never revives the old session, handles or objects. Retaining
+  stale views does not change the rules for an explicit close.
+
+  Once journal failure cleanup and writable-lease obligations are complete,
+  the stale session releases its writer locks and its shared database-open
+  lock. It retains only the ownership required by its read views and
+  mappings. It is permanently nonwriting for SHR-28: keeping old objects
+  readable must not prevent a fresh session from recovering or rebuilding.
+  Those reads use retained snapshots rather than resolving a new root or
+  publication; rebuilding the live files does not revoke their retained
+  state. The stale session never repairs or reactivates itself.
+
+  This transition applies to commit I/O failure and unknown commit outcome.
+  A non-I/O refusal whose outcome is known follows the ordinary transaction
+  and rollback rules. An unrelated read I/O error keeps its normal reporting
+  and does not by itself make the session stale.
+- **SHR-99.** An opened storage implements gyldan-core's read-only
+  `transaction_outcome(handle, transaction)` lookup (CORE-140 through
+  CORE-142). It selects that handle's journal in the opened database
+  instance, then asks about the transaction UUID. The result is committed,
+  known not committed, or unknown. A committed numbered change includes its
+  handle-local change number; a committed lifecycle operation without a
+  change number has none. Other results have no change number.
+
+  Known not committed requires sufficient evidence. A partial read, a
+  damaged or unavailable history, a transaction absent from the reader's
+  span, or a still-live unfinished transaction must not be reported as
+  known not committed. The lookup may read the whole handle's journal;
+  there is no bounded-time promise. It writes, replays and retries nothing.
+  An explicit lookup may read journal records after a read-only open; the
+  open itself reads journal headers for the inventory, but no records
+  (SHR-56).
+
+  Matching stored UUIDs in another copied folder do not resolve the attempt
+  in this database instance. The caller must reopen the same location where
+  it made the attempt. A retry is a fresh transaction with a new UUID. It can
+  receive the same local change number only if the original is confirmed
+  not committed and no intervening numbered change on that handle consumed
+  the number (CORE-142). A no-change transaction or unnumbered lifecycle
+  operation consumes none. The lookup neither reserves a number nor starts
+  that retry.
 - **SHR-33.** Before the first commit after a create or an open returns, the
   names of the journals it writes, of the database's folder and of every
   folder the create made are durable. That includes a name that an earlier
@@ -220,7 +346,8 @@ always be made again from them.
   write that takes the unit's lock either is refused by name (SHR-80 to
   SHR-83) or gives exactly the changes the journal holds as committed: every
   one of them, and nothing else. An open that does not take the lock (SHR-27,
-  SHR-56) gives the state last published.
+  SHR-56) gives the state last published only when the required units are
+  ready; it never exposes an affected rebuilding state (SHR-102).
 - **SHR-41.** A writer killed at any instant leaves a database that opens to
   that state.
 - **SHR-42.** If the working copy is sound and only behind, the missing
@@ -230,17 +357,45 @@ always be made again from them.
   the old files and put in place only when complete, and the old files are
   marked as replaced first. A rebuild never removes, renames or replaces a
   lock file (CAT-66 of gyldan-catalog).
+- **SHR-102.** Before rebuilding an affected unit's state, shared makes
+  that state observably unavailable through the segment space's control
+  metadata. A replacement candidate remains unavailable throughout replay,
+  including intermediate internal publications. Normal/live reads, new
+  handle opens and transaction starts that require an unavailable unit
+  refuse by name as `rebuilding`; they never use a partial replay result
+  or an intermediate candidate change number. If no valid control exists,
+  the existing missing/damaged/not-trusted refusal applies.
+
+  Availability is checked around capture of the required units' publication
+  and incarnation state, and again after a writer lock is taken. Read-only
+  callers inspect it without locks or writes. A read that captured a ready,
+  immutable view before rebuilding began can finish that view; later live
+  captures refuse. This adds no reader tracking or cancellation.
+
+  The candidate becomes ready only after replay and validation finish, its
+  final handle-local change number is established, and the complete state
+  is atomically published. A failed or interrupted rebuild leaves it
+  unavailable for normal use. A later writable opener can rebuild again.
+  Retained stale snapshots of SHR-100 remain readable as their captured
+  known state, not as the current rebuilding state. Unaffected units remain
+  independent; an operation that needs a rebuilding ancestor is affected
+  too. The database-open exclusion of SHR-28 still applies as written.
 - **SHR-44.** A rebuild interrupted at any instant leaves a database that
   still opens, by rebuilding again.
 - **SHR-45.** A working copy made by replaying the journal, at the same
-  configured segment size, is byte for byte the one that committing the same
-  changes made.
+  configured segment size, has the same logical segment capacities and is
+  byte for byte the same through each segment's used extent, including its
+  required padding. First-build segment files keep their full configured
+  physical capacity, including after sealing.
 - **SHR-46.** Opening says, for each unit it opens, which of these it did:
   opened as found, brought up to date, or rebuilt. An open that did not take
   the lock says instead that it opened what was last published, without
-  looking at the journal.
+  reading journal records. Its directory inventory still reads journal
+  header metadata (SHR-11).
 - **SHR-47.** After a restart of the system, a unit's sealed segments are
   kept, each trusted by its seal, and only what follows them is made again.
+  Filesystem read-only protection does not replace seal validation or the
+  required content check; it is an additional guard, not a validation cache.
   Each seal records the number of the published transaction that sealed its
   segment; gyldan-generations gives that number with the request to seal and
   the segment space records it. The rebuild of what follows the sealed
@@ -248,11 +403,18 @@ always be made again from them.
   unit's unsealed segments are made again from the unit's journal from there
   on. What that transaction itself allocated in the segments it sealed is
   already there, and the rebuild does not write it again (GEN-92 and GEN-96
-  of gyldan-generations). So the cost of a restart is bounded, for each
-  unit, by what its journal holds since its newest seal.
-- **SHR-48.** A sealed segment found damaged is made again alone, at the size
-  it had, and comes out byte for byte as it was (SHR-45), since later
-  segments point into it.
+  of gyldan-generations). The replay work of a restart is bounded, for each
+  unit, by what its journal holds since its newest seal; the directory
+  inventory of SHR-11 has its separate cost.
+- **SHR-48.** A sealed segment found damaged is made again alone, at its
+  original logical capacity, and its used contents come out byte for byte
+  as they were (SHR-45), since later segments point into it. The repaired
+  file has its full configured physical capacity; a shorter sealed-file
+  representation is not supported in the first build.
+- **SHR-103.** **Deferred.** Sealed-segment EOF truncation is outside the first
+  build. Segment files retain their full physical capacity after sealing;
+  no trim scheduling or mapping-exclusion mechanism is required here. Future
+  work is recorded in [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
 - **SHR-49.** Before a working copy is brought up to date or rebuilt from a
   journal, everything read from that journal is made durable: a commit whose
   writer died before its sync can be in the file and not on the device. If
@@ -275,24 +437,29 @@ always be made again from them.
 - **SHR-50.** A process that only reads takes no lock, writes nothing shared
   and never makes a writer or a rebuild wait or fail.
 - **SHR-51.** A reader sees a change as soon as it is published. So does an
-  open to read and write, in its reads outside a transaction.
+  open to read and write, in its reads outside a transaction. Retained stale
+  views under SHR-100 keep their captured state instead. Normal/live
+  capture refuses while any required unit is rebuilding (SHR-102).
 - **SHR-52.** Each read sees one published state of each unit it reads
   through, from the handle's unit to the root's. A transaction, a query and a
   handle fixed at a change take those states when they start. A handle fixed
   at a change sees them for as long as it is held, whatever is published
-  meanwhile.
+  meanwhile. Stale-session reads under SHR-100 use the captured base and
+  pending delta of CORE-143, without treating pending values as published.
 - **SHR-53.** A reader whose files have been replaced by a rebuild is told so,
   by name, and opens the database again. It is never left reading the old
-  files as if they were current.
+  files as if they were current. This does not revoke the retained stale
+  snapshots of SHR-100, which do not claim to be current.
 - **SHR-54.** A reader that ends, however it ends, leaves nothing behind that
   a writer has to clean up.
 - **SHR-55.** A read-only open never rebuilds a working copy and never brings
   one up to date. If the working copy is missing, damaged or not to be
   trusted, the open is refused by a name of its own. It succeeds once an open
   to read and write has made the working copy again.
-- **SHR-56.** A read-only open reads no journal. It gives the state last
-  published, which may lack a change that a writer made durable and did not
-  publish. That change appears to readers when the next writer, or the next
+- **SHR-56.** A read-only open reads journal header metadata for the
+  directory inventory, but reads no journal records and replays none. It
+  gives the state last published, which may lack a change that a writer made
+  durable and did not publish. That change appears to readers when the next writer, or the next
   open to read and write, publishes it.
 - **SHR-57.** Every change asked of a database opened to read only (starting
   a transaction, making the root or a child, closing a handle, a merge) is
@@ -302,11 +469,12 @@ always be made again from them.
   either gives the state the handle was fixed at or is refused as replaced.
   It never returns bytes of the new files. From the replacement on, every
   read through a handle that is not fixed, and every new fixing of a handle,
-  is refused as replaced.
+  is refused as replaced. A stale handle's existing retained reads instead
+  follow SHR-100; it cannot create a new handle or fixed view.
 - **SHR-59.** A read-only open that meets a rebuild in progress, or files
-  that a rebuild has marked as replaced, is refused as not trusted or as
-  replaced and in no other way. It never opens a mixture of old and new
-  files.
+  that a rebuild has marked as replaced, is refused by the corresponding
+  named reason: `rebuilding`, not trusted, or replaced. It never opens a
+  mixture of old and new files, and takes no lock to learn availability.
 
 ### Handles
 
@@ -319,13 +487,32 @@ always be made again from them.
   unit is named by the UUID of its handle (CORE-25 of gyldan-core): that
   UUID is the unit in the common header of each of its files (CAT-17 of
   gyldan-catalog) and names its lock file (CAT-61). The root's unit is made
-  with the database, so the root handle's UUID is fixed then. gyldan-shared
-  draws a handle's UUID from its UUID source before the handle is made,
+  with the database, so the root handle's UUID is fixed then and may be the
+  database UUID itself. Otherwise gyldan-shared draws a handle's UUID from
+  its UUID source before the handle is made,
   because the UUID names the unit's journal and lock file first, and gives
   it to the engine, whose calls that make a handle take it and draw none
   (ENG-87 of gyldan-engine).
+- **SHR-101.** Shared supplies the same immutable logical ancestry to
+  every file owned by a handle: its logical database UUID, owning
+  handle/unit UUID and list of direct parent handle UUIDs. The root's list
+  is empty. In the first build a child has one parent; multiple-parent
+  inheritance is deferred, while the header representation is a list.
+  Every parent belongs to the same logical database. Self-parenting and
+  indirect cycles are refused.
+
+  Common headers, the root/child creation records and the engine's handle
+  ancestry must agree before the affected state is used. Rebuilds reproduce
+  the same ancestry in replacement files. This is a relationship among
+  logical handles, not a file-pointer dependency graph: same-tier stored
+  pointers may refer in either direction without adding common-header
+  edges or waiting for another file's checksum. The catalogue owns the
+  header format and header consistency checks; shared checks their
+  agreement with committed creation history.
 - **SHR-61.** A unit recovers and rebuilds on its own. A handle nobody is
-  using does not hold back the recovery of one that is.
+  using does not hold back the recovery of one that is. Normal/live
+  operations requiring a rebuilding unit or ancestor refuse under SHR-102;
+  the healthy writable-open exclusion of SHR-28 remains in force.
 - **SHR-62.** Writers in different units can commit at the same time, in
   different processes. Within one unit there is one writer at a time.
 - **SHR-63.** A merge of a child into its parent takes both units' locks,
@@ -339,14 +526,31 @@ always be made again from them.
 - **SHR-65.** Opening a database opens the root's unit. A child's unit is
   opened by the first call through a handle of it. Everything said here of an
   open holds for a unit when it is opened, and a refusal of a child's unit is
-  raised by that call.
+  raised by that call. Loading a handle captures its selected active working
+  set's current segment membership and maps every existing segment in that
+  set before returning a usable handle. Availability and incarnation are
+  rechecked before exposure; files appearing after that capture use the
+  later-growth path. It does
+  not map unrelated handles or other databases; required ancestor access
+  retains its existing rules. Initial mapping need not perform every body
+  checksum check: the existing required first-use validation still precedes
+  body access under SHR-7, without a blanket verification scan at opening.
+
+  If initial attachment fails, the call raises the I/O error or named
+  refusal and exposes no usable partial handle. It safely releases mappings
+  and file capabilities acquired only for that attempt, without invalidating
+  existing views or other handles. Later segments created by another open
+  or process attach dynamically when an already-open session needs them.
+  Attachment preserves the captured incarnation, generation bounds and
+  read-view identity; it does not advance a fixed or historical view.
 - **SHR-66.** A child made by one process is listed, read and written by
   every other process that has the database open, without that process
   opening the database again.
 - **SHR-67.** A child's journal exists and is durable, under a durable name,
   before the record of its making is written in the parent's journal. A
-  journal that no committed record names belongs to no unit, and opening goes
-  on without it.
+  prepared journal whose child has no committed creation record is not an
+  adopted unit, even though its header already names its owner and parent.
+  Opening goes on without adopting it merely from its header.
 - **SHR-68.** Each unit numbers its own changes, independently of every other
   unit: change 7 of a child and change 7 of its parent are unrelated, and
   writers in different units share no counter. Where a record of one unit
@@ -375,8 +579,9 @@ always be made again from them.
 - **SHR-72.** History is kept for good. gyldan-shared never deletes, cuts
   short, compacts or rewrites a journal that holds a frame, and nothing
   takes the place of a journal's history. The only bytes ever cut off a
-  journal are those gyldan-journal cuts: a torn end, and a commit whose sync
-  failed (JRN-6 there).
+  journal are those gyldan-journal proves safe to cut: a torn suffix, or the
+  cleanup after a failed data sync before its end-slot update began
+  (JRN-6, JRN-35 there). A failed slot write or second sync preserves frames.
 - **SHR-73.** The version of the record encoding (CORE-62 of gyldan-core) is
   kept once in each journal, beside its records and in none of them (JRN-18
   of gyldan-journal). gyldan-shared gives it when the journal is made and
@@ -387,8 +592,9 @@ always be made again from them.
   of gyldan-engine), over the journals of gyldan-journal, one for each unit.
   A record goes to its unit's journal when the call that made it is made,
   and is written as the journal's buffer fills, without waiting for a sync
-  (JRN-30). A commit ends the journal's transaction and syncs once. A
-  rollback, and a transaction that changed nothing, end it as a rollback
+  (JRN-30). A commit ends the journal's transaction using its ordered data
+  and end-record syncs; success is reported only after both (JRN-31, JRN-32).
+  A rollback, and a transaction that changed nothing, end it as a rollback
   (JRN-33). The identity the engine asks for before a change's record is
   written (ENG-36) is the identity of the journal's transaction: the UUID
   gyldan-core gives each recorded unit (CORE-74 there).
@@ -408,19 +614,22 @@ always be made again from them.
     fails its checksum: refused, as SHR-11 says.
   - A segment or a root file in either of those states: the working copy of
     its unit is made again (SHR-43).
-  - A dependency whose checksum does not match the file found: the working
-    copy is made again.
+  - A unit's declared parent is absent, is in another logical database, or
+    disagrees across its files or with committed creation history: the use
+    of the affected unit is refused by a named lineage error.
   - Two files with the same file UUID: refused.
   - Two files of one unit that claim a role only one file may have: if they
     are journals, the use of that unit is refused, as SHR-11 says; if they
     are files of the working copy, neither is used and the working copy is
     made again.
-  - Dependencies that lead from a file back to itself: refused if a journal
-    is among those files; otherwise the working copy is made again.
+  - A handle names itself as parent, or the logical parent graph returns to
+    a handle: refused as a lineage cycle.
   - A file that is still written and has a second name, other than the
     leftover of its own creation: an open to read and write is refused.
-  - A file of the database that nothing refers to: opening goes on without
-    it (SHR-67, SHR-84).
+  - Files of a prepared child whose creation was not committed, or proved
+    leftovers of an interrupted operation: opening does not adopt them
+    (SHR-67, SHR-84). A file is not an orphan merely because no other file
+    names its UUID.
   - A name that does not match its header: opening goes on, believing the
     header.
   - A file of a kind this code does not know: opening goes on without it.
@@ -478,11 +687,18 @@ Namespace `gyldan::shared`.
 ```cpp
 // SHR-7: named here, so that a caller names nothing beneath this namespace.
 using DatabaseId      = catalog::DatabaseId;
+using DatabaseStem    = catalog::DatabaseStem;
+using DatabaseSelector = catalog::DatabaseSelector; // explicit stem or root-journal filename
+using DatabaseInfo    = catalog::DatabaseInfo;      // UUID, stem and root-journal filename; retains problems
 using UnitId          = catalog::UnitId;          // a unit is named by its handle's UUID (SHR-60)
 using FileId          = catalog::FileId;
 using JournalPosition = journal::JournalPosition;
 using ByteCount       = base::ByteCount;
 using IoError         = files::IoError;
+using Uuid            = base::Uuid;
+using ChangeNumber    = core::ChangeNumber;
+using TransactionStatus = core::TransactionStatus;
+using TransactionOutcome = core::TransactionOutcome;
 
 enum class Access   { read_write, read_only };
 enum class Opened   { as_found, brought_up_to_date, rebuilt, as_published };   // SHR-46
@@ -496,6 +712,7 @@ struct UnitOpened { UnitId unit; Opened opened; };                          // S
 class Storage : public core::Storage {                                      // what create and open give
 public:
     std::vector<UnitOpened> opened() const;                                 // every unit opened so far (SHR-65)
+    TransactionOutcome transaction_outcome(const Uuid& handle, const Uuid& transaction) const override; // SHR-99; read-only
 };
 
 struct OpenedDatabase {
@@ -506,19 +723,24 @@ struct OpenedDatabase {
 
 // SHR-7: for a program, on disk, with the production collaborators. `at` is
 // the place that holds the `.gyldan` folder (SHR-10); create makes it (SHR-19).
-OpenedDatabase create(const std::filesystem::path& at, Options = {});
+OpenedDatabase create(const std::filesystem::path& at, DatabaseStem name, Options = {});
 OpenedDatabase open(const std::filesystem::path& at, Access = Access::read_write, Options = {});
+OpenedDatabase open(const std::filesystem::path& at, DatabaseSelector, Access = Access::read_write, Options = {});
 OpenedDatabase open(const std::filesystem::path& at, DatabaseId, Access = Access::read_write, Options = {});
-std::vector<DatabaseId> list(const std::filesystem::path& at);             // changes nothing (SHR-16)
+std::vector<DatabaseInfo> list(const std::filesystem::path& at);           // names, UUIDs and problems; changes nothing (SHR-16)
 
 // SHR-6: what is asked of a segment space, beyond what the engine's store asks of it.
 template<class Space>
-concept UnitSpace = requires(Space& space, const Space& observed) {
+concept UnitSpace = requires(Space& space, const Space& observed,
+                             generations::AllocationMark published_mark) {
     { observed.trust() } -> std::same_as<mapped::Trust>;                    // SHR-43
     space.record_boot();                                                    // SHR-34
     { observed.standing() } -> std::same_as<mapped::Standing>;              // SHR-53
     space.mark_replaced();                                                  // SHR-43
-    space.refresh_seals();                                                  // SHR-96
+    space.refresh_seals(published_mark);                                    // SHR-96: logical frontier and durable seal state
+    { observed.availability() } -> std::same_as<mapped::Availability>;       // SHR-102: ready or rebuilding
+    space.mark_rebuilding();                                                // under writer authority, before replay
+    space.publish_ready();                                                 // prepared final publication and boot only
     // and, for a segment, named as the space names them: check_seal, which says matches, differs or
     // not_sealed (SHR-47, SHR-48), and sealed_by, the number its seal holds (SHR-47)
 };
@@ -550,26 +772,30 @@ struct DiskTraits;                   // files::DiskFolders, mapped::SegmentFiles
 template<DatabaseTraits Traits = DiskTraits>
 class Database {
 public:
-    static OpenedDatabase create(typename Traits::folders&, const files::FolderPath& at, Options = {});
+    static OpenedDatabase create(typename Traits::folders&, const files::FolderPath& at,
+                                 DatabaseStem name, Options = {});
     static OpenedDatabase open(typename Traits::folders&, const files::FolderPath& at,
+                               Access = Access::read_write, Options = {});
+    static OpenedDatabase open(typename Traits::folders&, const files::FolderPath& at, DatabaseSelector,
                                Access = Access::read_write, Options = {});
     static OpenedDatabase open(typename Traits::folders&, const files::FolderPath& at, DatabaseId,
                                Access = Access::read_write, Options = {});
 
     // What the place holds, without opening anything and without changing anything (SHR-16).
-    static std::vector<catalog::DatabaseFiles> list(typename Traits::folders&, const files::FolderPath& at);
+    static std::vector<DatabaseInfo> list(typename Traits::folders&, const files::FolderPath& at);
 };
 
 enum class Refusal {
     no_database, several_databases,         // SHR-10, SHR-16
     busy,                                   // SHR-15, SHR-28
+    rebuilding,                            // SHR-102: affected state is not ready
     journal_missing, journal_damaged,       // SHR-11
     journal_invalid,                        // SHR-81
     journal_mismatch,                       // SHR-82, SHR-83
     not_trusted,                            // SHR-55, SHR-59
     files_replaced,                         // SHR-53, SHR-58
     duplicate_file, second_name,            // SHR-80
-    role_conflict, dependency_cycle,        // SHR-80
+    role_conflict, lineage_mismatch, lineage_cycle, // SHR-80, SHR-101
     unsupported_format,                     // SHR-73, SHR-80
     boot_unknown,                           // SHR-18
 };
@@ -583,9 +809,16 @@ public:
 ```
 
 `core::WriterBusy` and `core::CommitOutcomeUnknown` are raised as gyldan-core
-defines them. A change asked of a database opened to read only raises
+defines them. `CommitOutcomeUnknown` exposes `handle_uuid()` and
+`transaction_uuid()` for the handle-scoped attempt. `transaction_outcome`
+returns core's `TransactionOutcome`, with `TransactionStatus` and an optional
+local change number; shared defines no second outcome vocabulary. A change
+asked of a database opened to read only raises
 `core::StateError` (SHR-57), and so does a call on a storage in a child of
-`fork` (SHR-95). A journal that cannot be made durable at an open (SHR-49),
+`fork` (SHR-95). A stale session refuses new handle opening, transactions and
+mutation with that error and reason `stale_after_io_failure` (SHR-100), while
+retained objects and views remain readable under the retention contract.
+A journal that cannot be made durable at an open (SHR-49),
 and every other failure of the operating system, raises `IoError`.
 
 A child is made with `create_handle` of gyldan-core, in either mode, and is
@@ -615,6 +848,16 @@ the tests use it.
   step. The next open gives exactly the committed changes.
 - SHR-43 and SHR-44: a rebuild interrupted at every step. No lock file is
   removed, renamed or replaced by any of them.
+- SHR-28 and SHR-102: pause before replay, after intermediate candidate
+  publications, and before final readiness. Affected live reads, fresh
+  opens and new transactions refuse by name; none observes an intermediate
+  candidate change number. Read-only checks take no lock or shared write.
+  A read that captured a ready immutable view earlier can finish, and
+  retained stale views remain readable throughout. Only complete final
+  publication makes the new incarnation ready. Check the incarnation on
+  both sides of capture, including replacement between observations.
+  Healthy idle writable opens exclude rebuild; stale read ownership does
+  not. Unrelated units retain their independence subject to SHR-28.
 - After each recovery and each rebuild in these tests: a further commit
   succeeds; the next open says it opened the database as found (SHR-46); and
   a rebuild from the journals alone gives the same state.
@@ -622,7 +865,9 @@ the tests use it.
   write: the same state, the built-in concepts and definitions included
   (SHR-71), and no journal's bytes changed.
 - SHR-45: for a long random run, the segments made by replaying the journal
-  into an empty folder are byte for byte the live ones.
+  into an empty folder have the same logical capacities and byte-for-byte
+  used contents as the live ones, including required padding. Every segment
+  retains its full configured physical capacity after sealing and replay.
 - SHR-47 and SHR-48: after a simulated restart the sealed segments are not
   made again, the rebuild resumes at the transaction the newest seal
   records, and the unsealed segments come out as they were. A sealed segment
@@ -634,11 +879,58 @@ the tests use it.
   journal when nothing is missing.
 - SHR-29: a count showing that each change takes each unit's lock once, and
   that the journal's writer and the store's writer work under that one lock.
-- SHR-13: a count showing that opening reads a bounded number of bytes.
+- SHR-96: publish a rollover while delaying the seal worker before its
+  header write and before its final sync. A later writer uses the published
+  allocation mark to protect completed segments before any write, even
+  without a valid durable seal. Mutable header reads go through the file
+  handle. Filesystem read-only protection neither authorizes reuse nor
+  skips seal/content validation. A permission-step failure after a valid
+  durable seal leaves that seal valid and the commit acknowledged; that
+  background failure alone does not make the session stale. A writable
+  database can reopen finished protected segments using read capabilities.
+- SHR-11 and SHR-13: count directory entries and common/kind-header bytes
+  for directory-only, stem, root-journal filename and UUID opens, including
+  trusted opens and an immediate reopen with an inventory already cached.
+  Every open scans the whole directory, including other databases' files;
+  a selector, cache, locator or manifest cannot bypass it. Check file UUIDs
+  and owning unit/handle IDs in the inventory, with catalogue handling of
+  temporary and unrelated files, damaged headers, I/O errors and concurrent
+  creation/removal. Separate those reads from journal records, replay work
+  and first-use body verification; the inventory alone reads no bodies.
+  Read-only opening performs the same header scan without journal-record
+  reads, replay, repair or new writer locks.
 - SHR-14: a creation interrupted at every step. The folder then lists no
   database, or lists one that opens empty.
+- SHR-10 and SHR-98: no database, one database with many child journals,
+  and several databases in one directory. Directory-only open selects only
+  the sole database and never a first entry from several. A stem and its
+  root-journal filename select the same database; UUID selection agrees.
+  A duplicate root journal for one database is a conflict. Listing retains
+  damaged or incomplete sets and their problems rather than hiding them;
+  their stem or root-journal filename can be absent when not established.
+  Creation, later child units and rebuilds give the catalogue the same stem
+  for every related file, with distinguishing suffixes and type extensions.
 - SHR-19: a create at a place whose folders do not exist makes them, durably;
   an open and a listing of such a place make nothing.
+- SHR-97: an allocation too large for the unit's configured segment size
+  is refused before allocator or segment-file mutation. No dedicated larger
+  segment is created, and ordinary failure/rollback handling remains intact.
+- SHR-7 and SHR-65: opening a handle maps all existing segments in its
+  selected active working set while unrelated units/databases remain
+  unloaded. Fail each initial attachment in turn: expose no partial handle,
+  release only attempt-owned resources and preserve existing views. Then
+  create a later segment through another session/process and fail its first
+  demand attachment in checked and unchecked access. Preserve the I/O
+  operation, system code and file through shared and the wrapper; report
+  no empty result or transaction outcome instead. A read-only/read failure
+  leaves the session usable, and a later successful attachment can retry.
+  After restart, an initially mapped segment may still require its first-use
+  checksum check; perform it before returning a body pointer, in checked and
+  unchecked access. Checksum damage is not translated into an I/O error, and
+  mapping the handle does not force a checksum scan of every body. Reads of
+  mapped, sufficiently validated segments retain their fast-path guarantees. Live views
+  attach later growth under their normal capture rules; fixed historical
+  views neither advance nor silently select another incarnation.
 - SHR-33: a creation interrupted before its names are durable, then an open.
   The order of the folders' syncs shows that every name is durable before the
   first commit returns.
@@ -651,9 +943,34 @@ the tests use it.
 - SHR-49: a journal whose sync fails stops an open before anything is applied
   or rebuilt.
 - SHR-32: the sync of a commit failed in each unit in turn. Nothing is
-  published; every later change in every unit is refused with the named
-  error; the next open gives the commit if its bytes survived and the state
-  before it if they did not.
+  published; the original error carries that handle UUID and transaction
+  UUID. Every later change in every unit is refused as stale. A successful reopen
+  applies confirmed commits; missing evidence does not become a claim that
+  the attempt was not committed.
+- SHR-100: after commit I/O failure or unknown outcome, retained objects and
+  views remain readable, including a value not previously cached by a
+  wrapper. New handle opening, starting a transaction and mutation through
+  every affected session handle refuse as `stale_after_io_failure`. A fresh
+  open is usable after recovery, while the old objects remain stale and
+  readable; it never rebinds or revives them. Pending edits are not presented
+  as proof of committed state. Keep those objects alive while a fresh session
+  takes the writer and database-open locks needed for recovery or rebuild;
+  the stale session retains no such lock after required cleanup, and its
+  retained reads still work after the rebuild. Explicit
+  close, a known non-I/O refusal and
+  an unrelated read I/O error retain their existing behavior.
+- SHR-99: after reopening the same location, look up committed numbered
+  changes, committed unnumbered lifecycle operations, attempts proved not
+  committed and attempts whose outcome is unknown. Query the wrong handle,
+  a partial reader span and a still-live unfinished transaction without
+  fabricating absence. Divergent copied folders with identical stored UUIDs
+  give results from their own journals, with no cross-folder search; callers
+  must query the original location to resolve its attempt. The query leaves
+  every byte and published state unchanged, performs no replay or retry, and
+  may scan a complete journal. A fresh retry has another UUID; it can receive
+  the same local change number only after confirmed noncommit with no intervening
+  numbered change on that handle consuming it. No-change transactions and
+  unnumbered lifecycle operations consume no change number.
 - SHR-75: each answer the journal can give for a change reaches the engine
   as durable, known not durable or not known, and never as a better answer
   than the journal gave.
@@ -669,7 +986,14 @@ the tests use it.
   journal creates the built-in concepts and definitions.
 - SHR-80: each problem the catalogue reports, set up, with the outcome SHR-80
   gives it and no other. Among them two journals of one unit, two root files
-  of one unit, and dependencies that lead back to where they started.
+  of one unit, a missing or foreign parent, inconsistent parent lists, and
+  logical handle ancestry that leads back to where it started.
+- SHR-101: a root with an empty parent list, including one whose handle
+  UUID equals the database UUID; a child with its one direct parent; and
+  identical ancestry in all the unit's files, copied files, replacement
+  files and committed creation records. Refuse self-parenting, indirect
+  cycles and foreign parents. Same-tier stored references in either
+  direction add no common-header edges or checksum dependencies.
 - SHR-81 to SHR-83: a journal with a record that cannot be applied; a journal
   that ends before the working copy's mark; a journal that holds the mark's
   transaction and not the state's own record; a copy of a journal that went
@@ -747,7 +1071,8 @@ the tests use it.
     the folder (SHR-50, SHR-54);
   - a rebuild under a reader, which is told the files were replaced;
   - a reader opening again and again while another process rebuilds, refused
-    only as not trusted or as replaced (SHR-59);
+    as rebuilding, not trusted or replaced as its observed state requires
+    (SHR-59, SHR-102), never given an intermediate candidate;
   - a rebuild needed while another process holds the unit's lock, and one
     needed while another process has the database open to read and write and
     holds no lock: each open is refused and every file is as it was, and
@@ -756,8 +1081,9 @@ the tests use it.
     child is refused every call and lets go of the storage, the journals and
     the parent's locks are as they were, and the parent then commits
     (SHR-95), on the systems that have `fork`;
-  - the calls that take a path: a database created, listed and opened with
-    nothing but a path, and a failure of the operating system raised under
+  - the calls that take a path: a database created with a symbolic stem,
+    listed with names and UUIDs, opened by directory alone when sole and by
+    explicit selector when several, and a failure of the operating system raised under
     gyldan-shared's name with its operation, code and file (SHR-7);
   - a restart of the system simulated by a different boot identity.
 
@@ -766,7 +1092,8 @@ the tests use it.
 - The model's operations:
   [gyldan-engine](../../gyldan-engine/dev-docs/REQUIREMENTS.md).
 - The journal's format and the common header.
-- Reclaiming space in segments. Space in a journal is never reclaimed
+- Reclaiming used space in segments. Sealed-file EOF truncation is deferred
+  (SHR-103). Space in a journal is never reclaimed
   (SHR-72).
 - Sharing a database between machines.
 
@@ -779,31 +1106,23 @@ undoing what is built first.
   a rebuild could start in place of replaying a journal from its beginning.
   It would only shorten a rebuild. The journal is kept whole with it or
   without it (SHR-72).
+- **Multiple-parent inheritance.** The common header already uses a list
+  of direct parents, but first-build handles are roots or have one parent
+  (SHR-101).
+- **Oversized objects/larger-segment creation and sealed-file EOF
+  truncation.** The first build uses fixed configured segment sizes and
+  retains full physical file capacity. These features and their future
+  design work are recorded in
+  [Deferred storage features](../../dev-docs/DEFERRED_STORAGE_FEATURES.md).
 
 ## Open decisions
 
-1. **How a caller learns what became of a commit whose outcome was not
-   known** (SHR-32). The next open settles the database, and tells the caller
-   nothing about its own commit. One choice: the error carries the
-   transaction's identity, and an opened database answers, for an identity,
-   whether that transaction was committed. A reader of gyldan-journal can
-   answer by identity, at the cost of reading the whole journal (JRN-45);
-   the error is gyldan-core's and would have to carry the identity. The
-   other: nothing is added, and the caller reads the database after opening
-   it again.
-2. **Whether a rebuild is refused while another open to read and write
-   exists that holds no lock** (the second part of SHR-28). A rebuild takes
-   the unit's writer's lock, so it never runs beside another writer. An open
-   to read and write that is between transactions holds no writer's lock,
-   and a lock of gyldan-files is learned of only by trying it.
-   The options:
-   - **Refused,** as SHR-28 is written. Every open to read and write then
-     holds a lock shared for its life, and a rebuild takes it alone. That
-     uses the shared hold of gyldan-files (FILES-39 and FILES-72 there) and
-     the lock file of a database's opens that gyldan-catalog names (CAT-67).
-   - **Not refused.** A rebuild goes ahead under the unit's writer's lock
-     alone. Another open to read and write then learns of it as a reader
-     does: its next read is refused as replaced (SHR-53, SHR-58), its next
-     change is refused the same way before anything is written, and it opens
-     the database again. The second part of SHR-28 and its test are then
-     withdrawn.
+Decision 1 is settled by SHR-32 and SHR-99: the error identifies the handle
+and transaction, and core's diagnostic lookup reports the evidence after
+reopening the same database location. Remaining numbering is kept stable.
+
+Decision 2 is settled by SHR-28 and SHR-102. Healthy writable opens exclude a
+rebuild even while idle. A rebuilding affected state is unavailable for live
+reads and new transactions until complete final publication. Already captured
+immutable views and retained stale snapshots keep their specified read
+semantics. No open requirement decision remains in this repository.
