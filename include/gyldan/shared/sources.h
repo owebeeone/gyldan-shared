@@ -15,17 +15,23 @@ using ProcessIdentity = files::ProcessIdentity;
 using FixedBoot = files::FixedBoot;
 using FixedProcess = files::FixedProcess;
 
-template<base::UuidSource Source = SystemUuidSource>
-class SharedUuidSource {
+template <base::UuidSource Source = SystemUuidSource> class SharedUuidSource {
     struct State {
         Source source;
         std::mutex mutex;
+
         explicit State(Source supplied) : source(std::move(supplied)) {}
     };
+
     std::shared_ptr<State> state_;
-public:
-    SharedUuidSource() requires std::default_initializable<Source> : SharedUuidSource(Source{}) {}
+
+  public:
+    SharedUuidSource()
+        requires std::default_initializable<Source>
+        : SharedUuidSource(Source{}) {}
+
     explicit SharedUuidSource(Source source) : state_(std::make_shared<State>(std::move(source))) {}
+
     base::Uuid next() {
         std::lock_guard guard(state_->mutex);
         return state_->source.next();

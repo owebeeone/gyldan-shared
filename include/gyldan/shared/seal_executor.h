@@ -19,29 +19,36 @@
 #include <gyldan/mapped/types.h>
 
 namespace gyldan::shared {
-template<class Space, class Folder, files::ProcessSource Process = files::SystemProcess>
+template <class Space, class Folder, files::ProcessSource Process = files::SystemProcess>
 class SealExecutor {
     struct Diagnostics {
         log::Channel logger;
         std::mutex mutex;
         std::optional<SealingFailure> last;
+
         void record(UnitId unit, SealingStage stage, std::exception_ptr cause) noexcept {
             GYLDAN_LOG_ERROR(logger, "seal.failed", "handle", unit.uuid().text(), "stage", stage);
             try {
                 std::lock_guard held(mutex);
                 last.emplace(SealingFailure{unit, stage, std::move(cause)});
-            } catch (...) { /* Background diagnostics cannot change a commit. */ }
+            } catch (...) { /* Background diagnostics cannot change a commit. */
+            }
         }
     };
     struct State;
+
     struct Task final : PublicationWork {
         UnitId unit;
         Space space;
         std::weak_ptr<State> state;
         std::shared_ptr<Diagnostics> diagnostics;
         std::atomic<bool> complete{false};
-        Task(UnitId owner, Space retained, std::shared_ptr<State> worker, std::shared_ptr<Diagnostics> errors)
-            : unit(owner), space(std::move(retained)), state(std::move(worker)), diagnostics(std::move(errors)) {}
+
+        Task(UnitId owner, Space retained, std::shared_ptr<State> worker,
+             std::shared_ptr<Diagnostics> errors)
+            : unit(owner), space(std::move(retained)), state(std::move(worker)),
+              diagnostics(std::move(errors)) {}
+
         void finished() noexcept override {
             try {
                 if (const auto worker = state.lock(); worker && worker->same_process()) {
@@ -54,9 +61,11 @@ class SealExecutor {
                     }
                     worker->wake.notify_one();
                 }
-            } catch (...) { /* Never acquire inherited mutexes to signal work. */ }
+            } catch (...) { /* Never acquire inherited mutexes to signal work. */
+            }
         }
     };
+
     struct State {
         std::shared_ptr<const Process> process;
         files::ProcessIdentity born;
@@ -68,92 +77,143 @@ class SealExecutor {
         std::list<std::shared_ptr<Task>> tasks;
         std::map<UnitId, std::shared_ptr<Diagnostics>> diagnostics;
         bool stop = false;
+
         State(Folder folder, DatabaseId owner, std::shared_ptr<const Process> source)
-            : process(std::move(source)), born(process->current()), authority(folder, *process), database(owner), logger(files::diagnostic_channel(folder, "shared")) {}
-        bool same_process() const { return process->current() == born; }
-        void check_process() const {
-            if (!same_process()) { throw core::StateError(core::StateFault::forked_session); }
+            : process(std::move(source)), born(process->current()), authority(folder, *process),
+              database(owner), logger(files::diagnostic_channel(folder, "shared")) {}
+
+        bool same_process() const {
+            return process->current() == born;
         }
+
+        void check_process() const {
+            if (!same_process()) {
+                throw core::StateError(core::StateFault::forked_session);
+            }
+        }
+
         // Replacement holds this same seal-job authority before changing the
         // old working set. Workers never need a unit-writer/maintenance lock.
-        bool run(Task& task) noexcept {
+        bool run(Task &task) noexcept {
             try {
                 check_process();
                 GYLDAN_LOG_DEBUG(logger, "seal.started", "handle", task.unit.uuid().text());
                 auto held = authority.unit(database, task.unit, catalog::LockPurpose::seal_job);
-                if (task.space.standing() == mapped::Standing::replaced) { return true; }
-                if (task.space.availability() != mapped::Availability::ready) { return false; }
+                if (task.space.standing() == mapped::Standing::replaced) {
+                    return true;
+                }
+                if (task.space.availability() != mapped::Availability::ready) {
+                    return false;
+                }
                 if (task.space.trust() != mapped::Trust::trusted) {
                     throw DatabaseRefused(Refusal::not_trusted, task.unit);
                 }
                 for (;;) {
                     const auto result = task.space.seal_next();
                     if (result.progress == mapped::SealProgress::idle) {
-                        GYLDAN_LOG_DEBUG(logger, "seal.completed", "handle", task.unit.uuid().text());
+                        GYLDAN_LOG_DEBUG(logger, "seal.completed", "handle",
+                                         task.unit.uuid().text());
                         return true;
                     }
                     if (result.progress == mapped::SealProgress::protection_failed) {
-                        task.diagnostics->record(task.unit, SealingStage::file_protection, result.protection_error);
+                        task.diagnostics->record(task.unit, SealingStage::file_protection,
+                                                 result.protection_error);
                         return false;
                     }
                 }
-            } catch (const mapped::DatabaseRefused& error) {
-                if (error.reason() == mapped::Refusal::publication_quarantined || error.reason() == mapped::Refusal::replaced) { return true; }
-                task.diagnostics->record(task.unit, SealingStage::body_or_seal, std::current_exception());
-            } catch (const DatabaseRefused& error) {
+            } catch (const mapped::DatabaseRefused &error) {
+                if (error.reason() == mapped::Refusal::publication_quarantined ||
+                    error.reason() == mapped::Refusal::replaced) {
+                    return true;
+                }
+                task.diagnostics->record(task.unit, SealingStage::body_or_seal,
+                                         std::current_exception());
+            } catch (const DatabaseRefused &error) {
                 if (error.reason() != Refusal::busy) {
-                    task.diagnostics->record(task.unit, SealingStage::body_or_seal, std::current_exception());
+                    task.diagnostics->record(task.unit, SealingStage::body_or_seal,
+                                             std::current_exception());
                 }
             } catch (...) {
-                task.diagnostics->record(task.unit, SealingStage::body_or_seal, std::current_exception());
+                task.diagnostics->record(task.unit, SealingStage::body_or_seal,
+                                         std::current_exception());
             }
             return false;
         }
+
         void work() noexcept {
             try {
                 check_process();
                 std::unique_lock held(mutex);
                 for (;;) {
                     wake.wait(held, [&] {
-                        if (stop) { return true; }
-                        for (const auto& task : tasks) {
-                            if (task->complete.load(std::memory_order_acquire)) { return true; }
+                        if (stop) {
+                            return true;
+                        }
+                        for (const auto &task : tasks) {
+                            if (task->complete.load(std::memory_order_acquire)) {
+                                return true;
+                            }
                         }
                         return false;
                     });
-                    if (stop) { return; }
+                    if (stop) {
+                        return;
+                    }
                     bool retry = false;
                     for (auto item = tasks.begin(); item != tasks.end();) {
-                        if (!(*item)->complete.load(std::memory_order_acquire)) { ++item; continue; }
+                        if (!(*item)->complete.load(std::memory_order_acquire)) {
+                            ++item;
+                            continue;
+                        }
                         auto task = *item;
                         held.unlock();
                         const auto done = run(*task);
                         held.lock();
-                        if (stop) { return; }
-                        if (done) { item = tasks.erase(item); }
-                        else { retry = true; ++item; }
+                        if (stop) {
+                            return;
+                        }
+                        if (done) {
+                            item = tasks.erase(item);
+                        } else {
+                            retry = true;
+                            ++item;
+                        }
                     }
-                    if (retry) { wake.wait_for(held, std::chrono::milliseconds(100), [&] { return stop; }); }
+                    if (retry) {
+                        wake.wait_for(held, std::chrono::milliseconds(100), [&] { return stop; });
+                    }
                 }
-            } catch (...) { /* An executor failure never changes logical durability. */ }
+            } catch (...) { /* An executor failure never changes logical durability. */
+            }
         }
     };
+
     struct Runner {
         std::shared_ptr<State> state;
         std::thread thread;
+
         explicit Runner(std::shared_ptr<State> supplied)
             : state(std::move(supplied)), thread([owned = state] { owned->work(); }) {}
     };
+
     std::unique_ptr<Runner> runner_;
-public:
+
+  public:
     SealExecutor(Folder folder, DatabaseId database, std::shared_ptr<const Process> process) {
-        if (!process) { throw core::StateError(core::StateFault::no_provider); }
-        runner_ = std::make_unique<Runner>(std::make_shared<State>(std::move(folder), database, std::move(process)));
+        if (!process) {
+            throw core::StateError(core::StateFault::no_provider);
+        }
+        runner_ = std::make_unique<Runner>(
+            std::make_shared<State>(std::move(folder), database, std::move(process)));
     }
-    SealExecutor(const SealExecutor&) = delete;
-    SealExecutor& operator=(const SealExecutor&) = delete;
+
+    SealExecutor(const SealExecutor &) = delete;
+    SealExecutor &operator=(const SealExecutor &) = delete;
+
     ~SealExecutor() {
-        if (!runner_) { return; }
+        if (!runner_) {
+            return;
+        }
         try {
             if (!runner_->state->same_process()) {
                 // Only this child's copied ownership is detached. Joining or
@@ -167,8 +227,11 @@ public:
             }
             runner_->state->wake.notify_one();
             runner_->thread.join();
-        } catch (...) { static_cast<void>(runner_.release()); }
+        } catch (...) {
+            static_cast<void>(runner_.release());
+        }
     }
+
     std::shared_ptr<PublicationWork> admit(UnitId unit, Space space) {
         auto state = runner_->state;
         state->check_process();
@@ -184,15 +247,18 @@ public:
         state->tasks.push_back(task);
         return task;
     }
+
     std::vector<SealingFailure> failures() const {
         auto state = runner_->state;
         state->check_process();
         std::lock_guard held(state->mutex);
         std::vector<SealingFailure> result;
-        for (const auto& [unit, diagnostics] : state->diagnostics) {
+        for (const auto &[unit, diagnostics] : state->diagnostics) {
             static_cast<void>(unit);
             std::lock_guard errors(diagnostics->mutex);
-            if (diagnostics->last) { result.push_back(*diagnostics->last); }
+            if (diagnostics->last) {
+                result.push_back(*diagnostics->last);
+            }
         }
         return result;
     }

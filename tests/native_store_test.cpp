@@ -19,8 +19,12 @@ struct ObservedMapping {
     f::Mapping mapping;
     inline static bool fail_next = false;
     inline static unsigned maps = 0;
-    static constexpr auto unit() noexcept { return f::Mapping::unit(); }
-    static ObservedMapping map(f::DiskFolders::folder::file& file, b::Alignment alignment,
+
+    static constexpr auto unit() noexcept {
+        return f::Mapping::unit();
+    }
+
+    static ObservedMapping map(f::DiskFolders::folder::file &file, b::Alignment alignment,
                                f::MappingAccess access,
                                f::AddressLimit limit = f::AddressLimit::none()) {
         ++maps;
@@ -30,54 +34,90 @@ struct ObservedMapping {
         }
         return {f::Mapping::map(file, alignment, access, limit)};
     }
-    auto base() const noexcept { return mapping.base(); }
-    auto length() const noexcept { return mapping.length(); }
-    auto access() const noexcept { return mapping.access(); }
-    void make_read_only() { mapping.make_read_only(); }
-    auto make_durable(b::ByteOffset at, b::ByteCount count) { return mapping.make_durable(at, count); }
+
+    auto base() const noexcept {
+        return mapping.base();
+    }
+
+    auto length() const noexcept {
+        return mapping.length();
+    }
+
+    auto access() const noexcept {
+        return mapping.access();
+    }
+
+    void make_read_only() {
+        mapping.make_read_only();
+    }
+
+    auto make_durable(b::ByteOffset at, b::ByteCount count) {
+        return mapping.make_durable(at, count);
+    }
 };
 
-void require(bool value, const char* message) {
-    if (!value) { throw std::runtime_error(message); }
+void require(bool value, const char *message) {
+    if (!value) {
+        throw std::runtime_error(message);
+    }
 }
+
 b::Uuid uuid(unsigned value) {
     b::Uuid::Bytes bytes{};
     bytes.back() = static_cast<std::uint8_t>(value);
     return b::Uuid::from_bytes(bytes);
 }
-auto bytes(const std::string& value) {
+
+auto bytes(const std::string &value) {
     return std::as_bytes(std::span(value.data(), value.size()));
 }
+
 std::string text(std::span<const std::byte> value) {
-    return std::string(reinterpret_cast<const char*>(value.data()), value.size());
+    return std::string(reinterpret_cast<const char *>(value.data()), value.size());
 }
+
 m::UnitSpec specification(unsigned unit = 1) {
     return {{c::DatabaseStem::from_text("native"),
              {c::DatabaseId::from_uuid(uuid(1)), c::UnitId::from_uuid(uuid(unit)), {}}},
-            c::WorkingSetId::from_uuid(uuid(unit + 40)), m::Tier::of(1), m::SegmentSize::smallest()};
+            c::WorkingSetId::from_uuid(uuid(unit + 40)),
+            m::Tier::of(1),
+            m::SegmentSize::smallest()};
 }
+
 struct Fixture {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
-        ("shared-native-" + f::SystemUuidSource{}.next().text());
+                                 ("shared-native-" + f::SystemUuidSource{}.next().text());
     f::DiskFolders folders;
     f::DiskFolders::folder folder = [&] {
         // Folder creation is test scaffolding. Production uses the Files API.
         std::filesystem::create_directories(path);
         return folders.open(f::FolderPath::from_native(path));
     }();
-    Fixture() { create(specification()); }
-    void create(const m::UnitSpec& selected) {
+
+    Fixture() {
+        create(specification());
+    }
+
+    void create(const m::UnitSpec &selected) {
         auto space = Space::create_unit(folder, selected);
         space.record_boot();
     }
+
     ~Fixture() {
         try {
             const auto resolved = std::filesystem::weakly_canonical(path);
-            const auto temporary = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
-            if (resolved.parent_path() != temporary || !resolved.filename().string().starts_with("shared-native-")) { return; }
-            for (const auto& name : folder.entries()) { folder.remove(name); }
+            const auto temporary =
+                std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+            if (resolved.parent_path() != temporary ||
+                !resolved.filename().string().starts_with("shared-native-")) {
+                return;
+            }
+            for (const auto &name : folder.entries()) {
+                folder.remove(name);
+            }
             std::filesystem::remove_all(resolved);
-        } catch (...) { /* A cleanup failure cannot replace the test result. */ }
+        } catch (...) { /* A cleanup failure cannot replace the test result. */
+        }
     }
 };
 
@@ -90,8 +130,11 @@ void snapshots_and_transaction_scoped_locks() {
     auto writing = first.begin();
     auto held = writing->proof_handle();
     bool excluded = false;
-    try { static_cast<void>(second.begin()); }
-    catch (const gyldan::core::WriterBusy&) { excluded = true; }
+    try {
+        static_cast<void>(second.begin());
+    } catch (const gyldan::core::WriterBusy &) {
+        excluded = true;
+    }
     require(excluded, "second writer entered an occupied unit");
     writing->put(bytes("book"), bytes("first"));
     const auto intern = writing->intern(bytes("canonical"));
@@ -100,16 +143,20 @@ void snapshots_and_transaction_scoped_locks() {
     require(held->status() == f::LockStatus::released, "commit retained native writer authority");
     require(empty.empty(), "publication changed a captured empty snapshot");
     require(text(*committed.get(bytes("book"))) == "first", "writer snapshot lost its value");
-    require(committed.find_intern(bytes("canonical")) == intern, "intern identity was not persisted");
+    require(committed.find_intern(bytes("canonical")) == intern,
+            "intern identity was not persisted");
     require(text(committed.interned(intern)) == "canonical", "intern bytes changed");
     auto editing = second.begin();
     editing->put(bytes("book"), bytes("second"));
     const auto newer = editing->commit();
     require(text(*newer.get(bytes("book"))) == "second", "second commit was not visible");
-    require(text(*committed.get(bytes("book"))) == "first", "old writer context snapshot was overwritten");
-    require(text(*first.latest().get(bytes("book"))) == "second", "cached reader did not refresh publication");
+    require(text(*committed.get(bytes("book"))) == "first",
+            "old writer context snapshot was overwritten");
+    require(text(*first.latest().get(bytes("book"))) == "second",
+            "cached reader did not refresh publication");
     const auto previous = newer.previous();
-    require(previous && text(*previous->get(bytes("book"))) == "first", "publication chain lost prior state");
+    require(previous && text(*previous->get(bytes("book"))) == "first",
+            "publication chain lost prior state");
 }
 
 void rollback_reuses_allocations_without_stale_bytes() {
@@ -131,19 +178,25 @@ void rollback_reuses_allocations_without_stale_bytes() {
     const auto view = retry->commit();
     require(text(*view.get(bytes(key))) == small, "allocation reuse exposed abandoned bytes");
     require(!view.find_intern(bytes("abandoned")), "abort retained an intern mapping");
-    require(gyldan::engine::InternIdCodec::to_external(id) == 1, "abort consumed an intern identity");
+    require(gyldan::engine::InternIdCodec::to_external(id) == 1,
+            "abort consumed an intern identity");
     auto rejected = storage.begin();
     const auto before = rejected->allocation_mark();
     bool too_large = false;
     try {
-        const std::string oversized(static_cast<std::size_t>(b::NumberAccess::raw(specification().capacity)), 'x');
+        const std::string oversized(
+            static_cast<std::size_t>(b::NumberAccess::raw(specification().capacity)), 'x');
         rejected->put(bytes("too-large"), bytes(oversized));
-    } catch (const gyldan::engine::ValueTooLarge&) { too_large = true; }
+    } catch (const gyldan::engine::ValueTooLarge &) {
+        too_large = true;
+    }
     require(too_large, "oversized object was not refused");
-    require(rejected->allocation_mark() == before, "oversized refusal changed published allocator start");
+    require(rejected->allocation_mark() == before,
+            "oversized refusal changed published allocator start");
     require(!rejected->get(bytes("too-large")), "oversized refusal mutated the index");
     rejected->abort();
-    require(text(*storage.latest().get(bytes(key))) == small, "failed transaction changed the prior publication");
+    require(text(*storage.latest().get(bytes(key))) == small,
+            "failed transaction changed the prior publication");
 }
 
 void independent_unit_authority_and_capacity_retry() {
@@ -167,10 +220,12 @@ void independent_unit_authority_and_capacity_retry() {
     unsigned hook_calls = 0;
     const auto view = one->commit([&] { ++hook_calls; });
     require(hook_calls == 1, "capacity retry repeated the durability hook");
-    require(view.find_intern(bytes("stable-through-retry")) == intern, "capacity retry changed intern identity");
+    require(view.find_intern(bytes("stable-through-retry")) == intern,
+            "capacity retry changed intern identity");
     for (unsigned index = 0; index < 40; ++index) {
         const auto key = "entry-" + std::to_string(index);
-        require(text(*view.get(bytes(key))) == payload, "capacity retry lost a completed private operation");
+        require(text(*view.get(bytes(key))) == payload,
+                "capacity retry lost a completed private operation");
     }
     require(!view.get(bytes("other")), "unit storage crossed an object namespace");
     require(!other.get(bytes("entry-0")), "unrelated publication changed another unit snapshot");
@@ -190,12 +245,17 @@ void admission_failure_and_throwing_hook_do_not_publish() {
             for (unsigned index = 0; index < 6; ++index) {
                 tx->put(bytes("entry-" + std::to_string(index)), bytes(payload));
             }
-        } catch (const f::IoError&) { failed = true; }
+        } catch (const f::IoError &) {
+            failed = true;
+        }
         require(failed && !ObservedMapping::fail_next, "native admission fault was not exercised");
         require(storage.latest().empty(), "failed admission exposed a private operation");
         bool closed = false;
-        try { static_cast<void>(tx->get(bytes("completed"))); }
-        catch (const gyldan::store::InvalidTransaction&) { closed = true; }
+        try {
+            static_cast<void>(tx->get(bytes("completed")));
+        } catch (const gyldan::store::InvalidTransaction &) {
+            closed = true;
+        }
         require(closed, "failed replay retained an unusable open writer");
     }
     {
@@ -209,14 +269,22 @@ void admission_failure_and_throwing_hook_do_not_publish() {
         bool failed = false;
         std::function<void()> fail_sync = [&] {
             ++calls;
-            if (calls == 1) { throw std::runtime_error("journal sync failure"); }
+            if (calls == 1) {
+                throw std::runtime_error("journal sync failure");
+            }
         };
-        try { static_cast<void>(tx->commit(fail_sync)); }
-        catch (const std::runtime_error&) { failed = true; }
+        try {
+            static_cast<void>(tx->commit(fail_sync));
+        } catch (const std::runtime_error &) {
+            failed = true;
+        }
         require(failed && calls == 1, "throwing durability hook was retried");
         bool retry_refused = false;
-        try { static_cast<void>(tx->commit()); }
-        catch (const gyldan::store::InvalidTransaction&) { retry_refused = true; }
+        try {
+            static_cast<void>(tx->commit());
+        } catch (const gyldan::store::InvalidTransaction &) {
+            retry_refused = true;
+        }
         require(retry_refused, "post-hook failure allowed another commit attempt");
         tx->abort();
         require(storage.latest().empty(), "hook failure published model roots");
@@ -225,12 +293,17 @@ void admission_failure_and_throwing_hook_do_not_publish() {
     const auto canonical = retry->intern(bytes("retained"));
     retry->put(bytes("value"), bytes("after-abort"));
     const auto committed = retry->commit();
-    require(gyldan::engine::InternIdCodec::to_external(canonical) == 1, "failed hook consumed intern IDs");
-    require(text(*committed.get(bytes("value"))) == "after-abort", "fresh context could not reuse aborted allocations");
+    require(gyldan::engine::InternIdCodec::to_external(canonical) == 1,
+            "failed hook consumed intern IDs");
+    require(text(*committed.get(bytes("value"))) == "after-abort",
+            "fresh context could not reuse aborted allocations");
     require(!committed.get(bytes("entry-0")), "fresh context retained an abandoned private index");
     bool expired = false;
-    try { static_cast<void>(storage.active_proof()); }
-    catch (const s::AuthorityRefused&) { expired = true; }
+    try {
+        static_cast<void>(storage.active_proof());
+    } catch (const s::AuthorityRefused &) {
+        expired = true;
+    }
     require(expired, "router proof remained valid after commit released its lease");
 }
 
@@ -238,13 +311,15 @@ void caller_authority_spans_multiple_replay_publications() {
     Fixture fixture;
     Native storage(fixture.folder, specification());
     Native::AuthorityType authority(fixture.folder);
-    auto lease = authority.unit(specification().naming.handle.database, specification().naming.handle.unit);
+    auto lease =
+        authority.unit(specification().naming.handle.database, specification().naming.handle.unit);
     auto proof = lease.proof_handle();
     auto first = storage.begin_borrowing(proof);
     require(storage.active_proof() == proof, "router did not see borrowed unit authority");
     bool duplicate = false;
-    try { static_cast<void>(storage.begin_borrowing(proof)); }
-    catch (const gyldan::store::InvalidTransaction& error) {
+    try {
+        static_cast<void>(storage.begin_borrowing(proof));
+    } catch (const gyldan::store::InvalidTransaction &error) {
         duplicate = error.fault() == gyldan::store::TransactionFault::writer_active;
     }
     require(duplicate, "one borrowed authority started overlapping private writers");
@@ -252,15 +327,20 @@ void caller_authority_spans_multiple_replay_publications() {
     const auto retained = first->commit();
     proof->check_exclusive();
     bool inactive = false;
-    try { static_cast<void>(storage.active_proof()); }
-    catch (const s::AuthorityRefused&) { inactive = true; }
+    try {
+        static_cast<void>(storage.active_proof());
+    } catch (const s::AuthorityRefused &) {
+        inactive = true;
+    }
     require(inactive, "finished writer remained in the active router registry");
     auto second = storage.begin_borrowing(proof);
     second->put(bytes("replay"), bytes("two"));
     const auto latest = second->commit();
     proof->check_exclusive();
-    require(text(*retained.get(bytes("replay"))) == "one", "borrowed authority rebound a retained view");
-    require(text(*latest.get(bytes("replay"))) == "two", "second borrowed publication was not visible");
+    require(text(*retained.get(bytes("replay"))) == "one",
+            "borrowed authority rebound a retained view");
+    require(text(*latest.get(bytes("replay"))) == "two",
+            "second borrowed publication was not visible");
     auto third = storage.begin_borrowing(proof);
     third->put(bytes("abandoned"), bytes("value"));
     third->abort();
@@ -279,16 +359,22 @@ void native_head_keeps_journal_anchor_across_capacity_retries() {
     auto proof = tx->proof_handle();
     f::SystemProcess process;
     using Folder = f::DiskFolders::folder;
-    using Journal = j::JournalWriter<j::JournalTraits<Folder::file, Native::Proof,
-        f::SystemProcess, j::FileReopener<Folder>>>;
+    using Journal = j::JournalWriter<
+        j::JournalTraits<Folder::file, Native::Proof, f::SystemProcess, j::FileReopener<Folder>>>;
     c::Catalog<c::CatalogTraits<Folder>> catalog(fixture.folder, s::discovery_kind_readers());
-    const c::CommonHeader header{c::FileKind::journal(), {c::MajorVersion::of(1), c::MinorVersion::of(0)},
-        c::CommonVersion::current(), specification().naming.handle.database,
-        c::FileId::from_uuid(uuid(90)), specification().naming.handle.unit,
-        c::FileRole::root_journal, c::Coordinates::none(), {}, {}};
+    const c::CommonHeader header{c::FileKind::journal(),
+                                 {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                 c::CommonVersion::current(),
+                                 specification().naming.handle.database,
+                                 c::FileId::from_uuid(uuid(90)),
+                                 specification().naming.handle.unit,
+                                 c::FileRole::root_journal,
+                                 c::Coordinates::none(),
+                                 {},
+                                 {}};
     const auto journal_file = j::create_journal(catalog, specification().naming, header);
     auto journal = Journal::open(fixture.folder.open(journal_file.name), *proof, process,
-        j::FileReopener<Folder>{&fixture.folder, journal_file.name});
+                                 j::FileReopener<Folder>{&fixture.folder, journal_file.name});
     const auto own = j::TransactionId::from_uuid(uuid(91));
     const s::RecoveryAnchor represented{journal.position(), journal.last_commit(), own};
     const auto anchor = s::mapped_replay_anchor(represented);
@@ -306,11 +392,12 @@ void native_head_keeps_journal_anchor_across_capacity_retries() {
     const auto root = pinned.snapshot();
     require(root.head().anchor == anchor, "capacity retry dropped the native journal anchor");
     require(b::NumberAccess::raw(root.head().generation) == b::NumberAccess::raw(view.generation()),
-        "native head anchor was not bound to the returned physical generation");
+            "native head anchor was not bound to the returned physical generation");
     s::verify_mapped_checkpoint(root, view.generation(), represented);
     require(s::recovery_anchor(*root.head().anchor) == represented,
-        "native head changed Journal-owned saved coordinates or attempt identity");
-    require(text(*view.get(bytes("anchor-11"))) == payload, "anchor retry lost a completed operation");
+            "native head changed Journal-owned saved coordinates or attempt identity");
+    require(text(*view.get(bytes("anchor-11"))) == payload,
+            "anchor retry lost a completed operation");
     auto next = storage.begin();
     next->stage_replay_anchor(std::nullopt);
     next->put(bytes("empty-anchor"), bytes("adoption metadata"));
@@ -320,9 +407,9 @@ void native_head_keeps_journal_anchor_across_capacity_retries() {
     require(!new_root.head().anchor, "explicit empty-child anchor retained a prior attempt");
     s::verify_mapped_checkpoint(new_root, newer.generation(), std::nullopt);
     require(root.head().anchor == anchor && text(*view.get(bytes("anchor-0"))) == payload,
-        "later anchor staging changed a retained snapshot");
+            "later anchor staging changed a retained snapshot");
 }
-}
+} // namespace
 
 int main() {
     try {
@@ -332,7 +419,7 @@ int main() {
         admission_failure_and_throwing_hook_do_not_publish();
         caller_authority_spans_multiple_replay_publications();
         native_head_keeps_journal_anchor_across_capacity_retries();
-    } catch (const std::exception& error) {
+    } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
     }

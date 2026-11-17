@@ -14,14 +14,23 @@ namespace m = gyldan::mapped;
 const auto first = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000001"));
 const auto second = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000002"));
 const auto fixture_database_id = c::DatabaseId::from_uuid(first.uuid());
-void require(bool value, const char* message) { if (!value) { throw std::runtime_error(message); } }
-template<class Predicate> void eventually(Predicate&& predicate, const char* message) {
+
+void require(bool value, const char *message) {
+    if (!value) {
+        throw std::runtime_error(message);
+    }
+}
+
+template <class Predicate> void eventually(Predicate &&predicate, const char *message) {
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (!predicate()) {
-        if (std::chrono::steady_clock::now() >= until) { throw std::runtime_error(message); }
+        if (std::chrono::steady_clock::now() >= until) {
+            throw std::runtime_error(message);
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 }
+
 struct Job {
     std::atomic<bool> pending{true};
     std::atomic<bool> replaced{false};
@@ -30,11 +39,22 @@ struct Job {
     std::atomic<unsigned> visits{0};
     std::atomic<unsigned> completed{0};
 };
+
 struct Space {
     std::shared_ptr<Job> job = std::make_shared<Job>();
-    m::Standing standing() const { return job->replaced ? m::Standing::replaced : m::Standing::current; }
-    m::Availability availability() const { return job->ready ? m::Availability::ready : m::Availability::rebuilding; }
-    m::Trust trust() const { return m::Trust::trusted; }
+
+    m::Standing standing() const {
+        return job->replaced ? m::Standing::replaced : m::Standing::current;
+    }
+
+    m::Availability availability() const {
+        return job->ready ? m::Availability::ready : m::Availability::rebuilding;
+    }
+
+    m::Trust trust() const {
+        return m::Trust::trusted;
+    }
+
     m::SealResult seal_next() {
         ++job->visits;
         if (job->fail_once.exchange(false)) {
@@ -48,13 +68,16 @@ struct Space {
         return {m::SealProgress::idle, {}, {}};
     }
 };
+
 using Executor = s::SealExecutor<Space, f::MemoryFolder, f::FixedProcess>;
+
 struct Fixture {
     f::MemoryFolders folders;
     f::MemoryFolder folder = folders.make(f::FolderPath::from_native("seal-executor"));
     std::shared_ptr<const f::FixedProcess> process = std::make_shared<const f::FixedProcess>(
         f::FixedProcess::identified_by(b::Uuid::parse("00000000-0000-4000-8000-000000000003")));
 };
+
 void tickets_gate_independent_publications() {
     Fixture fixture;
     Executor executor(fixture.folder, fixture_database_id, fixture.process);
@@ -62,15 +85,18 @@ void tickets_gate_independent_publications() {
     auto first_ticket = executor.admit(first, early);
     auto second_ticket = executor.admit(second, late);
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
-    require(early.job->visits == 0 && late.job->visits == 0, "staged unpublished work reached the worker");
+    require(early.job->visits == 0 && late.job->visits == 0,
+            "staged unpublished work reached the worker");
     first_ticket->finished();
     eventually([&] { return early.job->completed == 1; }, "published first unit did not seal");
     require(late.job->visits == 0, "another unit's completion released staged work");
     second_ticket->finished();
-    eventually([&] { return late.job->completed == 1; }, "second publication lost its staged context");
+    eventually([&] { return late.job->completed == 1; },
+               "second publication lost its staged context");
     first_ticket->finished();
     require(executor.failures().empty(), "healthy sealing fabricated background errors");
 }
+
 void exclusion_replacement_and_faults_are_background_only() {
     Fixture fixture;
     Executor executor(fixture.folder, fixture_database_id, fixture.process);
@@ -87,16 +113,22 @@ void exclusion_replacement_and_faults_are_background_only() {
     retry.job->fail_once = true;
     auto recoverable = executor.admit(second, retry);
     recoverable->finished();
-    eventually([&] { return retry.job->completed == 1; }, "failed seal job was not retained for retry");
+    eventually([&] { return retry.job->completed == 1; },
+               "failed seal job was not retained for retry");
     require(delayed.job->visits == 0, "retired working set was sealed by an old job");
     const auto failures = executor.failures();
-    require(failures.size() == 1 && failures.front().unit == second && failures.front().stage == s::SealingStage::body_or_seal,
+    require(failures.size() == 1 && failures.front().unit == second &&
+                failures.front().stage == s::SealingStage::body_or_seal,
             "background failure lost its independent unit/phase diagnostic");
     bool exact = false;
-    try { std::rethrow_exception(failures.front().cause); }
-    catch (const f::IoError& error) { exact = error.fault() == f::IoFault::sync_file; }
+    try {
+        std::rethrow_exception(failures.front().cause);
+    } catch (const f::IoError &error) {
+        exact = error.fault() == f::IoFault::sync_file;
+    }
     require(exact, "background retry replaced the original Files failure");
 }
+
 void every_idle_handoff_makes_progress_without_another_publication() {
     Fixture fixture;
     Executor executor(fixture.folder, fixture_database_id, fixture.process);
@@ -105,18 +137,25 @@ void every_idle_handoff_makes_progress_without_another_publication() {
     for (unsigned handoff = 0; handoff != 128; ++handoff) {
         Space job;
         auto ticket = executor.admit(first, job);
-        std::thread completion([ticket] { ticket->finished(); ticket->finished(); });
+        std::thread completion([ticket] {
+            ticket->finished();
+            ticket->finished();
+        });
         completion.join();
-        eventually([&] { return job.job->completed == 1; }, "idle worker lost its only completion notification");
+        eventually([&] { return job.job->completed == 1; },
+                   "idle worker lost its only completion notification");
         require(job.job->completed == 1, "duplicate completion ran a seal job twice");
     }
 }
-}
+} // namespace
+
 int main() {
     try {
         tickets_gate_independent_publications();
         exclusion_replacement_and_faults_are_background_only();
         every_idle_handoff_makes_progress_without_another_publication();
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
     }
-    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

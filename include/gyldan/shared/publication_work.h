@@ -3,7 +3,7 @@
 
 namespace gyldan::shared {
 class PublicationWork {
-public:
+  public:
     virtual ~PublicationWork() = default;
     // Native writer cleanup precedes this notification on success and failure.
     // It only changes ticket state and wakes its executor: no I/O, allocation,

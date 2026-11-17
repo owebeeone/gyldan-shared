@@ -19,100 +19,162 @@ namespace m = gyldan::mapped;
 namespace b = gyldan::base;
 namespace core = gyldan::core;
 using Factory = s::NativeFactory<>;
-const char* fixture_phase = "starting";
-void require(bool accepted, const char* message) { if (!accepted) { throw std::runtime_error(message); } }
-template<class Call> void refused(s::Refusal wanted, Call&& call) {
-    try { call(); } catch (const s::DatabaseRefused& error) { require(error.reason() == wanted, "wrong public named refusal"); return; }
+const char *fixture_phase = "starting";
+
+void require(bool accepted, const char *message) {
+    if (!accepted) {
+        throw std::runtime_error(message);
+    }
+}
+
+template <class Call> void refused(s::Refusal wanted, Call &&call) {
+    try {
+        call();
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == wanted, "wrong public named refusal");
+        return;
+    }
     throw std::runtime_error("expected public named refusal");
 }
+
 struct Place {
     std::filesystem::path parent = std::filesystem::temp_directory_path();
     std::filesystem::path path = parent / ("shared-api-" + s::SystemUuidSource{}.next().text());
+
     Place() {
         // Native fixture setup, explicitly not a qualification of SHR-19's
         // durable recursive-directory creation guarantee on Windows.
         std::filesystem::create_directories(path / ".gyldan");
     }
+
     ~Place() {
         if (path.parent_path() == parent && path.filename().string().starts_with("shared-api-")) {
-            std::error_code error; std::filesystem::remove_all(path, error);
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
         }
     }
 };
+
 struct Fixture {
     Place place;
     f::DiskFolders folders;
-    f::DiskFolders::folder folder = folders.open(f::FolderPath::from_native(place.path / ".gyldan"));
+    f::DiskFolders::folder folder =
+        folders.open(f::FolderPath::from_native(place.path / ".gyldan"));
     core::Uuid database = s::SystemUuidSource{}.next();
     core::Uuid root_id = s::SystemUuidSource{}.next();
     core::Uuid kind, item;
     std::optional<core::Uuid> child;
+
     explicit Fixture(bool make_child = false) {
         fixture_phase = "seeding native files";
         auto process = std::make_shared<const f::SystemProcess>();
         Factory::Context context{
-            .folder = folder, .database = c::DatabaseId::from_uuid(database), .stem = c::DatabaseStem::from_text("native"),
-            .process = process, .boot = {}, .uuids = {}, .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
-            .options = {gyldan::generations::SegmentSize::smallest().bytes()}, .root_unit = c::UnitId::from_uuid(root_id)};
+            .folder = folder,
+            .database = c::DatabaseId::from_uuid(database),
+            .stem = c::DatabaseStem::from_text("native"),
+            .process = process,
+            .boot = {},
+            .uuids = {},
+            .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
+            .options = {gyldan::generations::SegmentSize::smallest().bytes()},
+            .root_unit = c::UnitId::from_uuid(root_id)};
         Factory factory(std::move(context));
         e::BasicDatabase<Factory> engine(database, factory);
-        auto router = s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); }, s::SessionJournalSink{factory.control()});
+        auto router =
+            s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); },
+                             s::SessionJournalSink{factory.control()});
         auto session = engine.open(s::SystemUuidSource{}, std::move(router));
         auto root = session->get_handle("main");
-        require(root.uuid() == root_id && root.database_uuid() == database, "native seed collapsed database and root identities");
+        require(root.uuid() == root_id && root.database_uuid() == database,
+                "native seed collapsed database and root identities");
         root.start_transaction();
-        const auto property = root.create_instance(core::builtins::property_id, "payload", {
-            {"property_type", core::Key::none(), core::Value::string("unknown")},
-            {"required", core::Key::none(), core::Value::boolean(false)}});
+        const auto property = root.create_instance(
+            core::builtins::property_id, "payload",
+            {{"property_type", core::Key::none(), core::Value::string("unknown")},
+             {"required", core::Key::none(), core::Value::boolean(false)}});
         kind = root.create_instance(core::builtins::concept_id, "Thing");
         root.set(kind, "properties", core::Key::text("payload"), core::Value::reference(property));
         item = root.create_instance(kind, "");
         root.set(item, "payload", core::Key::none(), core::Value::string("first"));
         root.commit();
-        root.start_transaction(); root.set(item, "payload", core::Key::none(), core::Value::string("second")); root.commit();
-        if (make_child) { child = root.create_handle(core::HandleMode::overlay).uuid(); }
+        root.start_transaction();
+        root.set(item, "payload", core::Key::none(), core::Value::string("second"));
+        root.commit();
+        if (make_child) {
+            child = root.create_handle(core::HandleMode::overlay).uuid();
+        }
     }
+
     auto selection(s::Access access = s::Access::read_only) {
-        return s::Discovery(folder).select(s::DatabaseSelector::by_id(c::DatabaseId::from_uuid(database)), access);
+        return s::Discovery(folder).select(
+            s::DatabaseSelector::by_id(c::DatabaseId::from_uuid(database)), access);
     }
-    c::KnownFile root_journal() { return selection().root_journal(); }
+
+    c::KnownFile root_journal() {
+        return selection().root_journal();
+    }
+
     core::Uuid numbered_attempt(core::ChangeNumber number) {
         const auto info = root_journal();
-        auto reader = j::JournalReader<f::DiskFolders::folder::file>::open(folder.open(info.name, {f::FileAccess::read_only}));
+        auto reader = j::JournalReader<f::DiskFolders::folder::file>::open(
+            folder.open(info.name, {f::FileAccess::read_only}));
         std::optional<core::Uuid> result;
-        const auto ended = reader.for_each_committed([&](const j::CommittedTransaction& transaction) {
-            const auto body = core::CommitBody::decode(transaction.commit_body);
-            if (body.wire().change && core::RecordFields::change(*body.wire().change) == number) { result = transaction.id.uuid(); }
-        });
-        require(ended.end == j::JournalEnd::clean && result.has_value(), "native journal oracle did not find numbered commit");
+        const auto ended =
+            reader.for_each_committed([&](const j::CommittedTransaction &transaction) {
+                const auto body = core::CommitBody::decode(transaction.commit_body);
+                if (body.wire().change &&
+                    core::RecordFields::change(*body.wire().change) == number) {
+                    result = transaction.id.uuid();
+                }
+            });
+        require(ended.end == j::JournalEnd::clean && result.has_value(),
+                "native journal oracle did not find numbered commit");
         return *result;
     }
+
     core::Uuid root_lifecycle_attempt() {
         const auto info = root_journal();
-        auto reader = j::JournalReader<f::DiskFolders::folder::file>::open(folder.open(info.name, {f::FileAccess::read_only}));
+        auto reader = j::JournalReader<f::DiskFolders::folder::file>::open(
+            folder.open(info.name, {f::FileAccess::read_only}));
         std::optional<core::Uuid> result;
-        reader.for_each_committed([&](const j::CommittedTransaction& transaction) {
-            if (transaction.records.empty()) { return; }
+        reader.for_each_committed([&](const j::CommittedTransaction &transaction) {
+            if (transaction.records.empty()) {
+                return;
+            }
             const auto record = core::Record::decode(transaction.records.front());
-            if (record.wire().kind == core::RecordKind::Root) { result = transaction.id.uuid(); }
+            if (record.wire().kind == core::RecordKind::Root) {
+                result = transaction.id.uuid();
+            }
         });
-        require(result.has_value(), "native root lifecycle absent"); return *result;
+        require(result.has_value(), "native root lifecycle absent");
+        return *result;
     }
+
     core::Uuid abort_attempt() {
         const auto info = root_journal();
-        auto lease = s::Authority(folder).unit(c::DatabaseId::from_uuid(database), c::UnitId::from_uuid(root_id));
+        auto lease = s::Authority(folder).unit(c::DatabaseId::from_uuid(database),
+                                               c::UnitId::from_uuid(root_id));
         f::SystemProcess process;
         using Reopen = j::FileReopener<f::DiskFolders::folder>;
-        using Traits = j::JournalTraits<f::DiskFolders::folder::file, Factory::Proof, f::SystemProcess, Reopen>;
-        auto writer = j::JournalWriter<Traits>::open(folder.open(info.name), lease.held_lock(), process, Reopen{&folder, info.name}, {b::ByteCount::bytes(1)});
+        using Traits = j::JournalTraits<f::DiskFolders::folder::file, Factory::Proof,
+                                        f::SystemProcess, Reopen>;
+        auto writer =
+            j::JournalWriter<Traits>::open(folder.open(info.name), lease.held_lock(), process,
+                                           Reopen{&folder, info.name}, {b::ByteCount::bytes(1)});
         const auto attempt = s::SystemUuidSource{}.next();
         auto transaction = writer.begin(j::TransactionId::from_uuid(attempt));
-        transaction.add(core::encode(core::Records::close(root_id))); transaction.rollback();
+        transaction.add(core::encode(core::Records::close(root_id)));
+        transaction.rollback();
         return attempt;
     }
 };
+
 const auto third_change = core::ChangeNumber::first().next().next();
-auto matching(std::string value) { return core::Conditions::leaf("payload", core::Conditions::equals(core::Value::string(std::move(value)))); }
+
+auto matching(std::string value) {
+    return core::Conditions::leaf("payload",
+                                  core::Conditions::equals(core::Value::string(std::move(value))));
+}
 
 void read_only_public_model_query_history_and_native_outcomes() {
     Fixture fixture;
@@ -121,28 +183,52 @@ void read_only_public_model_query_history_and_native_outcomes() {
     const auto aborted = fixture.abort_attempt();
     fixture_phase = "public readonly open";
     auto opened = s::open(fixture.place.path, s::Access::read_only, {s::ByteCount::bytes(1)});
-    require(opened.database == c::DatabaseId::from_uuid(fixture.database) && opened.opened == s::Opened::as_published, "public read-only identity/disposition wrong");
+    require(opened.database == c::DatabaseId::from_uuid(fixture.database) &&
+                opened.opened == s::Opened::as_published,
+            "public read-only identity/disposition wrong");
     auto root = opened.storage->get_handle("main");
-    require(root.get(fixture.item, "payload") == core::Value::string("second") && root.version().layers().front().change == third_change,
-        "read-only public Engine value/version wrong");
+    require(root.get(fixture.item, "payload") == core::Value::string("second") &&
+                root.version().layers().front().change == third_change,
+            "read-only public Engine value/version wrong");
     auto query = root.find(fixture.kind, matching("second"));
     const auto row = query.next();
-    require(row && row->instance_uuid() == fixture.item && row->concept_uuid() == fixture.kind && !query.next(), "public typed query result wrong");
+    require(row && row->instance_uuid() == fixture.item && row->concept_uuid() == fixture.kind &&
+                !query.next(),
+            "public typed query result wrong");
     auto history = root.property_history({fixture.item, "payload", core::Key::none()});
-    require(history.current() && history.current()->source.change == third_change && history.current()->state.get("payload") == core::Value::string("second"),
-        "public history did not start at newest item state");
-    require(history.previous() && history.current()->source.change == core::ChangeNumber::first().next() &&
-        history.current()->state.get("payload") == core::Value::string("first"), "public history did not reconstruct the earlier instance value");
-    require(!history.previous() && history.next() && history.current()->source.change == third_change, "history boundaries lost their captured position");
-    require(opened.storage->transaction_outcome(fixture.root_id, numbered) == core::TransactionOutcome::committed(third_change), "native numbered outcome not exposed publicly");
-    require(opened.storage->transaction_outcome(fixture.root_id, lifecycle) == core::TransactionOutcome::committed(), "native lifecycle outcome gained a number");
-    require(opened.storage->transaction_outcome(fixture.root_id, aborted) == core::TransactionOutcome::not_committed(), "native abort was not resolved by explicit readonly lookup");
-    require(opened.storage->transaction_outcome(fixture.root_id, s::SystemUuidSource{}.next()).status() == core::TransactionStatus::unknown, "absence fabricated noncommit");
+    require(history.current() && history.current()->source.change == third_change &&
+                history.current()->state.get("payload") == core::Value::string("second"),
+            "public history did not start at newest item state");
+    require(history.previous() &&
+                history.current()->source.change == core::ChangeNumber::first().next() &&
+                history.current()->state.get("payload") == core::Value::string("first"),
+            "public history did not reconstruct the earlier instance value");
+    require(!history.previous() && history.next() &&
+                history.current()->source.change == third_change,
+            "history boundaries lost their captured position");
+    require(opened.storage->transaction_outcome(fixture.root_id, numbered) ==
+                core::TransactionOutcome::committed(third_change),
+            "native numbered outcome not exposed publicly");
+    require(opened.storage->transaction_outcome(fixture.root_id, lifecycle) ==
+                core::TransactionOutcome::committed(),
+            "native lifecycle outcome gained a number");
+    require(opened.storage->transaction_outcome(fixture.root_id, aborted) ==
+                core::TransactionOutcome::not_committed(),
+            "native abort was not resolved by explicit readonly lookup");
+    require(opened.storage->transaction_outcome(fixture.root_id, s::SystemUuidSource{}.next())
+                    .status() == core::TransactionStatus::unknown,
+            "absence fabricated noncommit");
     bool readonly = false;
-    try { root.start_transaction(); } catch (const core::StateError& error) { readonly = error.reason() == core::StateFault::read_only; }
+    try {
+        root.start_transaction();
+    } catch (const core::StateError &error) {
+        readonly = error.reason() == core::StateFault::read_only;
+    }
     require(readonly, "public readonly open granted writer capability");
     const auto listed = s::list(fixture.place.path);
-    require(listed.size() == 1 && listed.front().database == opened.database && listed.front().stem == s::DatabaseStem::from_text("native"), "public inventory missing native database");
+    require(listed.size() == 1 && listed.front().database == opened.database &&
+                listed.front().stem == s::DatabaseStem::from_text("native"),
+            "public inventory missing native database");
 }
 
 void independent_open_writers_live_refresh_and_fixed_snapshots() {
@@ -153,23 +239,36 @@ void independent_open_writers_live_refresh_and_fixed_snapshots() {
     auto writer = first.storage->get_handle("main"), reader = second.storage->get_handle("main");
     auto fixed = reader.fixed();
     auto query = reader.find(fixture.kind, matching("second"));
-    writer.start_transaction(); writer.set(fixture.item, "payload", core::Key::none(), core::Value::string("third"));
+    writer.start_transaction();
+    writer.set(fixture.item, "payload", core::Key::none(), core::Value::string("third"));
     bool busy = false;
-    try { reader.start_transaction(); } catch (const core::WriterBusy&) { busy = true; }
+    try {
+        reader.start_transaction();
+    } catch (const core::WriterBusy &) {
+        busy = true;
+    }
     require(busy, "two independently opened public writers entered the same unit");
     fixture_phase = "busy public open as published";
     auto published = s::open(fixture.place.path);
-    require(published.opened == s::Opened::as_published && published.storage->get_handle("main").get(fixture.item, "payload") == core::Value::string("second"),
-        "busy open did not return ready published snapshot");
+    require(published.opened == s::Opened::as_published &&
+                published.storage->get_handle("main").get(fixture.item, "payload") ==
+                    core::Value::string("second"),
+            "busy open did not return ready published snapshot");
     writer.commit();
     fixture_phase = "public live reader refresh";
-    require(reader.get(fixture.item, "payload") == core::Value::string("third"), "independent live reader did not refresh native publication");
-    require(fixed.get(fixture.item, "payload") == core::Value::string("second") && fixed.version().layers().front().change == third_change,
-        "native publication changed captured fixed snapshot");
+    require(reader.get(fixture.item, "payload") == core::Value::string("third"),
+            "independent live reader did not refresh native publication");
+    require(fixed.get(fixture.item, "payload") == core::Value::string("second") &&
+                fixed.version().layers().front().change == third_change,
+            "native publication changed captured fixed snapshot");
     const auto captured_row = query.next();
-    require(captured_row && captured_row->instance_uuid() == fixture.item && !query.next(), "captured public query followed a later publication");
-    reader.start_transaction(); reader.set(fixture.item, "payload", core::Key::none(), core::Value::string("discarded")); reader.rollback();
-    require(writer.get(fixture.item, "payload") == core::Value::string("third"), "independent rollback changed visible native root");
+    require(captured_row && captured_row->instance_uuid() == fixture.item && !query.next(),
+            "captured public query followed a later publication");
+    reader.start_transaction();
+    reader.set(fixture.item, "payload", core::Key::none(), core::Value::string("discarded"));
+    reader.rollback();
+    require(writer.get(fixture.item, "payload") == core::Value::string("third"),
+            "independent rollback changed visible native root");
 }
 
 void catalog_root_journal_aliases_keep_named_access_policy() {
@@ -178,15 +277,25 @@ void catalog_root_journal_aliases_keep_named_access_policy() {
     const auto alias_stem = c::DatabaseStem::from_text("alias");
     const auto generated = c::name_of(alias_stem, root.header);
     const auto alias = c::FileAccess<f::DiskFolders::folder>::name_from_ascii(generated.text());
-    std::filesystem::create_hard_link(fixture.place.path / ".gyldan" / root.name.native(), fixture.place.path / ".gyldan" / alias.native());
+    std::filesystem::create_hard_link(fixture.place.path / ".gyldan" / root.name.native(),
+                                      fixture.place.path / ".gyldan" / alias.native());
     fixture_phase = "public readonly root alias";
-    auto named = s::open(fixture.place.path, s::DatabaseSelector::by_root_journal(alias), s::Access::read_only);
-    require(named.storage->get_handle("main").get(fixture.item, "payload") == core::Value::string("second"), "readonly alias failed to use actual mapped member naming");
-    auto stem = s::open(fixture.place.path, s::DatabaseSelector::by_stem(alias_stem), s::Access::read_only);
-    require(stem.database == named.database && stem.storage->get_handle("main").uuid() == fixture.root_id, "Catalog-derived alias stem selection failed");
+    auto named = s::open(fixture.place.path, s::DatabaseSelector::by_root_journal(alias),
+                         s::Access::read_only);
+    require(named.storage->get_handle("main").get(fixture.item, "payload") ==
+                core::Value::string("second"),
+            "readonly alias failed to use actual mapped member naming");
+    auto stem =
+        s::open(fixture.place.path, s::DatabaseSelector::by_stem(alias_stem), s::Access::read_only);
+    require(stem.database == named.database &&
+                stem.storage->get_handle("main").uuid() == fixture.root_id,
+            "Catalog-derived alias stem selection failed");
     const auto listed = s::list(fixture.place.path);
-    require(listed.size() == 1 && !listed.front().problems.empty(), "public listing erased alias diagnostics");
-    refused(s::Refusal::second_name, [&] { static_cast<void>(s::open(fixture.place.path, s::DatabaseSelector::by_root_journal(alias))); });
+    require(listed.size() == 1 && !listed.front().problems.empty(),
+            "public listing erased alias diagnostics");
+    refused(s::Refusal::second_name, [&] {
+        static_cast<void>(s::open(fixture.place.path, s::DatabaseSelector::by_root_journal(alias)));
+    });
 }
 
 void renamed_mapped_members_and_missing_unrelated_child_journal() {
@@ -196,39 +305,56 @@ void renamed_mapped_members_and_missing_unrelated_child_journal() {
     require(child.size() == 1, "seed child journal missing");
     fixture.folder.remove(child.front().name);
     unsigned renamed = 0;
-    for (const auto& file : selected.database().files_of(c::UnitId::from_uuid(fixture.root_id))) {
-        if (file.header.role != c::FileRole::unit_root && file.header.role != c::FileRole::unit_segment) { continue; }
+    for (const auto &file : selected.database().files_of(c::UnitId::from_uuid(fixture.root_id))) {
+        if (file.header.role != c::FileRole::unit_root &&
+            file.header.role != c::FileRole::unit_segment) {
+            continue;
+        }
         const auto replacement = "renamed-member-" + std::to_string(++renamed) + ".bin";
-        std::filesystem::rename(fixture.place.path / ".gyldan" / file.name.native(), fixture.place.path / ".gyldan" / replacement);
+        std::filesystem::rename(fixture.place.path / ".gyldan" / file.name.native(),
+                                fixture.place.path / ".gyldan" / replacement);
     }
     require(renamed >= 2, "native rename fixture did not include root and segment");
     fixture_phase = "public renamed members with missing unrelated child";
     auto opened = s::open(fixture.place.path, s::Access::read_only);
-    require(opened.storage->get_handle("main").get(fixture.item, "payload") == core::Value::string("second"), "parent read required unrelated child journal or derived mapped filenames");
+    require(opened.storage->get_handle("main").get(fixture.item, "payload") ==
+                core::Value::string("second"),
+            "parent read required unrelated child journal or derived mapped filenames");
     auto writable = s::open(fixture.place.path);
     auto root = writable.storage->get_handle("main");
-    root.start_transaction(); root.set(fixture.item, "payload", core::Key::none(), core::Value::string("renamed")); root.commit();
-    require(root.get(fixture.item, "payload") == core::Value::string("renamed"), "renamed mapped files could not publish a native update");
+    root.start_transaction();
+    root.set(fixture.item, "payload", core::Key::none(), core::Value::string("renamed"));
+    root.commit();
+    require(root.get(fixture.item, "payload") == core::Value::string("renamed"),
+            "renamed mapped files could not publish a native update");
 }
 
 void copied_folder_has_independent_runtime_and_outcome_evidence() {
     Fixture fixture;
     Place copied;
-    for (const auto& entry : std::filesystem::directory_iterator(fixture.place.path / ".gyldan")) {
-        if (entry.is_regular_file()) { std::filesystem::copy_file(entry.path(), copied.path / ".gyldan" / entry.path().filename()); }
+    for (const auto &entry : std::filesystem::directory_iterator(fixture.place.path / ".gyldan")) {
+        if (entry.is_regular_file()) {
+            std::filesystem::copy_file(entry.path(),
+                                       copied.path / ".gyldan" / entry.path().filename());
+        }
     }
     fixture_phase = "copied native database isolation";
     auto original = s::open(fixture.place.path), clone = s::open(copied.path, s::Access::read_only);
     auto first = original.storage->get_handle("main"), second = clone.storage->get_handle("main");
-    require(original.database == clone.database && first.uuid() == second.uuid() && first.database() != second.database() && !(first == second),
-        "copied persisted UUIDs collapsed runtime database identity");
-    first.start_transaction(); first.set(fixture.item, "payload", core::Key::none(), core::Value::string("original only"));
+    require(original.database == clone.database && first.uuid() == second.uuid() &&
+                first.database() != second.database() && !(first == second),
+            "copied persisted UUIDs collapsed runtime database identity");
+    first.start_transaction();
+    first.set(fixture.item, "payload", core::Key::none(), core::Value::string("original only"));
     const auto committed = first.commit();
     const auto attempt = fixture.numbered_attempt(committed);
-    require(original.storage->transaction_outcome(fixture.root_id, attempt) == core::TransactionOutcome::committed(committed) &&
-        clone.storage->transaction_outcome(fixture.root_id, attempt).status() == core::TransactionStatus::unknown,
-        "copied location resolved another folder's newer attempt");
-    require(second.get(fixture.item, "payload") == core::Value::string("second"), "copied native contents followed original publication");
+    require(original.storage->transaction_outcome(fixture.root_id, attempt) ==
+                    core::TransactionOutcome::committed(committed) &&
+                clone.storage->transaction_outcome(fixture.root_id, attempt).status() ==
+                    core::TransactionStatus::unknown,
+            "copied location resolved another folder's newer attempt");
+    require(second.get(fixture.item, "payload") == core::Value::string("second"),
+            "copied native contents followed original publication");
 }
 
 void ordinary_commits_complete_seals_on_the_background_executor() {
@@ -236,87 +362,140 @@ void ordinary_commits_complete_seals_on_the_background_executor() {
     fixture_phase = "ordinary native background sealing";
     auto opened = s::open(fixture.place.path);
     auto root = opened.storage->get_handle("main");
-    const auto before = fixture.selection().database().segments(c::UnitId::from_uuid(fixture.root_id));
+    const auto before =
+        fixture.selection().database().segments(c::UnitId::from_uuid(fixture.root_id));
     for (unsigned round = 0; round < 4; ++round) {
         root.start_transaction();
-        root.set_store("blob", core::Key::none(), core::Value::string(std::string(20000, static_cast<char>('a' + round))));
+        root.set_store("blob", core::Key::none(),
+                       core::Value::string(std::string(20000, static_cast<char>('a' + round))));
         root.commit();
     }
-    const auto admission = s::UnitCatalog(fixture.folder, c::DatabaseId::from_uuid(fixture.database), f::SystemBoot{}).
-        current(c::UnitId::from_uuid(fixture.root_id));
-    auto space = m::SegmentFiles<>::open(fixture.folder, admission.spec, m::Access::reader, f::SystemBoot{}, f::SystemUuidSource{});
-    const auto after = fixture.selection().database().segments(c::UnitId::from_uuid(fixture.root_id));
-    require(after.size() > before.size(), "background seal fixture did not roll into another segment");
+    const auto admission =
+        s::UnitCatalog(fixture.folder, c::DatabaseId::from_uuid(fixture.database), f::SystemBoot{})
+            .current(c::UnitId::from_uuid(fixture.root_id));
+    auto space = m::SegmentFiles<>::open(fixture.folder, admission.spec, m::Access::reader,
+                                         f::SystemBoot{}, f::SystemUuidSource{});
+    const auto after =
+        fixture.selection().database().segments(c::UnitId::from_uuid(fixture.root_id));
+    require(after.size() > before.size(),
+            "background seal fixture did not roll into another segment");
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     bool completed = false;
     while (!completed && std::chrono::steady_clock::now() < deadline) {
-        for (const auto& segment : after) {
+        for (const auto &segment : after) {
             const auto coordinate = segment.header.coordinates.segment_number();
-            if (!coordinate) { continue; }
+            if (!coordinate) {
+                continue;
+            }
             const auto raw = b::NumberAccess::raw(*coordinate);
-            require(raw <= std::numeric_limits<std::uint16_t>::max(), "Catalog admitted an invalid segment coordinate");
+            require(raw <= std::numeric_limits<std::uint16_t>::max(),
+                    "Catalog admitted an invalid segment coordinate");
             const auto number = m::SegmentNumber::at(static_cast<std::uint16_t>(raw));
-            if (space.sealed_by(number) && space.check_seal(number) == m::SealCheck::matches) { completed = true; }
+            if (space.sealed_by(number) && space.check_seal(number) == m::SealCheck::matches) {
+                completed = true;
+            }
         }
-        if (!completed) { std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+        if (!completed) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
     require(completed, "ordinary public commits lost their exact background seal jobs");
-    for (const auto& error : opened.storage->sealing_failures()) {
-        if (error.stage == s::SealingStage::body_or_seal) { std::rethrow_exception(error.cause); }
+    for (const auto &error : opened.storage->sealing_failures()) {
+        if (error.stage == s::SealingStage::body_or_seal) {
+            std::rethrow_exception(error.cause);
+        }
     }
     require(root.try_get_store("blob") == core::Value::string(std::string(20000, 'd')),
             "background sealing changed the acknowledged model value");
 }
 
-
 struct FailedMapping {
     f::Mapping mapping;
     inline static bool fail_next = false;
-    static constexpr auto unit() noexcept { return f::Mapping::unit(); }
-    static FailedMapping map(f::DiskFolders::folder::file& file, b::Alignment alignment, f::MappingAccess access,
+
+    static constexpr auto unit() noexcept {
+        return f::Mapping::unit();
+    }
+
+    static FailedMapping map(f::DiskFolders::folder::file &file, b::Alignment alignment,
+                             f::MappingAccess access,
                              f::AddressLimit limit = f::AddressLimit::none()) {
         if (std::exchange(fail_next, false)) {
-            throw f::IoError(f::IoFault::map, std::make_error_code(std::errc::not_enough_memory), f::IoSubject::system(f::SystemResource::address_space));
+            throw f::IoError(f::IoFault::map, std::make_error_code(std::errc::not_enough_memory),
+                             f::IoSubject::system(f::SystemResource::address_space));
         }
         return {f::Mapping::map(file, alignment, access, limit)};
     }
-    auto base() const noexcept { return mapping.base(); }
-    auto length() const noexcept { return mapping.length(); }
-    auto access() const noexcept { return mapping.access(); }
-    void make_read_only() { mapping.make_read_only(); }
-    auto make_durable(b::ByteOffset at, b::ByteCount count) { return mapping.make_durable(at, count); }
+
+    auto base() const noexcept {
+        return mapping.base();
+    }
+
+    auto length() const noexcept {
+        return mapping.length();
+    }
+
+    auto access() const noexcept {
+        return mapping.access();
+    }
+
+    void make_read_only() {
+        mapping.make_read_only();
+    }
+
+    auto make_durable(b::ByteOffset at, b::ByteCount count) {
+        return mapping.make_durable(at, count);
+    }
 };
+
 struct FailedMapTraits : s::DiskTraits {
-    using mapped_traits = m::MappedTraits<folders::folder, FailedMapping, f::Reservation, boot, uuid_source>;
+    using mapped_traits =
+        m::MappedTraits<folders::folder, FailedMapping, f::Reservation, boot, uuid_source>;
     using space = m::SegmentFiles<mapped_traits>;
 };
+
 void public_native_mapping_io_failure_keeps_original_fault() {
     Fixture fixture;
     fixture_phase = "public native mapping I/O failure";
     FailedMapping::fail_next = true;
     bool io = false;
     try {
-        static_cast<void>(s::Database<FailedMapTraits>::open(fixture.folders, f::FolderPath::from_native(fixture.place.path), s::Access::read_only));
-    } catch (const s::IoError& error) {
-        io = error.fault() == f::IoFault::map && error.code() == std::errc::not_enough_memory && error.subject().system() == f::SystemResource::address_space;
+        static_cast<void>(s::Database<FailedMapTraits>::open(
+            fixture.folders, f::FolderPath::from_native(fixture.place.path), s::Access::read_only));
+    } catch (const s::IoError &error) {
+        io = error.fault() == f::IoFault::map && error.code() == std::errc::not_enough_memory &&
+             error.subject().system() == f::SystemResource::address_space;
     }
-    require(io && !FailedMapping::fail_next, "public native open reclassified provider I/O as a format/refusal outcome");
+    require(io && !FailedMapping::fail_next,
+            "public native open reclassified provider I/O as a format/refusal outcome");
 }
-}
+} // namespace
+
 int main() {
-    struct Case { const char* name; void (*run)(); };
+    struct Case {
+        const char *name;
+        void (*run)();
+    };
+
     const Case cases[]{
-        {"readonly model/history/outcomes", read_only_public_model_query_history_and_native_outcomes},
-        {"writer exclusion/live snapshots", independent_open_writers_live_refresh_and_fixed_snapshots},
+        {"readonly model/history/outcomes",
+         read_only_public_model_query_history_and_native_outcomes},
+        {"writer exclusion/live snapshots",
+         independent_open_writers_live_refresh_and_fixed_snapshots},
         {"readonly alias policy", catalog_root_journal_aliases_keep_named_access_policy},
-        {"renames/missing unrelated child", renamed_mapped_members_and_missing_unrelated_child_journal},
+        {"renames/missing unrelated child",
+         renamed_mapped_members_and_missing_unrelated_child_journal},
         {"copied database isolation", copied_folder_has_independent_runtime_and_outcome_evidence},
         {"ordinary background seals", ordinary_commits_complete_seals_on_the_background_executor},
         {"native I/O boundary", public_native_mapping_io_failure_keeps_original_fault}};
     unsigned failures = 0;
-    for (const auto& check : cases) {
-        try { check.run(); }
-        catch (const std::exception& error) { ++failures; std::cerr << check.name << " at " << fixture_phase << ": " << error.what() << '\n'; }
+    for (const auto &check : cases) {
+        try {
+            check.run();
+        } catch (const std::exception &error) {
+            ++failures;
+            std::cerr << check.name << " at " << fixture_phase << ": " << error.what() << '\n';
+        }
     }
     return failures == 0 ? 0 : 1;
 }

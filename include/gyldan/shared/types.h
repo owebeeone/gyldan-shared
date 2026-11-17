@@ -36,61 +36,137 @@ using FileName = files::FileName;
 
 enum class Access { read_write, read_only };
 enum class Opened { as_found, brought_up_to_date, rebuilt, as_published };
-struct Options { std::optional<ByteCount> segment_size; };
-struct UnitOpened { UnitId unit; Opened opened; };
+
+struct Options {
+    std::optional<ByteCount> segment_size;
+};
+
+struct UnitOpened {
+    UnitId unit;
+    Opened opened;
+};
 
 enum class SelectorKind { only_database, database_id, stem, root_journal };
+
 class DatabaseSelector {
     SelectorKind kind_;
     std::optional<DatabaseId> database_;
     std::optional<DatabaseStem> stem_;
     std::optional<files::FileName> journal_;
+
     explicit DatabaseSelector(SelectorKind kind) : kind_(kind) {}
-public:
-    static DatabaseSelector only_database() { return DatabaseSelector(SelectorKind::only_database); }
+
+  public:
+    static DatabaseSelector only_database() {
+        return DatabaseSelector(SelectorKind::only_database);
+    }
+
     static DatabaseSelector by_id(DatabaseId database) {
-        auto result = DatabaseSelector(SelectorKind::database_id); result.database_ = database; return result;
+        auto result = DatabaseSelector(SelectorKind::database_id);
+        result.database_ = database;
+        return result;
     }
+
     static DatabaseSelector by_stem(DatabaseStem stem) {
-        auto result = DatabaseSelector(SelectorKind::stem); result.stem_ = std::move(stem); return result;
+        auto result = DatabaseSelector(SelectorKind::stem);
+        result.stem_ = std::move(stem);
+        return result;
     }
+
     static DatabaseSelector by_root_journal(files::FileName journal) {
-        auto result = DatabaseSelector(SelectorKind::root_journal); result.journal_ = std::move(journal); return result;
+        auto result = DatabaseSelector(SelectorKind::root_journal);
+        result.journal_ = std::move(journal);
+        return result;
     }
-    SelectorKind kind() const noexcept { return kind_; }
-    const std::optional<DatabaseId>& database() const noexcept { return database_; }
-    const std::optional<DatabaseStem>& stem() const noexcept { return stem_; }
-    const std::optional<files::FileName>& root_journal() const noexcept { return journal_; }
+
+    SelectorKind kind() const noexcept {
+        return kind_;
+    }
+
+    const std::optional<DatabaseId> &database() const noexcept {
+        return database_;
+    }
+
+    const std::optional<DatabaseStem> &stem() const noexcept {
+        return stem_;
+    }
+
+    const std::optional<files::FileName> &root_journal() const noexcept {
+        return journal_;
+    }
 };
 
 enum class Refusal {
-    no_database, several_databases, busy, rebuilding, journal_missing,
-    journal_damaged, journal_invalid, journal_mismatch, not_trusted,
-    files_replaced, duplicate_file, second_name, role_conflict,
-    lineage_mismatch, lineage_cycle, unsupported_format, boot_unknown
+    no_database,
+    several_databases,
+    busy,
+    rebuilding,
+    journal_missing,
+    journal_damaged,
+    journal_invalid,
+    journal_mismatch,
+    not_trusted,
+    files_replaced,
+    duplicate_file,
+    second_name,
+    role_conflict,
+    lineage_mismatch,
+    lineage_cycle,
+    unsupported_format,
+    boot_unknown
 };
+
 class DatabaseRefused : public std::runtime_error {
     Refusal reason_;
     std::optional<UnitId> unit_;
     std::optional<FileId> file_;
     std::optional<JournalPosition> position_;
-public:
+
+  public:
     explicit DatabaseRefused(Refusal reason, std::optional<UnitId> unit = {},
-                             std::optional<FileId> file = {}, std::optional<JournalPosition> position = {})
-        : std::runtime_error("shared database refused"), reason_(reason), unit_(unit), file_(file), position_(std::move(position)) {}
-    Refusal refusal() const noexcept { return reason_; }
-    Refusal reason() const noexcept { return reason_; }
-    const std::optional<UnitId>& unit() const noexcept { return unit_; }
-    const std::optional<FileId>& file() const noexcept { return file_; }
-    const std::optional<JournalPosition>& position() const noexcept { return position_; }
+                             std::optional<FileId> file = {},
+                             std::optional<JournalPosition> position = {})
+        : std::runtime_error("shared database refused"), reason_(reason), unit_(unit), file_(file),
+          position_(std::move(position)) {}
+
+    Refusal refusal() const noexcept {
+        return reason_;
+    }
+
+    Refusal reason() const noexcept {
+        return reason_;
+    }
+
+    const std::optional<UnitId> &unit() const noexcept {
+        return unit_;
+    }
+
+    const std::optional<FileId> &file() const noexcept {
+        return file_;
+    }
+
+    const std::optional<JournalPosition> &position() const noexcept {
+        return position_;
+    }
 };
 
 enum class Point {
-    state_built, record_durable, state_visible, journal_made, working_copy_made,
-    applying_change, rebuild_started, old_files_marked, new_files_in_place
+    state_built,
+    record_durable,
+    state_visible,
+    journal_made,
+    working_copy_made,
+    applying_change,
+    rebuild_started,
+    old_files_marked,
+    new_files_in_place
 };
-template<class Observer>
-concept Watch = requires(Observer& observer, Point point, UnitId unit) { observer.reached(point, unit); };
-struct NoWatch { void reached(Point, UnitId) const noexcept {} };
+template <class Observer>
+concept Watch =
+    requires(Observer &observer, Point point, UnitId unit) { observer.reached(point, unit); };
+
+struct NoWatch {
+    void reached(Point, UnitId) const noexcept {}
+};
 
 } // namespace gyldan::shared

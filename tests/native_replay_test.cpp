@@ -14,22 +14,43 @@ namespace f = gyldan::files;
 namespace b = gyldan::base;
 namespace core = gyldan::core;
 static_assert(std::same_as<s::NativeReplayTraits::mark_type, s::JournalPublication>);
-void require(bool accepted, const char* message) { if (!accepted) { throw std::runtime_error(message); } }
+
+void require(bool accepted, const char *message) {
+    if (!accepted) {
+        throw std::runtime_error(message);
+    }
+}
+
 b::Uuid id(unsigned number) {
     b::Uuid::Bytes bytes{};
-    for (unsigned part = 0; part < 4; ++part) { bytes[15 - part] = static_cast<std::uint8_t>(number >> (part * 8)); }
+    for (unsigned part = 0; part < 4; ++part) {
+        bytes[15 - part] = static_cast<std::uint8_t>(number >> (part * 8));
+    }
     return b::Uuid::from_bytes(bytes);
 }
-auto owner() { return c::UnitId::from_uuid(id(10)); }
-auto attempt(unsigned n) { return j::TransactionId::from_uuid(id(n)); }
-template<class Call> void refused(s::Refusal wanted, Call&& call) {
-    try { call(); }
-    catch (const s::DatabaseRefused& error) { require(error.reason() == wanted, "wrong native replay refusal"); return; }
+
+auto owner() {
+    return c::UnitId::from_uuid(id(10));
+}
+
+auto attempt(unsigned n) {
+    return j::TransactionId::from_uuid(id(n));
+}
+
+template <class Call> void refused(s::Refusal wanted, Call &&call) {
+    try {
+        call();
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == wanted, "wrong native replay refusal");
+        return;
+    }
     throw std::runtime_error("expected native replay refusal");
 }
+
 struct Fixture {
     using Reopen = j::FileReopener<f::MemoryFolder>;
-    using Writer = j::JournalWriter<j::JournalTraits<f::MemoryFile, f::MemoryLock, f::FixedProcess, Reopen>>;
+    using Writer =
+        j::JournalWriter<j::JournalTraits<f::MemoryFile, f::MemoryLock, f::FixedProcess, Reopen>>;
     using Reader = j::JournalReader<f::MemoryFile>;
     using Stream = s::NativeReplayStream<f::MemoryFile>;
     f::MemoryFolders folders;
@@ -37,44 +58,78 @@ struct Fixture {
     f::FileName filename = f::FileName::from_native("main.jrnl");
     f::FixedProcess process = f::FixedProcess::identified_by(id(900));
     f::MemoryLock held{f::MemoryLock::name_type{folder, f::FileName::from_native("replay.writer")}};
+
     explicit Fixture(j::RecordEncoding encoding = j::RecordEncoding::of(1)) {
         c::Catalog<c::CatalogTraits<f::MemoryFolder>> catalog(folder, j::kind_readers());
-        const c::CommonHeader common{c::FileKind::journal(), {c::MajorVersion::of(1), c::MinorVersion::of(0)},
-            c::CommonVersion::current(), c::DatabaseId::from_uuid(id(1)), c::FileId::from_uuid(id(100)),
-            owner(), c::FileRole::root_journal, c::Coordinates::none(), {}, {}};
-        const c::NamingContext naming{c::DatabaseStem::from_text("main"), {common.database, common.unit, {}}};
-        j::JournalHeader header; header.records = encoding;
+        const c::CommonHeader common{c::FileKind::journal(),
+                                     {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                     c::CommonVersion::current(),
+                                     c::DatabaseId::from_uuid(id(1)),
+                                     c::FileId::from_uuid(id(100)),
+                                     owner(),
+                                     c::FileRole::root_journal,
+                                     c::Coordinates::none(),
+                                     {},
+                                     {}};
+        const c::NamingContext naming{c::DatabaseStem::from_text("main"),
+                                      {common.database, common.unit, {}}};
+        j::JournalHeader header;
+        header.records = encoding;
         filename = j::create_journal(catalog, naming, common, header).name;
     }
-    auto read_file() { return folder.open(filename, {f::FileAccess::read_only}); }
-    Writer writer() { return Writer::open(folder.open(filename), held, process, Reopen{&folder, filename}, {b::ByteCount::bytes(1)}); }
-    Reader reader() { return Reader::open(read_file()); }
-    Stream stream(std::optional<s::JournalPublication> start = {}) { return Stream::open(read_file(), owner(), std::move(start)); }
+
+    auto read_file() {
+        return folder.open(filename, {f::FileAccess::read_only});
+    }
+
+    Writer writer() {
+        return Writer::open(folder.open(filename), held, process, Reopen{&folder, filename},
+                            {b::ByteCount::bytes(1)});
+    }
+
+    Reader reader() {
+        return Reader::open(read_file());
+    }
+
+    Stream stream(std::optional<s::JournalPublication> start = {}) {
+        return Stream::open(read_file(), owner(), std::move(start));
+    }
+
     static auto lifecycle(core::ChangeNumber after = core::ChangeNumber::before_first()) {
         return core::Commits::make(std::nullopt, after, {}, {});
     }
-    static j::JournalPosition root(Writer& writer, unsigned transaction = 200) {
+
+    static j::JournalPosition root(Writer &writer, unsigned transaction = 200) {
         auto tx = writer.begin(attempt(transaction));
         tx.add(core::encode(core::Records::root(owner().uuid(), "main")));
         return tx.commit(core::encode(lifecycle()));
     }
-    static j::JournalPosition change(Writer& writer, unsigned transaction = 201) {
+
+    static j::JournalPosition change(Writer &writer, unsigned transaction = 201) {
         auto tx = writer.begin(attempt(transaction));
-        tx.add(core::encode(core::Records::begin(owner().uuid(), core::Version({{owner().uuid(), core::ChangeNumber::before_first()}}))));
-        tx.add(core::encode(core::Records::set_store("setting", core::Key::none(), core::Value::string("value"))));
-        const auto body = core::Commits::make(core::ChangeNumber::first(), core::ChangeNumber::before_first(),
+        tx.add(core::encode(core::Records::begin(
+            owner().uuid(),
+            core::Version({{owner().uuid(), core::ChangeNumber::before_first()}}))));
+        tx.add(core::encode(
+            core::Records::set_store("setting", core::Key::none(), core::Value::string("value"))));
+        const auto body = core::Commits::make(
+            core::ChangeNumber::first(), core::ChangeNumber::before_first(),
             {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {});
         return tx.commit(body.encoded());
     }
-    static j::JournalPosition child(Writer& writer, unsigned transaction = 202) {
+
+    static j::JournalPosition child(Writer &writer, unsigned transaction = 202) {
         auto tx = writer.begin(attempt(transaction));
-        tx.add(core::encode(core::Records::child(id(11), owner().uuid(), core::HandleMode::overlay,
-            core::Version({{owner().uuid(), core::ChangeNumber::first()}}))));
+        tx.add(core::encode(
+            core::Records::child(id(11), owner().uuid(), core::HandleMode::overlay,
+                                 core::Version({{owner().uuid(), core::ChangeNumber::first()}}))));
         return tx.commit(core::encode(lifecycle(core::ChangeNumber::first())));
     }
 };
+
 void native_positions_owning_documents_and_child_parent() {
-    Fixture fixture; auto writer = fixture.writer();
+    Fixture fixture;
+    auto writer = fixture.writer();
     const auto beginning = writer.position();
     const auto root_end = Fixture::root(writer);
     auto aborted = writer.begin(attempt(299));
@@ -85,84 +140,134 @@ void native_positions_owning_documents_and_child_parent() {
     const auto child_end = Fixture::child(writer);
     std::optional<s::NativeChangeRecords> retained;
     auto stream = fixture.stream();
-    require(stream.beginning().before == beginning && !stream.beginning().previous, "stream fabricated native first position");
+    require(stream.beginning().before == beginning && !stream.beginning().previous,
+            "stream fabricated native first position");
     unsigned count = 0;
-    const auto ended = stream.for_each([&](s::NativeChangeRecords change, const j::JournalPosition& end) {
-        require(change.handle == owner().uuid(), "change lost its journal owner");
-        const auto encoded = s::NativeMarkEncoding{}(change.before);
-        const auto mark = s::JournalPublication::decode(encoded);
-        require(mark.before == change.before.before && mark.previous == change.before.previous, "mark encoding changed native replay identity");
-        if (count == 0) {
-            require(change.transaction == id(200) && change.before.before == beginning && !change.before.previous && end == root_end, "root before/end differs from native writer");
-        } else if (count == 1) {
-            require(change.transaction == id(201) && change.before.before == change_before && change.before.previous == attempt(200) && end == change_end, "prior commit UUID/position was not threaded across abort");
-            retained = std::move(change);
-        } else if (count == 2) {
-            require(change.transaction == id(202) && change.before.before == change_end && change.before.previous == attempt(201) && end == child_end, "child replay lost native prior identity");
-            require(change.records.front().wire().kind == core::RecordKind::Child &&
-                core::RecordFields::uuid(change.records.front().wire().child->handle) == id(11), "child record was translated to parent target");
-        } else { throw std::runtime_error("unexpected replay unit"); }
-        ++count;
-    });
-    require(ended.end == j::JournalEnd::clean && count == 3, "native stream did not return each complete committed unit");
-    require(retained && retained->records.size() == 2 && retained->records[1].wire().set_store->property == "setting" &&
-        retained->records[1].wire().set_store->value.text == std::optional<std::string_view>("value"), "owning decoded wire fields outlived their bytes");
+    const auto ended =
+        stream.for_each([&](s::NativeChangeRecords change, const j::JournalPosition &end) {
+            require(change.handle == owner().uuid(), "change lost its journal owner");
+            const auto encoded = s::NativeMarkEncoding{}(change.before);
+            const auto mark = s::JournalPublication::decode(encoded);
+            require(mark.before == change.before.before && mark.previous == change.before.previous,
+                    "mark encoding changed native replay identity");
+            if (count == 0) {
+                require(change.transaction == id(200) && change.before.before == beginning &&
+                            !change.before.previous && end == root_end,
+                        "root before/end differs from native writer");
+            } else if (count == 1) {
+                require(change.transaction == id(201) && change.before.before == change_before &&
+                            change.before.previous == attempt(200) && end == change_end,
+                        "prior commit UUID/position was not threaded across abort");
+                retained = std::move(change);
+            } else if (count == 2) {
+                require(change.transaction == id(202) && change.before.before == change_end &&
+                            change.before.previous == attempt(201) && end == child_end,
+                        "child replay lost native prior identity");
+                require(change.records.front().wire().kind == core::RecordKind::Child &&
+                            core::RecordFields::uuid(change.records.front().wire().child->handle) ==
+                                id(11),
+                        "child record was translated to parent target");
+            } else {
+                throw std::runtime_error("unexpected replay unit");
+            }
+            ++count;
+        });
+    require(ended.end == j::JournalEnd::clean && count == 3,
+            "native stream did not return each complete committed unit");
+    require(retained && retained->records.size() == 2 &&
+                retained->records[1].wire().set_store->property == "setting" &&
+                retained->records[1].wire().set_store->value.text ==
+                    std::optional<std::string_view>("value"),
+            "owning decoded wire fields outlived their bytes");
     auto suffix = fixture.stream(s::JournalPublication{root_end, attempt(200)});
     unsigned suffix_count = 0;
-    suffix.for_each([&](const s::NativeChangeRecords& change, const auto&) {
-        require(change.transaction != id(200), "suffix replay repeated represented root"); ++suffix_count;
+    suffix.for_each([&](const s::NativeChangeRecords &change, const auto &) {
+        require(change.transaction != id(200), "suffix replay repeated represented root");
+        ++suffix_count;
     });
     require(suffix_count == 2, "suffix replay lost committed input");
     bool wrong = false;
-    try { static_cast<void>(fixture.stream(s::JournalPublication{root_end, attempt(999)})); }
-    catch (const j::JournalDamaged&) { wrong = true; }
+    try {
+        static_cast<void>(fixture.stream(s::JournalPublication{root_end, attempt(999)}));
+    } catch (const j::JournalDamaged &) {
+        wrong = true;
+    }
     require(wrong, "suffix accepted a forged preceding UUID");
 }
+
 void fixed_eof_rescans_and_copied_location() {
-    Fixture fixture; auto writer = fixture.writer(); Fixture::root(writer);
+    Fixture fixture;
+    auto writer = fixture.writer();
+    Fixture::root(writer);
     auto file = fixture.read_file();
     const auto bytes = file.read(b::ByteOffset::zero(), file.length());
     auto copy = fixture.folders.make(f::FolderPath::from_native("/native-replay-copy"));
-    copy.create(fixture.filename, [&](auto& output) { output.append(bytes); });
-    auto copied = Fixture::Stream::open(copy.open(fixture.filename, {f::FileAccess::read_only}), owner());
+    copy.create(fixture.filename, [&](auto &output) { output.append(bytes); });
+    auto copied =
+        Fixture::Stream::open(copy.open(fixture.filename, {f::FileAccess::read_only}), owner());
     auto captured = fixture.stream();
     unsigned count = 0;
-    captured.for_each([&](const auto&, const auto&) { ++count; Fixture::change(writer); });
+    captured.for_each([&](const auto &, const auto &) {
+        ++count;
+        Fixture::change(writer);
+    });
     require(count == 1, "first scan followed concurrent journal growth");
     count = 0;
-    captured.for_each([&](const auto&, const auto&) { ++count; });
+    captured.for_each([&](const auto &, const auto &) { ++count; });
     require(count == 1, "rescan recaptured a newer EOF");
     count = 0;
-    copied.for_each([&](const auto&, const auto&) { ++count; });
+    copied.for_each([&](const auto &, const auto &) { ++count; });
     require(count == 1, "copied identities redirected input to original location");
     auto fresh = fixture.stream();
     count = 0;
-    fresh.for_each([&](const auto&, const auto&) { ++count; });
+    fresh.for_each([&](const auto &, const auto &) { ++count; });
     require(count == 2, "fresh capture did not admit later commit");
 }
+
 // A protocol observer, not another model. Engine alone chooses the effective
 // records and owns the immutable source envelope paired with each plan.
 struct ReplayProbe {
-    struct Candidate { s::JournalPublication mark; };
+    struct Candidate {
+        s::JournalPublication mark;
+    };
+
     unsigned preparations = 0, effects = 0, publications = 0, aborts = 0;
-    Candidate prepare(const gyldan::engine::BasicReplayHeader<s::JournalPublication>& header) {
+
+    Candidate prepare(const gyldan::engine::BasicReplayHeader<s::JournalPublication> &header) {
         ++preparations;
-        require(s::NativeMarkEncoding{}(header.before) == header.before.encode(), "receiver encoded a different native mark");
+        require(s::NativeMarkEncoding{}(header.before) == header.before.encode(),
+                "receiver encoded a different native mark");
         return {header.before};
     }
-    void apply(Candidate&, const core::Record& record, std::optional<core::OperationNumber> operation) {
-        require(record.wire().kind == core::RecordKind::SetStore && operation == core::OperationNumber::first(), "Engine replay did not choose the actual effective record");
+
+    void apply(Candidate &, const core::Record &record,
+               std::optional<core::OperationNumber> operation) {
+        require(record.wire().kind == core::RecordKind::SetStore &&
+                    operation == core::OperationNumber::first(),
+                "Engine replay did not choose the actual effective record");
         ++effects;
     }
-    void publish(Candidate&) { ++publications; }
-    void abort(Candidate&) noexcept { ++aborts; }
+
+    void publish(Candidate &) {
+        ++publications;
+    }
+
+    void abort(Candidate &) noexcept {
+        ++aborts;
+    }
 };
+
 void public_engine_plan_pairs_the_native_prior_mark() {
-    Fixture fixture; auto writer = fixture.writer(); Fixture::root(writer); Fixture::change(writer);
+    Fixture fixture;
+    auto writer = fixture.writer();
+    Fixture::root(writer);
+    Fixture::change(writer);
     auto stream = fixture.stream();
     std::optional<s::NativeChangeRecords> source;
-    stream.for_each([&](s::NativeChangeRecords change, const auto&) {
-        if (change.transaction == id(201)) { source = std::move(change); }
+    stream.for_each([&](s::NativeChangeRecords change, const auto &) {
+        if (change.transaction == id(201)) {
+            source = std::move(change);
+        }
     });
     require(source.has_value(), "missing native change fixture");
     auto plan = gyldan::engine::validate_change(*source);
@@ -170,88 +275,133 @@ void public_engine_plan_pairs_the_native_prior_mark() {
     altered.before.previous = attempt(999);
     ReplayProbe probe;
     bool mismatch = false;
-    try { gyldan::engine::apply_change(probe, altered, plan); }
-    catch (const b::Damaged&) { mismatch = true; }
-    require(mismatch && probe.preparations == 0, "foreign opaque prior mark reached receiver prepare");
+    try {
+        gyldan::engine::apply_change(probe, altered, plan);
+    } catch (const b::Damaged &) {
+        mismatch = true;
+    }
+    require(mismatch && probe.preparations == 0,
+            "foreign opaque prior mark reached receiver prepare");
     source.reset();
     gyldan::engine::apply_change(probe, plan);
-    require(probe.preparations == 1 && probe.effects == 1 && probe.publications == 1 && probe.aborts == 0,
-        "owning public plan did not apply once through the receiver protocol");
+    require(probe.preparations == 1 && probe.effects == 1 && probe.publications == 1 &&
+                probe.aborts == 0,
+            "owning public plan did not apply once through the receiver protocol");
 }
+
 void decoding_refusals_and_limits() {
     {
         Fixture fixture(j::RecordEncoding::of(99));
         refused(s::Refusal::unsupported_format, [&] { static_cast<void>(fixture.stream()); });
     }
     {
-        Fixture fixture; auto writer = fixture.writer();
+        Fixture fixture;
+        auto writer = fixture.writer();
         auto tx = writer.begin(attempt(210));
         tx.add(core::encode(core::Records::root(id(99), "wrong-owner")));
         tx.commit(core::encode(Fixture::lifecycle()));
         auto stream = fixture.stream();
-        refused(s::Refusal::journal_mismatch, [&] { stream.for_each([](const auto&, const auto&) {}); });
+        refused(s::Refusal::journal_mismatch,
+                [&] { stream.for_each([](const auto &, const auto &) {}); });
     }
     {
-        Fixture fixture; auto writer = fixture.writer();
-        auto tx = writer.begin(attempt(211)); tx.add(b::view_of("not-Core")); tx.commit(core::encode(Fixture::lifecycle()));
-        auto stream = fixture.stream();
-        refused(s::Refusal::journal_invalid, [&] { stream.for_each([](const auto&, const auto&) {}); });
-    }
-    {
-        Fixture fixture; auto writer = fixture.writer();
-        auto tx = writer.begin(attempt(214));
-        tx.add(core::encode(core::Records::begin(owner().uuid(), core::Version({{owner().uuid(), core::ChangeNumber::before_first()}}))));
-        tx.add(core::encode(core::Records::set_store("same", core::Key::none(), core::Value::null())));
-        tx.add(core::encode(core::Records::set_store("same", core::Key::none(), core::Value::null())));
-        const auto body = core::Commits::make(core::ChangeNumber::first(), core::ChangeNumber::before_first(),
-            {{core::OperationNumber::first(), core::ReplayEffect::effective},
-             {core::OperationNumber::first().next(), core::ReplayEffect::effective}}, {});
-        tx.commit(body.encoded());
-        auto stream = fixture.stream();
-        refused(s::Refusal::journal_invalid, [&] { stream.for_each([](const auto&, const auto&) {}); });
-    }
-    {
-        Fixture fixture; auto writer = fixture.writer();
-        auto tx = writer.begin(attempt(212)); tx.add(core::encode(core::Records::close(owner().uuid()))); tx.commit(b::view_of("not-Core"));
-        auto stream = fixture.stream();
-        refused(s::Refusal::journal_invalid, [&] { stream.for_each([](const auto&, const auto&) {}); });
-    }
-    {
-        Fixture fixture; auto writer = fixture.writer(); Fixture::root(writer);
-        auto limits = core::DecodeLimits{}; limits.record_bytes = b::ByteCount::bytes(1);
-        auto stream = Fixture::Stream::open(fixture.read_file(), owner(), {}, limits);
-        refused(s::Refusal::journal_invalid, [&] { stream.for_each([](const auto&, const auto&) {}); });
-    }
-    {
-        Fixture fixture; auto writer = fixture.writer();
-        auto tx = writer.begin(attempt(213));
-        tx.add(core::encode(core::Records::child(id(11), owner().uuid(), core::HandleMode::cow,
-            core::Version({{owner().uuid(), core::ChangeNumber::first()}}))));
+        Fixture fixture;
+        auto writer = fixture.writer();
+        auto tx = writer.begin(attempt(211));
+        tx.add(b::view_of("not-Core"));
         tx.commit(core::encode(Fixture::lifecycle()));
         auto stream = fixture.stream();
-        refused(s::Refusal::journal_invalid, [&] { stream.for_each([](const auto&, const auto&) {}); });
+        refused(s::Refusal::journal_invalid,
+                [&] { stream.for_each([](const auto &, const auto &) {}); });
+    }
+    {
+        Fixture fixture;
+        auto writer = fixture.writer();
+        auto tx = writer.begin(attempt(214));
+        tx.add(core::encode(core::Records::begin(
+            owner().uuid(),
+            core::Version({{owner().uuid(), core::ChangeNumber::before_first()}}))));
+        tx.add(
+            core::encode(core::Records::set_store("same", core::Key::none(), core::Value::null())));
+        tx.add(
+            core::encode(core::Records::set_store("same", core::Key::none(), core::Value::null())));
+        const auto body = core::Commits::make(
+            core::ChangeNumber::first(), core::ChangeNumber::before_first(),
+            {{core::OperationNumber::first(), core::ReplayEffect::effective},
+             {core::OperationNumber::first().next(), core::ReplayEffect::effective}},
+            {});
+        tx.commit(body.encoded());
+        auto stream = fixture.stream();
+        refused(s::Refusal::journal_invalid,
+                [&] { stream.for_each([](const auto &, const auto &) {}); });
+    }
+    {
+        Fixture fixture;
+        auto writer = fixture.writer();
+        auto tx = writer.begin(attempt(212));
+        tx.add(core::encode(core::Records::close(owner().uuid())));
+        tx.commit(b::view_of("not-Core"));
+        auto stream = fixture.stream();
+        refused(s::Refusal::journal_invalid,
+                [&] { stream.for_each([](const auto &, const auto &) {}); });
+    }
+    {
+        Fixture fixture;
+        auto writer = fixture.writer();
+        Fixture::root(writer);
+        auto limits = core::DecodeLimits{};
+        limits.record_bytes = b::ByteCount::bytes(1);
+        auto stream = Fixture::Stream::open(fixture.read_file(), owner(), {}, limits);
+        refused(s::Refusal::journal_invalid,
+                [&] { stream.for_each([](const auto &, const auto &) {}); });
+    }
+    {
+        Fixture fixture;
+        auto writer = fixture.writer();
+        auto tx = writer.begin(attempt(213));
+        tx.add(core::encode(
+            core::Records::child(id(11), owner().uuid(), core::HandleMode::cow,
+                                 core::Version({{owner().uuid(), core::ChangeNumber::first()}}))));
+        tx.commit(core::encode(Fixture::lifecycle()));
+        auto stream = fixture.stream();
+        refused(s::Refusal::journal_invalid,
+                [&] { stream.for_each([](const auto &, const auto &) {}); });
     }
 }
+
 void streaming_is_read_only_and_io_is_not_absence() {
-    Fixture fixture; auto writer = fixture.writer(); Fixture::root(writer);
+    Fixture fixture;
+    auto writer = fixture.writer();
+    Fixture::root(writer);
     auto file = fixture.folder.open(fixture.filename);
     const auto bytes = file.read(b::ByteOffset::zero(), file.length());
     const auto names = fixture.folder.entries();
     auto stream = fixture.stream();
-    file.faults().fail_always(f::IoFault::append, std::make_error_code(std::errc::permission_denied));
-    file.faults().fail_always(f::IoFault::write_at, std::make_error_code(std::errc::permission_denied));
-    file.faults().fail_always(f::IoFault::sync_file, std::make_error_code(std::errc::permission_denied));
+    file.faults().fail_always(f::IoFault::append,
+                              std::make_error_code(std::errc::permission_denied));
+    file.faults().fail_always(f::IoFault::write_at,
+                              std::make_error_code(std::errc::permission_denied));
+    file.faults().fail_always(f::IoFault::sync_file,
+                              std::make_error_code(std::errc::permission_denied));
     fixture.folder.fail_locks();
-    require(stream.for_each([](const auto&, const auto&) {}).end == j::JournalEnd::clean, "read-only native replay failed");
-    require(fixture.folder.entries() == names && file.read(b::ByteOffset::zero(), file.length()) == bytes, "stream rewrote native input");
+    require(stream.for_each([](const auto &, const auto &) {}).end == j::JournalEnd::clean,
+            "read-only native replay failed");
+    require(fixture.folder.entries() == names &&
+                file.read(b::ByteOffset::zero(), file.length()) == bytes,
+            "stream rewrote native input");
     file.faults().fail_always(f::IoFault::read, std::make_error_code(std::errc::io_error));
     bool io = false;
-    try { stream.for_each([](const auto&, const auto&) {}); }
-    catch (const f::IoError& error) { io = error.fault() == f::IoFault::read; }
-    file.heal(); fixture.folder.heal();
+    try {
+        stream.for_each([](const auto &, const auto &) {});
+    } catch (const f::IoError &error) {
+        io = error.fault() == f::IoFault::read;
+    }
+    file.heal();
+    fixture.folder.heal();
     require(io, "stream translated I/O into missing changes");
 }
-}
+} // namespace
+
 int main() {
     try {
         native_positions_owning_documents_and_child_parent();
@@ -259,5 +409,8 @@ int main() {
         public_engine_plan_pairs_the_native_prior_mark();
         decoding_refusals_and_limits();
         streaming_is_read_only_and_io_is_not_absence();
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
 }

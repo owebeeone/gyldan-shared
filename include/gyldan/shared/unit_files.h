@@ -8,40 +8,52 @@
 #include <gyldan/shared/location.h>
 
 namespace gyldan::shared {
-template<class Space> struct PreparedUnit {
+template <class Space> struct PreparedUnit {
     mapped::UnitSpec spec;
     catalog::Created journal;
     Space space;
 };
 
-template<class Space, files::Folder Folder, files::BootSource Boot,
-         base::UuidSource Uuids, Watch Observer = NoWatch>
+template <class Space, files::Folder Folder, files::BootSource Boot, base::UuidSource Uuids,
+          Watch Observer = NoWatch>
 class UnitFiles {
     Folder folder_;
     Boot boot_;
     Uuids uuids_;
     Observer watch_;
-public:
+
+  public:
     UnitFiles(Folder folder, Boot boot, Uuids uuids, Observer observer = {})
-        : folder_(std::move(folder)), boot_(std::move(boot)), uuids_(std::move(uuids)), watch_(std::move(observer)) {}
-    template<class Proof>
-    PreparedUnit<Space> create(catalog::NamingContext naming, const Proof& proof,
-                               const Options& options = {},
+        : folder_(std::move(folder)), boot_(std::move(boot)), uuids_(std::move(uuids)),
+          watch_(std::move(observer)) {}
+
+    template <class Proof>
+    PreparedUnit<Space> create(catalog::NamingContext naming, const Proof &proof,
+                               const Options &options = {},
                                mapped::Availability availability = mapped::Availability::ready) {
         const auto capacity = segment_size(options);
-        if (boot_.current().is_none()) { throw DatabaseRefused(Refusal::boot_unknown); }
+        if (boot_.current().is_none()) {
+            throw DatabaseRefused(Refusal::boot_unknown);
+        }
         proof.check_exclusive();
         if (proof.database() != naming.handle.database || proof.unit() != naming.handle.unit ||
             proof.purpose() != AuthorityPurpose::unit_writer) {
             throw AuthorityRefused(AuthorityFault::wrong_purpose);
         }
         catalog::Catalog<catalog::CatalogTraits<Folder>> catalog(folder_, discovery_kind_readers());
-        const auto& owner = naming.handle;
+        const auto &owner = naming.handle;
         const catalog::CommonHeader common{
-            catalog::FileKind::journal(), {catalog::MajorVersion::of(1), catalog::MinorVersion::of(0)},
-            catalog::CommonVersion::current(), owner.database, catalog::FileId::from_uuid(uuids_.next()),
-            owner.unit, owner.parents.empty() ? catalog::FileRole::root_journal : catalog::FileRole::unit_journal,
-            catalog::Coordinates::none(), owner.parents, {}};
+            catalog::FileKind::journal(),
+            {catalog::MajorVersion::of(1), catalog::MinorVersion::of(0)},
+            catalog::CommonVersion::current(),
+            owner.database,
+            catalog::FileId::from_uuid(uuids_.next()),
+            owner.unit,
+            owner.parents.empty() ? catalog::FileRole::root_journal
+                                  : catalog::FileRole::unit_journal,
+            catalog::Coordinates::none(),
+            owner.parents,
+            {}};
         journal::JournalHeader header;
         constexpr auto record_version = base::NumberAccess::raw(core::record_encoding_version);
         static_assert(record_version <= std::numeric_limits<std::uint32_t>::max());
@@ -53,9 +65,13 @@ public:
         // Catalog creation has made both journal contents and its name durable.
         // No mapped file exists until that operation succeeds.
         watch_.reached(Point::journal_made, owner.unit);
-        mapped::UnitSpec spec{std::move(naming), catalog::WorkingSetId::from_uuid(uuids_.next()),
-                              generations::Tier::of(1), capacity, availability,
-                              mapped::Incarnation::first(), std::nullopt};
+        mapped::UnitSpec spec{std::move(naming),
+                              catalog::WorkingSetId::from_uuid(uuids_.next()),
+                              generations::Tier::of(1),
+                              capacity,
+                              availability,
+                              mapped::Incarnation::first(),
+                              std::nullopt};
         auto space = Space::create_unit(folder_, spec, boot_, uuids_);
         space.record_boot();
         watch_.reached(Point::working_copy_made, spec.naming.handle.unit);

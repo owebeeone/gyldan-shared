@@ -8,10 +8,18 @@
 namespace gyldan::shared {
 
 enum class ReplacementPoint {
-    source_validated, source_durable, old_unavailable, candidate_started,
-    replay_complete, candidate_validated, activation_prepared,
-    candidate_durable, predecessor_replaced, activated
+    source_validated,
+    source_durable,
+    old_unavailable,
+    candidate_started,
+    replay_complete,
+    candidate_validated,
+    activation_prepared,
+    candidate_durable,
+    predecessor_replaced,
+    activated
 };
+
 struct NoReplacementWatch {
     void operator()(ReplacementPoint) const noexcept {}
 };
@@ -35,8 +43,8 @@ enum class ReplacementOutcome { activated };
 // A failed candidate does not restore old ready status: the bytes may remain
 // intact, but SHR-102 keeps the affected incarnation unavailable until a later
 // successful rebuild. Old captured pins are never rebound or closed here.
-template<class Operations, class Watch = NoReplacementWatch>
-auto replace_unit(Operations& operations, Watch watch = {}) {
+template <class Operations, class Watch = NoReplacementWatch>
+auto replace_unit(Operations &operations, Watch watch = {}) {
     operations.validate_source();
     watch(ReplacementPoint::source_validated);
     operations.make_source_durable();
@@ -76,9 +84,9 @@ auto replace_unit(Operations& operations, Watch watch = {}) {
 // The restart scheduler obtains these exact values from retained generation
 // descriptors. A frontier/capacity does not determine a completed segment's
 // used end, and refresh_seals() does not reconstruct lost seal jobs.
-template<class Space, class Requests>
-void replay_seal_requests(Space& space, const Requests& requests) {
-    for (const auto& request : requests) {
+template <class Space, class Requests>
+void replay_seal_requests(Space &space, const Requests &requests) {
+    for (const auto &request : requests) {
         space.seal_segment(request.segment, request.generation, request.used_end);
     }
 }

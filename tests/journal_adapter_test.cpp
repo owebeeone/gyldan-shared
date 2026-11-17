@@ -13,9 +13,12 @@ namespace e = gyldan::engine;
 namespace s = gyldan::shared;
 namespace core = gyldan::core;
 
-void require(bool condition, const char* message) {
-    if (!condition) { throw std::runtime_error(message); }
+void require(bool condition, const char *message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
 }
+
 inline const auto fixture_unit = b::Uuid::parse("00000000-0000-4000-8000-000000000001");
 inline const auto first_id = b::Uuid::parse("00000000-0000-4000-8000-000000000002");
 inline const auto second_id = b::Uuid::parse("00000000-0000-4000-8000-000000000003");
@@ -26,17 +29,23 @@ struct Observed {
     std::optional<s::JournalFault> fault;
     bool stale = false;
 };
+
 struct Sink {
     std::shared_ptr<Observed> observed = std::make_shared<Observed>();
-    void operator()(const s::JournalFault& fault) const noexcept {
+
+    void operator()(const s::JournalFault &fault) const noexcept {
         observed->fault = fault;
         observed->stale = observed->stale || fault.stale;
     }
 };
+
 struct ReadFile {
-    f::MemoryFolder* folder;
+    f::MemoryFolder *folder;
     f::FileName name;
-    f::MemoryFile operator()() const { return folder->open(name, {f::FileAccess::read_only}); }
+
+    f::MemoryFile operator()() const {
+        return folder->open(name, {f::FileAccess::read_only});
+    }
 };
 
 struct Fixture {
@@ -51,25 +60,47 @@ struct Fixture {
     Folder folder = folders.make(f::FolderPath::from_native("shared-journal-adapter"));
     f::FileName filename = f::FileName::from_native("bridge.jrnl");
     f::FixedProcess process = f::FixedProcess::identified_by(process_id);
-    Lock held{typename Lock::name_type{folder, f::FileName::from_native(
-        std::string(c::lock_file_of(c::DatabaseId::from_uuid(fixture_unit), c::UnitId::from_uuid(fixture_unit)).text()))}};
+    Lock held{typename Lock::name_type{
+        folder,
+        f::FileName::from_native(std::string(c::lock_file_of(c::DatabaseId::from_uuid(fixture_unit),
+                                                             c::UnitId::from_uuid(fixture_unit))
+                                                 .text()))}};
     Sink sink;
+
     Fixture() {
         c::Catalog<c::CatalogTraits<Folder>> catalog(folder, j::kind_readers());
         c::CommonHeader common{c::FileKind::journal(),
-            {c::MajorVersion::of(1), c::MinorVersion::of(0)}, c::CommonVersion::current(),
-            c::DatabaseId::from_uuid(fixture_unit), c::FileId::from_uuid(file_id),
-            c::UnitId::from_uuid(fixture_unit), c::FileRole::root_journal, c::Coordinates::none(), {}, {}};
-        const c::NamingContext naming{c::DatabaseStem::from_text("bridge"), {common.database, common.unit, {}}};
-        require(j::create_journal(catalog, naming, common).outcome == f::Creation::created, "journal was not created");
+                               {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                               c::CommonVersion::current(),
+                               c::DatabaseId::from_uuid(fixture_unit),
+                               c::FileId::from_uuid(file_id),
+                               c::UnitId::from_uuid(fixture_unit),
+                               c::FileRole::root_journal,
+                               c::Coordinates::none(),
+                               {},
+                               {}};
+        const c::NamingContext naming{c::DatabaseStem::from_text("bridge"),
+                                      {common.database, common.unit, {}}};
+        require(j::create_journal(catalog, naming, common).outcome == f::Creation::created,
+                "journal was not created");
     }
+
     Adapter adapter() {
-        return Adapter::open(folder.open(filename), held, process, Reopen{&folder, filename}, fixture_unit,
-                             {b::ByteCount::bytes(1)}, sink);
+        return Adapter::open(folder.open(filename), held, process, Reopen{&folder, filename},
+                             fixture_unit, {b::ByteCount::bytes(1)}, sink);
     }
-    auto reader() { return j::JournalReader<File>::open(folder.open(filename, {f::FileAccess::read_only})); }
-    auto body() const { return core::Commits::make(std::nullopt, core::ChangeNumber::before_first(), {}, {}); }
-    auto read_file() { return folder.open(filename, {f::FileAccess::read_only}); }
+
+    auto reader() {
+        return j::JournalReader<File>::open(folder.open(filename, {f::FileAccess::read_only}));
+    }
+
+    auto body() const {
+        return core::Commits::make(std::nullopt, core::ChangeNumber::before_first(), {}, {});
+    }
+
+    auto read_file() {
+        return folder.open(filename, {f::FileAccess::read_only});
+    }
 };
 
 void round_trip_and_saved_boundary() {
@@ -78,7 +109,8 @@ void round_trip_and_saved_boundary() {
     auto attempt = adapter.begin(fixture_unit, first_id);
     const auto before = attempt.before();
     const auto published = s::JournalPublication::decode(attempt.publication_bytes());
-    require(published.before == before && !published.previous, "opaque publication mark changed native beginning");
+    require(published.before == before && !published.previous,
+            "opaque publication mark changed native beginning");
     require(!attempt.previous_transaction(), "initial journal invented a previous transaction");
     auto original_reader = fixture.reader();
     original_reader.verify_position(before, std::nullopt);
@@ -86,37 +118,52 @@ void round_trip_and_saved_boundary() {
     const auto length = fixture.read_file().length();
     const auto root = core::Records::root(fixture_unit, "main");
     attempt.add(root);
-    require(fixture.read_file().length() > length, "record was retained in an adapter buffer instead of streamed");
-    require(attempt.make_durable(fixture.body()).durability == e::Durability::confirmed, "commit did not confirm");
-    require(adapter.last_commit() == j::TransactionId::from_uuid(first_id), "latest native commit identity was lost");
+    require(fixture.read_file().length() > length,
+            "record was retained in an adapter buffer instead of streamed");
+    require(attempt.make_durable(fixture.body()).durability == e::Durability::confirmed,
+            "commit did not confirm");
+    require(adapter.last_commit() == j::TransactionId::from_uuid(first_id),
+            "latest native commit identity was lost");
     auto scan = fixture.reader();
     scan.verify_position(adapter.position(), j::TransactionId::from_uuid(first_id));
     bool rejected = false;
-    try { scan.verify_position(adapter.position(), j::TransactionId::from_uuid(second_id)); }
-    catch (const j::JournalDamaged&) { rejected = true; }
+    try {
+        scan.verify_position(adapter.position(), j::TransactionId::from_uuid(second_id));
+    } catch (const j::JournalDamaged &) {
+        rejected = true;
+    }
     require(rejected, "saved position accepted another preceding transaction identity");
     rejected = false;
-    try { original_reader.verify_position(adapter.position(), j::TransactionId::from_uuid(first_id)); }
-    catch (const j::InvalidPosition&) { rejected = true; }
+    try {
+        original_reader.verify_position(adapter.position(), j::TransactionId::from_uuid(first_id));
+    } catch (const j::InvalidPosition &) {
+        rejected = true;
+    }
     require(rejected, "old captured reader followed a later file end");
     std::vector<j::CommittedTransaction> committed;
-    require(scan.for_each_committed([&](auto transaction) { committed.push_back(std::move(transaction)); }).end == j::JournalEnd::clean,
+    require(scan.for_each_committed([&](auto transaction) {
+                    committed.push_back(std::move(transaction));
+                }).end == j::JournalEnd::clean,
             "native round-trip was not clean");
-    require(committed.size() == 1 && committed.front().records.size() == 1 && committed.front().records.front() == root.encoded(),
+    require(committed.size() == 1 && committed.front().records.size() == 1 &&
+                committed.front().records.front() == root.encoded(),
             "Core owning record bytes changed across native adapter");
     auto next = adapter.begin(fixture_unit, second_id);
-    require(next.before() == adapter.position() && next.previous_transaction() == j::TransactionId::from_uuid(first_id),
+    require(next.before() == adapter.position() &&
+                next.previous_transaction() == j::TransactionId::from_uuid(first_id),
             "next attempt did not retain the true native before mark and previous identity");
     next.add(core::Records::close(fixture_unit));
     next.rollback();
     auto aborted = fixture.reader();
-    aborted.for_each_committed([](const auto&) {});
-    require(aborted.outcome_of(j::TransactionId::from_uuid(second_id)) == j::Outcome::aborted, "rollback did not issue actual native abort");
+    aborted.for_each_committed([](const auto &) {});
+    require(aborted.outcome_of(j::TransactionId::from_uuid(second_id)) == j::Outcome::aborted,
+            "rollback did not issue actual native abort");
     s::ReplaySource source(adapter, ReadFile{&fixture.folder, fixture.filename});
     source.prepare();
     source.verify_boundary(before, std::nullopt);
     source.make_durable();
-    require(source.latest_transaction() == j::TransactionId::from_uuid(first_id), "replay source changed latest commit");
+    require(source.latest_transaction() == j::TransactionId::from_uuid(first_id),
+            "replay source changed latest commit");
     require(source.beginning_position() == before, "replay source manufactured first position");
 }
 
@@ -126,37 +173,51 @@ void staging_failure_is_known_noncommit_and_retains_cause() {
     auto attempt = adapter.begin(fixture_unit, first_id);
     auto file = fixture.folder.open(fixture.filename);
     const auto acknowledged = file.durable_bytes();
-    file.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(1), b::ByteCount::bytes(3),
-                                  std::make_error_code(std::errc::no_space_on_device));
+    file.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(1),
+                                   b::ByteCount::bytes(3),
+                                   std::make_error_code(std::errc::no_space_on_device));
     bool rejected = false;
-    try { attempt.add(core::Records::root(fixture_unit, "main")); }
-    catch (const e::JournalError& failure) {
+    try {
+        attempt.add(core::Records::root(fixture_unit, "main"));
+    } catch (const e::JournalError &failure) {
         rejected = true;
-        require(failure.phase() == e::JournalPhase::staging && failure.result().failure == e::JournalFailure::io,
+        require(failure.phase() == e::JournalPhase::staging &&
+                    failure.result().failure == e::JournalFailure::io,
                 "staging failure lost Engine phase/cause");
-        try { std::rethrow_exception(failure.result().cause); }
-        catch (const f::IoError& error) { require(error.fault() == f::IoFault::append, "staging failure changed native fault"); }
+        try {
+            std::rethrow_exception(failure.result().cause);
+        } catch (const f::IoError &error) {
+            require(error.fault() == f::IoFault::append, "staging failure changed native fault");
+        }
     }
-    require(rejected && !fixture.sink.observed->stale && adapter.health() == j::WriterHealth::stopped,
+    require(rejected && !fixture.sink.observed->stale &&
+                adapter.health() == j::WriterHealth::stopped,
             "known staging failure stopped the whole session or left its native writer healthy");
     const auto fault = *adapter.last_failure();
-    require(fault.phase == s::JournalPhase::staging && fault.outcome.durability == e::Durability::refused,
+    require(fault.phase == s::JournalPhase::staging &&
+                fault.outcome.durability == e::Durability::refused,
             "record append failure acquired an unknown or committed outcome");
-    try { std::rethrow_exception(fault.primary_error); }
-    catch (const f::IoError& error) { require(error.fault() == f::IoFault::append, "original provider exception was lost"); }
+    try {
+        std::rethrow_exception(fault.primary_error);
+    } catch (const f::IoError &error) {
+        require(error.fault() == f::IoFault::append, "original provider exception was lost");
+    }
     attempt.rollback();
     file.heal();
-    require(fixture.read_file().durable_bytes() == acknowledged, "failed streamed record changed acknowledged durable prefix");
+    require(fixture.read_file().durable_bytes() == acknowledged,
+            "failed streamed record changed acknowledged durable prefix");
     auto scan = fixture.reader();
-    const auto ended = scan.for_each_committed([](const auto&) { throw std::runtime_error("failed record committed"); });
+    const auto ended = scan.for_each_committed(
+        [](const auto &) { throw std::runtime_error("failed record committed"); });
     require(ended.end == j::JournalEnd::torn, "partial append was not diagnosed as torn");
-    auto resumed = adapter.recover_after_staging_failure(first_id, fixture.held, fixture.process,
-        Fixture::Reopen{&fixture.folder, fixture.filename}, {b::ByteCount::bytes(1)});
+    auto resumed = adapter.recover_after_staging_failure(
+        first_id, fixture.held, fixture.process, Fixture::Reopen{&fixture.folder, fixture.filename},
+        {b::ByteCount::bytes(1)});
     auto next = resumed.begin(fixture_unit, second_id);
     next.add(core::Records::root(fixture_unit, "main"));
-    require(next.make_durable(fixture.body()).durability == e::Durability::confirmed
-        && adapter.health() == j::WriterHealth::stopped && !fixture.sink.observed->stale,
-        "same-session recovery reused a stopped writer or failed to commit the next attempt");
+    require(next.make_durable(fixture.body()).durability == e::Durability::confirmed &&
+                adapter.health() == j::WriterHealth::stopped && !fixture.sink.observed->stale,
+            "same-session recovery reused a stopped writer or failed to commit the next attempt");
 }
 
 void prepare_failure_is_typed_before_engine_attempt_exists() {
@@ -164,17 +225,23 @@ void prepare_failure_is_typed_before_engine_attempt_exists() {
     auto file = fixture.folder.open(fixture.filename);
     file.append(b::view_of("incomplete-tail"));
     auto adapter = fixture.adapter();
-    file.faults().fail_on(f::IoFault::length, f::FailureOrdinal::at(1), std::make_error_code(std::errc::io_error));
+    file.faults().fail_on(f::IoFault::length, f::FailureOrdinal::at(1),
+                          std::make_error_code(std::errc::io_error));
     bool rejected = false;
-    try { adapter.begin(fixture_unit, first_id); }
-    catch (const e::JournalError& error) {
-        require(error.phase() == e::JournalPhase::staging
-            && error.result().durability == e::Durability::refused,
-            "native prepare failure escaped Engine journal phase");
-        try { std::rethrow_exception(error.result().cause); }
-        catch (const f::IoError& native) { rejected = native.fault() == f::IoFault::length; }
+    try {
+        adapter.begin(fixture_unit, first_id);
+    } catch (const e::JournalError &error) {
+        require(error.phase() == e::JournalPhase::staging &&
+                    error.result().durability == e::Durability::refused,
+                "native prepare failure escaped Engine journal phase");
+        try {
+            std::rethrow_exception(error.result().cause);
+        } catch (const f::IoError &native) {
+            rejected = native.fault() == f::IoFault::length;
+        }
     }
-    require(rejected && !fixture.sink.observed->stale && adapter.health() == j::WriterHealth::stopped,
+    require(rejected && !fixture.sink.observed->stale &&
+                adapter.health() == j::WriterHealth::stopped,
             "known precommit prepare failure lost native cause or stopped the whole session");
 }
 
@@ -188,17 +255,20 @@ void uncertain_commit_keeps_native_stage_and_cleanup() {
     auto attempt = adapter.begin(fixture_unit, second_id);
     attempt.add(core::Records::close(fixture_unit));
     auto file = fixture.folder.open(fixture.filename);
-    file.faults().fail_on(f::IoFault::sync_file, f::FailureOrdinal::at(1), std::make_error_code(std::errc::io_error));
+    file.faults().fail_on(f::IoFault::sync_file, f::FailureOrdinal::at(1),
+                          std::make_error_code(std::errc::io_error));
     const auto result = attempt.make_durable(fixture.body());
     require(result.durability == e::Durability::unknown && result.failure == e::JournalFailure::io,
             "failed native commit barrier was reported as definite refusal");
-    const auto& fault = *adapter.last_failure();
-    require(fault.phase == s::JournalPhase::committing && fault.commit_stage == j::CommitStage::data_sync
-            && fault.cleanup == j::Cleanup::completed && fault.stale,
+    const auto &fault = *adapter.last_failure();
+    require(fault.phase == s::JournalPhase::committing &&
+                fault.commit_stage == j::CommitStage::data_sync &&
+                fault.cleanup == j::Cleanup::completed && fault.stale,
             "commit stage, successful cleanup or stale transition was lost");
     bool original = false;
-    try { std::rethrow_exception(fault.error); }
-    catch (const j::CommitOutcomeUnknown& error) {
+    try {
+        std::rethrow_exception(fault.error);
+    } catch (const j::CommitOutcomeUnknown &error) {
         original = true;
         require(error.stage() == j::CommitStage::data_sync, "native unknown wrapper was changed");
     }
@@ -207,8 +277,9 @@ void uncertain_commit_keeps_native_stage_and_cleanup() {
     auto scan = fixture.reader();
     scan.verify_position(acknowledged, j::TransactionId::from_uuid(first_id));
     std::vector<j::TransactionId> ids;
-    scan.for_each_committed([&](const auto& transaction) { ids.push_back(transaction.id); });
-    require(ids == std::vector<j::TransactionId>{j::TransactionId::from_uuid(first_id)}, "failed sync lost acknowledged commit or invented a new one");
+    scan.for_each_committed([&](const auto &transaction) { ids.push_back(transaction.id); });
+    require(ids == std::vector<j::TransactionId>{j::TransactionId::from_uuid(first_id)},
+            "failed sync lost acknowledged commit or invented a new one");
 }
 
 void partial_streamed_batch_can_never_commit() {
@@ -216,48 +287,65 @@ void partial_streamed_batch_can_never_commit() {
     auto adapter = fixture.adapter();
     auto attempt = adapter.begin(fixture_unit, first_id);
     auto file = fixture.folder.open(fixture.filename);
-    file.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(2), b::ByteCount::bytes(3),
-                                  std::make_error_code(std::errc::io_error));
-    const std::array<core::Record, 2> records{core::Records::root(fixture_unit, "main"), core::Records::close(fixture_unit)};
+    file.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(2),
+                                   b::ByteCount::bytes(3),
+                                   std::make_error_code(std::errc::io_error));
+    const std::array<core::Record, 2> records{core::Records::root(fixture_unit, "main"),
+                                              core::Records::close(fixture_unit)};
     bool failed = false;
-    try { attempt.add_batch(records); }
-    catch (const e::JournalError& error) {
+    try {
+        attempt.add_batch(records);
+    } catch (const e::JournalError &error) {
         failed = true;
-        require(error.phase() == e::JournalPhase::staging && error.result().durability == e::Durability::refused,
+        require(error.phase() == e::JournalPhase::staging &&
+                    error.result().durability == e::Durability::refused,
                 "partial streamed batch was not a definite noncommit");
     }
-    require(failed && adapter.health() == j::WriterHealth::stopped, "partial streamed batch remained committable");
+    require(failed && adapter.health() == j::WriterHealth::stopped,
+            "partial streamed batch remained committable");
     bool refused = false;
-    try { attempt.make_durable(fixture.body()); }
-    catch (const s::JournalAdapterStateError& error) { refused = error.reason() == s::JournalMisuse::attempt_failed; }
+    try {
+        attempt.make_durable(fixture.body());
+    } catch (const s::JournalAdapterStateError &error) {
+        refused = error.reason() == s::JournalMisuse::attempt_failed;
+    }
     require(refused, "failed streamed batch later obtained a commit");
     attempt.rollback();
     file.heal();
     auto reader = fixture.reader();
-    const auto ended = reader.for_each_committed([](const auto&) { throw std::runtime_error("partial batch became committed"); });
+    const auto ended = reader.for_each_committed(
+        [](const auto &) { throw std::runtime_error("partial batch became committed"); });
     require(ended.end == j::JournalEnd::torn, "partial batch tail was not bounded as torn");
 }
 
 void native_batch_size_refusal_keeps_earlier_records_and_writes_nothing() {
     Fixture fixture;
-    auto writer = j::JournalWriter<Fixture::Traits>::open(fixture.folder.open(fixture.filename), fixture.held,
-        fixture.process, Fixture::Reopen{&fixture.folder, fixture.filename}, {b::ByteCount::bytes(1)});
+    auto writer = j::JournalWriter<Fixture::Traits>::open(
+        fixture.folder.open(fixture.filename), fixture.held, fixture.process,
+        Fixture::Reopen{&fixture.folder, fixture.filename}, {b::ByteCount::bytes(1)});
     auto transaction = writer.begin(j::TransactionId::from_uuid(first_id));
     transaction.add(b::view_of("earlier"));
     const auto before = fixture.read_file().length();
     const b::Bytes oversize(static_cast<std::size_t>(b::NumberAccess::raw(j::largest_payload())));
     const std::array<b::ByteView, 2> batch{b::view_of("must-not-be-added"), oversize};
     bool refused = false;
-    try { transaction.add_batch(batch); } catch (const j::TooLarge&) { refused = true; }
-    require(refused && writer.health() == j::WriterHealth::healthy && fixture.read_file().length() == before,
+    try {
+        transaction.add_batch(batch);
+    } catch (const j::TooLarge &) {
+        refused = true;
+    }
+    require(refused && writer.health() == j::WriterHealth::healthy &&
+                fixture.read_file().length() == before,
             "batch preflight partially changed a healthy native attempt");
     transaction.commit();
     auto scan = fixture.reader();
-    scan.for_each_committed([&](const auto& committed) {
-        require(committed.records == std::vector<b::Bytes>{b::Bytes{'e','a','r','l','i','e','r'}}, "refused batch records leaked into later commit");
+    scan.for_each_committed([&](const auto &committed) {
+        require(committed.records ==
+                    std::vector<b::Bytes>{b::Bytes{'e', 'a', 'r', 'l', 'i', 'e', 'r'}},
+                "refused batch records leaked into later commit");
     });
 }
-}
+} // namespace
 
 int main() {
     try {
@@ -267,7 +355,7 @@ int main() {
         uncertain_commit_keeps_native_stage_and_cleanup();
         partial_streamed_batch_can_never_commit();
         native_batch_size_refusal_keeps_earlier_records_and_writes_nothing();
-    } catch (const std::exception& error) {
+    } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
     }

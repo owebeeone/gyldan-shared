@@ -8,7 +8,7 @@
 #include <string>
 #include <gyldan/shared/shared.h>
 
-int shared_native_process_fork(const std::filesystem::path& at);
+int shared_native_process_fork(const std::filesystem::path &at);
 
 namespace {
 namespace s = gyldan::shared;
@@ -16,9 +16,15 @@ namespace f = gyldan::files;
 namespace c = gyldan::catalog;
 namespace e = gyldan::engine;
 namespace core = gyldan::core;
-const char* native_process_stage = "dispatch";
-void require(bool accepted, const char* message) { if (!accepted) { throw std::runtime_error(message); } }
-void seed(const std::filesystem::path& at) {
+const char *native_process_stage = "dispatch";
+
+void require(bool accepted, const char *message) {
+    if (!accepted) {
+        throw std::runtime_error(message);
+    }
+}
+
+void seed(const std::filesystem::path &at) {
     // The existing directory is fixture setup, not SHR-19 qualification.
     f::DiskFolders folders;
     auto folder = folders.open(f::FolderPath::from_native(at / ".gyldan"));
@@ -26,82 +32,129 @@ void seed(const std::filesystem::path& at) {
     auto process = std::make_shared<const f::SystemProcess>();
     using Factory = s::NativeFactory<>;
     Factory::Context context{
-        .folder = folder, .database = c::DatabaseId::from_uuid(database), .stem = c::DatabaseStem::from_text("process"),
-        .process = process, .boot = {}, .uuids = {}, .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
-        .options = {gyldan::generations::SegmentSize::smallest().bytes()}, .root_unit = c::UnitId::from_uuid(root_id)};
+        .folder = folder,
+        .database = c::DatabaseId::from_uuid(database),
+        .stem = c::DatabaseStem::from_text("process"),
+        .process = process,
+        .boot = {},
+        .uuids = {},
+        .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
+        .options = {gyldan::generations::SegmentSize::smallest().bytes()},
+        .root_unit = c::UnitId::from_uuid(root_id)};
     Factory factory(std::move(context));
     e::BasicDatabase<Factory> engine(database, factory);
-    auto router = s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); }, s::SessionJournalSink{factory.control()});
+    auto router =
+        s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); },
+                         s::SessionJournalSink{factory.control()});
     auto session = engine.open(s::SystemUuidSource{}, std::move(router));
     auto root = session->get_handle("main");
-    root.start_transaction(); root.set_store("value", core::Key::none(), core::Value::string("published")); root.commit();
+    root.start_transaction();
+    root.set_store("value", core::Key::none(), core::Value::string("published"));
+    root.commit();
     static_cast<void>(root.create_handle(core::HandleMode::overlay));
 }
-void hold(const std::filesystem::path& at) {
+
+void hold(const std::filesystem::path &at) {
     auto opened = s::open(at);
     auto root = opened.storage->get_handle("main");
-    root.start_transaction(); root.set_store("value", core::Key::none(), core::Value::string("private parent"));
+    root.start_transaction();
+    root.set_store("value", core::Key::none(), core::Value::string("private parent"));
     std::cout << "held\n" << std::flush;
     std::string release;
-    require(static_cast<bool>(std::getline(std::cin, release)) && release == "release", "holder did not receive its release command");
+    require(static_cast<bool>(std::getline(std::cin, release)) && release == "release",
+            "holder did not receive its release command");
     root.rollback();
-    require(root.try_get_store("value") == core::Value::string("published"), "holder rollback changed published value");
+    require(root.try_get_store("value") == core::Value::string("published"),
+            "holder rollback changed published value");
 }
-void probe(const std::filesystem::path& at) {
+
+void probe(const std::filesystem::path &at) {
     native_process_stage = "open while root held";
     auto rival = s::open(at);
-    require(rival.opened == s::Opened::as_published, "cross-process occupied writer did not yield as_published");
+    require(rival.opened == s::Opened::as_published,
+            "cross-process occupied writer did not yield as_published");
     auto root = rival.storage->get_handle("main");
     native_process_stage = "same-root writer refusal";
     bool busy = false;
-    try { root.start_transaction(); } catch (const core::WriterBusy&) { busy = true; }
+    try {
+        root.start_transaction();
+    } catch (const core::WriterBusy &) {
+        busy = true;
+    }
     require(busy, "another OS process entered the held root writer");
     native_process_stage = "read-only open";
     auto reading = s::open(at, s::Access::read_only);
     auto published = reading.storage->get_handle("main");
-    require(reading.opened == s::Opened::as_published && published.try_get_store("value") == core::Value::string("published"),
-        "read-only process observed private changes or needed writer authority");
+    require(reading.opened == s::Opened::as_published &&
+                published.try_get_store("value") == core::Value::string("published"),
+            "read-only process observed private changes or needed writer authority");
     native_process_stage = "open adopted child";
     auto children = root.children();
     require(children.size() == 1, "committed child registry missing in independent process");
-    auto& child = children.front();
+    auto &child = children.front();
     native_process_stage = "independent child writer";
-    child.start_transaction(); child.set_store("child-process", core::Key::none(), core::Value::string("independent"));
+    child.start_transaction();
+    child.set_store("child-process", core::Key::none(), core::Value::string("independent"));
     native_process_stage = "independent child commit";
     child.commit();
-    require(child.try_get_store("child-process") == core::Value::string("independent"), "independent unit process could not publish");
-    require(published.try_get_store("value") == core::Value::string("published"), "independent unit changed parent read snapshot");
+    require(child.try_get_store("child-process") == core::Value::string("independent"),
+            "independent unit process could not publish");
+    require(published.try_get_store("value") == core::Value::string("published"),
+            "independent unit changed parent read snapshot");
     std::cout << "independent\n";
 }
-void verify(const std::filesystem::path& at) {
+
+void verify(const std::filesystem::path &at) {
     auto opened = s::open(at);
     auto root = opened.storage->get_handle("main");
-    require(root.try_get_store("value") == core::Value::string("published"), "foreign process exposed abandoned parent transaction");
+    require(root.try_get_store("value") == core::Value::string("published"),
+            "foreign process exposed abandoned parent transaction");
     const auto children = root.children();
-    require(children.size() == 1 && children.front().try_get_store("child-process") == core::Value::string("independent"),
-        "fresh process lost independently committed child state");
-    root.start_transaction(); root.set_store("after-process", core::Key::none(), core::Value::string("reacquired")); root.commit();
-    require(root.try_get_store("after-process") == core::Value::string("reacquired"), "finished process left writer authority occupied");
+    require(children.size() == 1 && children.front().try_get_store("child-process") ==
+                                        core::Value::string("independent"),
+            "fresh process lost independently committed child state");
+    root.start_transaction();
+    root.set_store("after-process", core::Key::none(), core::Value::string("reacquired"));
+    root.commit();
+    require(root.try_get_store("after-process") == core::Value::string("reacquired"),
+            "finished process left writer authority occupied");
 }
+
 struct CrashWatch {
-    struct State { s::Point point = s::Point::state_built; bool armed = false; };
+    struct State {
+        s::Point point = s::Point::state_built;
+        bool armed = false;
+    };
+
     std::shared_ptr<State> state = std::make_shared<State>();
+
     void reached(s::Point point, s::UnitId) const {
-        if (state->armed && point == state->point) { std::_Exit(91); }
+        if (state->armed && point == state->point) {
+            std::_Exit(91);
+        }
     }
 };
-struct CrashTraits : s::DiskTraits { using watch = CrashWatch; };
-void crash_commit(const std::filesystem::path& at, std::string_view boundary) {
+
+struct CrashTraits : s::DiskTraits {
+    using watch = CrashWatch;
+};
+
+void crash_commit(const std::filesystem::path &at, std::string_view boundary) {
     native_process_stage = "abrupt commit boundary";
     s::Sources<CrashTraits> sources{};
-    if (boundary == "built") { sources.watch.state->point = s::Point::state_built; }
-    else if (boundary == "durable") { sources.watch.state->point = s::Point::record_durable; }
-    else if (boundary == "visible") { sources.watch.state->point = s::Point::state_visible; }
-    else { throw std::runtime_error("unknown crash boundary"); }
+    if (boundary == "built") {
+        sources.watch.state->point = s::Point::state_built;
+    } else if (boundary == "durable") {
+        sources.watch.state->point = s::Point::record_durable;
+    } else if (boundary == "visible") {
+        sources.watch.state->point = s::Point::state_visible;
+    } else {
+        throw std::runtime_error("unknown crash boundary");
+    }
     auto armed = sources.watch.state;
     f::DiskFolders folders;
     auto opened = s::Database<CrashTraits>::open(folders, s::FolderPath::from_native(at),
-        s::Access::read_write, {}, std::move(sources));
+                                                 s::Access::read_write, {}, std::move(sources));
     auto root = opened.storage->get_handle("main");
     root.start_transaction();
     root.set_store("value", core::Key::none(), core::Value::string("committed after crash"));
@@ -109,32 +162,49 @@ void crash_commit(const std::filesystem::path& at, std::string_view boundary) {
     root.commit();
     throw std::runtime_error("commit failed to reach its requested crash point");
 }
-void verify_crash(const std::filesystem::path& at, std::string_view boundary) {
+
+void verify_crash(const std::filesystem::path &at, std::string_view boundary) {
     native_process_stage = "fresh process after abrupt commit exit";
     auto opened = s::open(at);
     auto root = opened.storage->get_handle("main");
     const auto expected = boundary == "built" ? "published" : "committed after crash";
     require(root.try_get_store("value") == core::Value::string(expected),
-        "crash recovery disagreed with the journal-before-visible boundary");
+            "crash recovery disagreed with the journal-before-visible boundary");
     root.start_transaction();
     root.set_store("after-crash", core::Key::none(), core::Value::string("new writer"));
     root.commit();
     require(root.try_get_store("after-crash") == core::Value::string("new writer"),
-        "abrupt exit leaked writer authority or stopped future journal commits");
+            "abrupt exit leaked writer authority or stopped future journal commits");
 }
-}
-int main(int argc, char** argv) {
-    if (argc != 3) { std::cerr << "usage: native_process_test seed|hold|probe|verify|fork path\n"; return 2; }
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc != 3) {
+        std::cerr << "usage: native_process_test seed|hold|probe|verify|fork path\n";
+        return 2;
+    }
     try {
         const std::filesystem::path at(argv[2]);
         const std::string action(argv[1]);
-        if (action == "seed") { seed(at); }
-        else if (action == "hold") { hold(at); }
-        else if (action == "probe") { probe(at); }
-        else if (action == "verify") { verify(at); }
-        else if (action == "fork") { return shared_native_process_fork(at); }
-        else if (action.starts_with("crash-")) { crash_commit(at, std::string_view(action).substr(6)); }
-        else if (action.starts_with("verify-crash-")) { verify_crash(at, std::string_view(action).substr(13)); }
-        else { throw std::runtime_error("unknown native process worker mode"); }
-    } catch (const std::exception& error) { std::cerr << argv[1] << " at " << native_process_stage << ": " << error.what() << '\n'; return 1; }
+        if (action == "seed") {
+            seed(at);
+        } else if (action == "hold") {
+            hold(at);
+        } else if (action == "probe") {
+            probe(at);
+        } else if (action == "verify") {
+            verify(at);
+        } else if (action == "fork") {
+            return shared_native_process_fork(at);
+        } else if (action.starts_with("crash-")) {
+            crash_commit(at, std::string_view(action).substr(6));
+        } else if (action.starts_with("verify-crash-")) {
+            verify_crash(at, std::string_view(action).substr(13));
+        } else {
+            throw std::runtime_error("unknown native process worker mode");
+        }
+    } catch (const std::exception &error) {
+        std::cerr << argv[1] << " at " << native_process_stage << ": " << error.what() << '\n';
+        return 1;
+    }
 }

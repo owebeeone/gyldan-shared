@@ -10,17 +10,21 @@
 namespace native_fence {
 namespace f = gyldan::files;
 namespace b = gyldan::base;
+
 struct State {
     std::optional<f::PhysicalFile> journal;
     b::ByteOffset first = b::ByteOffset::zero();
     b::ByteOffset last = b::ByteOffset::zero();
     std::atomic<unsigned> blocked{0};
 };
+
 class File : public f::DiskFile {
     std::shared_ptr<native_fence::State> fence_;
-public:
+
+  public:
     File(f::DiskFile source, std::shared_ptr<native_fence::State> fence)
         : f::DiskFile(std::move(source)), fence_(std::move(fence)) {}
+
     b::Bytes read(b::ByteOffset at, b::ByteCount count) const {
         if (fence_ && fence_->journal && f::DiskFile::physical() == *fence_->journal &&
             at < fence_->last && at + count > fence_->first) {
@@ -29,48 +33,91 @@ public:
         }
         return f::DiskFile::read(at, count);
     }
-    File pin() const { return {f::DiskFile::pin(), fence_}; }
+
+    File pin() const {
+        return {f::DiskFile::pin(), fence_};
+    }
 };
+
 class Folder : public f::DiskFolder {
     std::shared_ptr<native_fence::State> fence_;
-public:
+
+  public:
     using file = File;
+
     Folder(f::DiskFolder source, std::shared_ptr<native_fence::State> fence)
         : f::DiskFolder(std::move(source)), fence_(std::move(fence)) {}
-    File open(const f::FileName& name, f::OpenOptions options = {}) {
+
+    File open(const f::FileName &name, f::OpenOptions options = {}) {
         return {f::DiskFolder::open(name, options), fence_};
     }
-    File open(const f::TemporaryName& name) { return {f::DiskFolder::open(name), fence_}; }
-    template<class Prepare> f::Creation create(const f::FileName& name, Prepare&& prepare) {
-        return f::DiskFolder::create(name, [&](f::DiskFile& source) {
-            File wrapped(source.pin(), fence_); std::invoke(prepare, wrapped);
+
+    File open(const f::TemporaryName &name) {
+        return {f::DiskFolder::open(name), fence_};
+    }
+
+    template <class Prepare> f::Creation create(const f::FileName &name, Prepare &&prepare) {
+        return f::DiskFolder::create(name, [&](f::DiskFile &source) {
+            File wrapped(source.pin(), fence_);
+            std::invoke(prepare, wrapped);
         });
     }
-    template<class Prepare> auto with_temporary_file(const f::FileName& target, Prepare&& prepare) {
-        return f::DiskFolder::with_temporary_file(target, [&](f::DiskFile& source) {
-            File wrapped(source.pin(), fence_); return std::invoke(prepare, wrapped);
+
+    template <class Prepare>
+    auto with_temporary_file(const f::FileName &target, Prepare &&prepare) {
+        return f::DiskFolder::with_temporary_file(target, [&](f::DiskFile &source) {
+            File wrapped(source.pin(), fence_);
+            return std::invoke(prepare, wrapped);
         });
     }
-    template<class Prepare> f::ReplacementReport replace(const f::FileName& target, f::PhysicalFile expected, Prepare&& prepare) {
-        return f::DiskFolder::replace(target, expected, [&](f::DiskFile& source) {
-            File wrapped(source.pin(), fence_); std::invoke(prepare, wrapped);
+
+    template <class Prepare>
+    f::ReplacementReport replace(const f::FileName &target, f::PhysicalFile expected,
+                                 Prepare &&prepare) {
+        return f::DiskFolder::replace(target, expected, [&](f::DiskFile &source) {
+            File wrapped(source.pin(), fence_);
+            std::invoke(prepare, wrapped);
         });
     }
 };
+
 struct Mapping {
     f::Mapping value;
-    static constexpr auto unit() noexcept { return f::Mapping::unit(); }
-    static Mapping map(File& source, b::Alignment alignment, f::MappingAccess access,
-                       f::AddressLimit limit = f::AddressLimit::none()) {
-        return {f::Mapping::map(static_cast<f::DiskFile&>(source), alignment, access, limit)};
+
+    static constexpr auto unit() noexcept {
+        return f::Mapping::unit();
     }
-    auto base() const noexcept { return value.base(); }
-    auto length() const noexcept { return value.length(); }
-    auto access() const noexcept { return value.access(); }
-    void make_read_only() { value.make_read_only(); }
-    auto make_durable(b::ByteOffset at, b::ByteCount count) { return value.make_durable(at, count); }
-    auto make_durable() { return value.make_durable(); }
+
+    static Mapping map(File &source, b::Alignment alignment, f::MappingAccess access,
+                       f::AddressLimit limit = f::AddressLimit::none()) {
+        return {f::Mapping::map(static_cast<f::DiskFile &>(source), alignment, access, limit)};
+    }
+
+    auto base() const noexcept {
+        return value.base();
+    }
+
+    auto length() const noexcept {
+        return value.length();
+    }
+
+    auto access() const noexcept {
+        return value.access();
+    }
+
+    void make_read_only() {
+        value.make_read_only();
+    }
+
+    auto make_durable(b::ByteOffset at, b::ByteCount count) {
+        return value.make_durable(at, count);
+    }
+
+    auto make_durable() {
+        return value.make_durable();
+    }
 };
+
 static_assert(f::PinnableFile<File>);
 static_assert(f::ReplaceableFolder<Folder>);
 static_assert(f::TemporaryFolder<Folder>);

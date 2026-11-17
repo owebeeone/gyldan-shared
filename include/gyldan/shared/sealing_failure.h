@@ -5,6 +5,7 @@
 
 namespace gyldan::shared {
 enum class SealingStage { body_or_seal, file_protection };
+
 struct SealingFailure {
     UnitId unit;
     SealingStage stage;

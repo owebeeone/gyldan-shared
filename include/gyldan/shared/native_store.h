@@ -22,32 +22,41 @@ namespace gyldan::shared {
 
 class NativePublicationFailure : public std::runtime_error {
     std::exception_ptr cause_;
-public:
+
+  public:
     explicit NativePublicationFailure(std::exception_ptr cause)
         : std::runtime_error("native publication completed before its return path failed"),
           cause_(std::move(cause)) {}
-    std::exception_ptr cause() const noexcept { return cause_; }
+
+    std::exception_ptr cause() const noexcept {
+        return cause_;
+    }
 };
 
-template<class MappedTraits = mapped::MappedTraits<>,
-         files::ProcessSource Process = files::SystemProcess,
-         class WorkingBinding = NativeWorkingSetBinding<MappedTraits>>
+template <class MappedTraits = mapped::MappedTraits<>,
+          files::ProcessSource Process = files::SystemProcess,
+          class WorkingBinding = NativeWorkingSetBinding<MappedTraits>>
 class NativeUnitStorage {
-public:
+  public:
     using Folder = typename MappedTraits::folder;
     using Space = typename WorkingBinding::Space;
     using AuthorityType = Authority<Folder, Process>;
     using Lease = typename AuthorityType::Lease;
     using Proof = typename AuthorityType::Proof;
-private:
+
+  private:
     struct BorrowedProof {
         std::shared_ptr<Proof> proof;
+
         void check() const {
-            if (!proof) { throw AuthorityRefused(AuthorityFault::released); }
+            if (!proof) {
+                throw AuthorityRefused(AuthorityFault::released);
+            }
             proof->check_exclusive();
         }
     };
-public:
+
+  public:
     using Base = generations::GenerationStore<Space, BorrowedProof>;
     using Backend = engine::UnitStorage<Base>;
     using InternId = typename Backend::InternId;
@@ -56,15 +65,20 @@ public:
     using Row = typename Backend::Row;
     using Record = typename Backend::Record;
     using View = typename Backend::View;
+
     // Recovery-only injection. These spaces have no public namespace entry;
     // the owner validates their checkpoint provenance before constructing us.
     struct PrivateSpaces {
         std::function<Space()> latest;
         std::function<Space()> begin;
-        std::function<std::optional<generations::Checkpoint>(const Space&)> checkpoint;
+        std::function<std::optional<generations::Checkpoint>(const Space &)> checkpoint;
     };
-private:
-    struct WriterPresence { std::shared_ptr<Proof> proof; };
+
+  private:
+    struct WriterPresence {
+        std::shared_ptr<Proof> proof;
+    };
+
     struct Context {
         Folder folder;
         mapped::UnitSpec spec;
@@ -81,21 +95,29 @@ private:
         Backend reader;
         std::mutex active_mutex;
         std::weak_ptr<WriterPresence> active_writer;
+
         Context(Folder owner, mapped::UnitSpec selected, Process probe,
                 typename MappedTraits::boot boot_source, typename MappedTraits::uuids uuid_source,
                 mapped::Access use, std::optional<PrivateSpaces> overrides)
             : folder(std::move(owner)), spec(std::move(selected)), process(std::move(probe)),
-              born(process.current()), boot(std::move(boot_source)), uuids(std::move(uuid_source)), access(use),
-              authority(folder, process), private_spaces(std::move(overrides)),
-              reader_space(private_spaces ? private_spaces->latest() : Space::open(folder, spec, use, boot, uuids)),
+              born(process.current()), boot(std::move(boot_source)), uuids(std::move(uuid_source)),
+              access(use), authority(folder, process), private_spaces(std::move(overrides)),
+              reader_space(private_spaces ? private_spaces->latest()
+                                          : Space::open(folder, spec, use, boot, uuids)),
               reader_proof(std::make_shared<BorrowedProof>()),
               reader_base(make_base(reader_space, reader_proof)), reader(reader_base) {}
+
         void check_process() const {
-            if (process.current() != born) { throw core::StateError(core::StateFault::forked_session); }
+            if (process.current() != born) {
+                throw core::StateError(core::StateFault::forked_session);
+            }
         }
+
         void check_current() const {
             check_process();
-            if (access.load(std::memory_order_acquire) == mapped::Access::rebuilding) { return; }
+            if (access.load(std::memory_order_acquire) == mapped::Access::rebuilding) {
+                return;
+            }
             if (reader_space.standing() == mapped::Standing::replaced) {
                 throw mapped::DatabaseRefused(mapped::Refusal::replaced);
             }
@@ -103,18 +125,22 @@ private:
                 throw mapped::DatabaseRefused(mapped::Refusal::rebuilding);
             }
         }
+
         static std::shared_ptr<Base> make_base(Space space, std::shared_ptr<BorrowedProof> proof) {
             // Base borrows a stable proof object. Captured views pin Base and
             // therefore this object even after its actual Files lease is gone.
-            auto* value = new Base(std::move(space), *proof);
-            return std::shared_ptr<Base>(value, [proof](Base* owned) { delete owned; });
+            auto *value = new Base(std::move(space), *proof);
+            return std::shared_ptr<Base>(value, [proof](Base *owned) { delete owned; });
         }
     };
+
     std::shared_ptr<Context> context_;
-public:
+
+  public:
     class Writer {
         friend class NativeUnitStorage;
         enum class OperationKind { intern, put, erase, record };
+
         struct Operation {
             OperationKind kind;
             std::vector<std::byte> key;
@@ -122,6 +148,7 @@ public:
             std::optional<InternId> intern;
             std::optional<engine::RecordNumber> record;
         };
+
         std::shared_ptr<Context> context_;
         std::shared_ptr<WriterPresence> presence_;
         std::unique_ptr<Lease> lease_;
@@ -141,27 +168,40 @@ public:
 
         Writer(std::shared_ptr<Context> context, std::shared_ptr<WriterPresence> presence,
                std::unique_ptr<Lease> owned)
-            : context_(std::move(context)), presence_(std::move(presence)), lease_(std::move(owned)),
+            : context_(std::move(context)), presence_(std::move(presence)),
+              lease_(std::move(owned)),
               proof_(std::make_shared<BorrowedProof>(BorrowedProof{presence_->proof})) {
             proof_->check();
             open_candidate();
         }
+
         void require_open() const {
             context_->check_process();
-            if (closed_) { throw store::InvalidTransaction(store::TransactionFault::not_open); }
+            if (closed_) {
+                throw store::InvalidTransaction(store::TransactionFault::not_open);
+            }
             proof_->check();
         }
+
         bool changed_publication() const noexcept {
-            if (!space_ || !start_) { return false; }
+            if (!space_ || !start_) {
+                return false;
+            }
             // Comparing an opaque owner-controlled publication value does not
             // decode it. No cold mapping or body validation occurs here.
-            return Space::publication(space_->context_handle()).load(std::memory_order_acquire) != starting_publication_;
+            return Space::publication(space_->context_handle()).load(std::memory_order_acquire) !=
+                   starting_publication_;
         }
+
         std::uint64_t starting_publication_ = 0;
+
         void drop_candidate() noexcept {
             if (writer_) {
                 if (!published_ && !changed_publication()) {
-                    try { writer_->abort(); } catch (...) { /* Preserve the primary failure. */ }
+                    try {
+                        writer_->abort();
+                    } catch (...) { /* Preserve the primary failure. */
+                    }
                 }
                 writer_.reset();
             }
@@ -169,6 +209,7 @@ public:
             base_.reset();
             space_.reset();
         }
+
         void close_failed_hook() noexcept {
             if (hook_started_) {
                 drop_candidate();
@@ -177,65 +218,98 @@ public:
                 presence_.reset();
             }
         }
+
         void open_candidate(std::optional<mapped::SegmentNumber> prepare = {}) {
             for (;;) {
                 context_->check_process();
                 proof_->check();
-                const auto use = context_->access.load(std::memory_order_acquire) == mapped::Access::rebuilding
-                    ? mapped::Access::rebuilding : mapped::Access::writer;
-                space_.emplace(context_->private_spaces ? context_->private_spaces->begin()
-                    : Space::open(context_->folder, context_->spec, use, context_->boot, context_->uuids));
-                const auto checkpoint = context_->private_spaces ? context_->private_spaces->checkpoint(*space_)
-                    : std::optional<generations::Checkpoint>{};
-                const auto snapshot = checkpoint ? generations::Snapshot<Space>::from_checkpoint(*space_, *checkpoint)
-                    : generations::Snapshot<Space>::latest(*space_);
+                const auto use =
+                    context_->access.load(std::memory_order_acquire) == mapped::Access::rebuilding
+                        ? mapped::Access::rebuilding
+                        : mapped::Access::writer;
+                space_.emplace(context_->private_spaces
+                                   ? context_->private_spaces->begin()
+                                   : Space::open(context_->folder, context_->spec, use,
+                                                 context_->boot, context_->uuids));
+                const auto checkpoint = context_->private_spaces
+                                            ? context_->private_spaces->checkpoint(*space_)
+                                            : std::optional<generations::Checkpoint>{};
+                const auto snapshot =
+                    checkpoint ? generations::Snapshot<Space>::from_checkpoint(*space_, *checkpoint)
+                               : generations::Snapshot<Space>::latest(*space_);
                 if (start_ && snapshot.allocation_mark() != *start_) {
                     throw generations::InvalidUse(generations::UsageFault::publication_moved);
                 }
                 start_ = snapshot.allocation_mark();
-                starting_publication_ = Space::publication(space_->context_handle()).load(std::memory_order_acquire);
+                starting_publication_ =
+                    Space::publication(space_->context_handle()).load(std::memory_order_acquire);
                 space_->refresh_seals(*start_);
                 // Prepare only the current tail, not a scan through historical
                 // segments. Further demand is admitted explicitly on retry.
                 space_->prepare_segment(start_->segment());
-                if (prepare && *prepare != start_->segment()) { space_->prepare_segment(*prepare); }
+                if (prepare && *prepare != start_->segment()) {
+                    space_->prepare_segment(*prepare);
+                }
                 base_ = Context::make_base(*space_, proof_);
                 backend_.emplace(base_);
                 try {
-                    writer_ = checkpoint ? backend_->begin_from_checkpoint(*checkpoint) : backend_->begin();
-                    if (pending_anchor_) { space_->stage_replay_anchor(*pending_anchor_); }
+                    writer_ = checkpoint ? backend_->begin_from_checkpoint(*checkpoint)
+                                         : backend_->begin();
+                    if (pending_anchor_) {
+                        space_->stage_replay_anchor(*pending_anchor_);
+                    }
                     return;
-                } catch (const mapped::DatabaseRefused& error) {
-                    if (error.reason() != mapped::Refusal::preparation_required || !error.segment()) { throw; }
+                } catch (const mapped::DatabaseRefused &error) {
+                    if (error.reason() != mapped::Refusal::preparation_required ||
+                        !error.segment()) {
+                        throw;
+                    }
                     prepare = error.segment();
                     drop_candidate();
                 }
             }
         }
-        std::optional<InternId> invoke(const Operation& operation) {
+
+        std::optional<InternId> invoke(const Operation &operation) {
             switch (operation.kind) {
-            case OperationKind::intern: { return writer_->intern(operation.key); }
-            case OperationKind::put: { writer_->put(operation.key, operation.value); return {}; }
-            case OperationKind::erase: { static_cast<void>(writer_->erase(operation.key)); return {}; }
-            case OperationKind::record: { writer_->record(*operation.record, operation.value); return {}; }
+            case OperationKind::intern: {
+                return writer_->intern(operation.key);
+            }
+            case OperationKind::put: {
+                writer_->put(operation.key, operation.value);
+                return {};
+            }
+            case OperationKind::erase: {
+                static_cast<void>(writer_->erase(operation.key));
+                return {};
+            }
+            case OperationKind::record: {
+                writer_->record(*operation.record, operation.value);
+                return {};
+            }
             }
             throw base::Damaged(base::Damage::unknown_kind);
         }
+
         void restore(std::optional<mapped::SegmentNumber> prepare) {
             drop_candidate();
             try {
                 for (;;) {
                     open_candidate(prepare);
                     try {
-                        for (const auto& operation : operations_) {
+                        for (const auto &operation : operations_) {
                             const auto result = invoke(operation);
                             if (operation.intern && result != operation.intern) {
-                                throw base::Damaged(base::Damage::inconsistent, "native retry changed intern identity");
+                                throw base::Damaged(base::Damage::inconsistent,
+                                                    "native retry changed intern identity");
                             }
                         }
                         return;
-                    } catch (const mapped::DatabaseRefused& error) {
-                        if (error.reason() != mapped::Refusal::preparation_required || !error.segment()) { throw; }
+                    } catch (const mapped::DatabaseRefused &error) {
+                        if (error.reason() != mapped::Refusal::preparation_required ||
+                            !error.segment()) {
+                            throw;
+                        }
                         prepare = error.segment();
                         drop_candidate();
                     }
@@ -250,6 +324,7 @@ public:
                 throw;
             }
         }
+
         std::optional<InternId> execute(Operation operation) {
             require_open();
             operations_.reserve(operations_.size() + 1);
@@ -259,15 +334,20 @@ public:
                     operation.intern = result;
                     operations_.push_back(std::move(operation));
                     return result;
-                } catch (const mapped::DatabaseRefused& error) {
-                    if (error.reason() != mapped::Refusal::preparation_required || !error.segment()) { throw; }
+                } catch (const mapped::DatabaseRefused &error) {
+                    if (error.reason() != mapped::Refusal::preparation_required ||
+                        !error.segment()) {
+                        throw;
+                    }
                     restore(error.segment());
                 }
             }
         }
-    public:
-        Writer(const Writer&) = delete;
-        Writer& operator=(const Writer&) = delete;
+
+      public:
+        Writer(const Writer &) = delete;
+        Writer &operator=(const Writer &) = delete;
+
         ~Writer() {
             try {
                 context_->check_process();
@@ -280,45 +360,91 @@ public:
                 static_cast<void>(lease_.release());
             }
         }
-        std::shared_ptr<Proof> proof_handle() const { require_open(); return proof_->proof; }
-        Space& space() { require_open(); return *space_; }
+
+        std::shared_ptr<Proof> proof_handle() const {
+            require_open();
+            return proof_->proof;
+        }
+
+        Space &space() {
+            require_open();
+            return *space_;
+        }
+
         void stage_replay_anchor(std::optional<mapped::ReplayAnchor> anchor) {
             require_open();
             space_->stage_replay_anchor(anchor);
             pending_anchor_.emplace(std::move(anchor));
         }
-        auto allocation_mark() const { require_open(); return *start_; }
-        std::optional<InternId> find_intern(KeyView key) { require_open(); return writer_->find_intern(key); }
-        KeyView interned(InternId id) { require_open(); return writer_->interned(id); }
-        std::optional<Bytes> get(KeyView key) { require_open(); return writer_->get(key); }
-        std::optional<Row> first_at_or_after(KeyView key) { require_open(); return writer_->first_at_or_after(key); }
-        template<class Visit> void for_prefix(KeyView key, Visit&& visit) {
-            require_open(); writer_->for_prefix(key, std::forward<Visit>(visit));
+
+        auto allocation_mark() const {
+            require_open();
+            return *start_;
         }
+
+        std::optional<InternId> find_intern(KeyView key) {
+            require_open();
+            return writer_->find_intern(key);
+        }
+
+        KeyView interned(InternId id) {
+            require_open();
+            return writer_->interned(id);
+        }
+
+        std::optional<Bytes> get(KeyView key) {
+            require_open();
+            return writer_->get(key);
+        }
+
+        std::optional<Row> first_at_or_after(KeyView key) {
+            require_open();
+            return writer_->first_at_or_after(key);
+        }
+
+        template <class Visit> void for_prefix(KeyView key, Visit &&visit) {
+            require_open();
+            writer_->for_prefix(key, std::forward<Visit>(visit));
+        }
+
         InternId intern(KeyView key) {
             return *execute({OperationKind::intern, {key.begin(), key.end()}, {}, {}, {}});
         }
+
         void put(KeyView key, Bytes bytes) {
-            static_cast<void>(execute({OperationKind::put, {key.begin(), key.end()}, {bytes.begin(), bytes.end()}, {}, {}}));
+            static_cast<void>(execute({OperationKind::put,
+                                       {key.begin(), key.end()},
+                                       {bytes.begin(), bytes.end()},
+                                       {},
+                                       {}}));
         }
+
         bool erase(KeyView key) {
             require_open();
             const bool existed = writer_->get(key).has_value();
-            static_cast<void>(execute({OperationKind::erase, {key.begin(), key.end()}, {}, {}, {}}));
+            static_cast<void>(
+                execute({OperationKind::erase, {key.begin(), key.end()}, {}, {}, {}}));
             return existed;
         }
+
         void record(engine::RecordNumber number, Bytes bytes) {
-            static_cast<void>(execute({OperationKind::record, {}, {bytes.begin(), bytes.end()}, {}, number}));
+            static_cast<void>(
+                execute({OperationKind::record, {}, {bytes.begin(), bytes.end()}, {}, number}));
         }
+
         void abort() {
             context_->check_process();
-            if (closed_) { return; }
+            if (closed_) {
+                return;
+            }
             drop_candidate();
             closed_ = true;
             lease_.reset();
             presence_.reset();
         }
-        template<class Hook, class ObserveSpace> View commit_with_space(Hook&& before_visible, ObserveSpace&& observe_space) {
+
+        template <class Hook, class ObserveSpace>
+        View commit_with_space(Hook &&before_visible, ObserveSpace &&observe_space) {
             require_open();
             for (;;) {
                 try {
@@ -337,7 +463,7 @@ public:
                     lease_.reset();
                     presence_.reset();
                     return result;
-                } catch (const mapped::DatabaseRefused& error) {
+                } catch (const mapped::DatabaseRefused &error) {
                     if (changed_publication()) {
                         published_ = true;
                         closed_ = true;
@@ -346,7 +472,8 @@ public:
                         presence_.reset();
                         throw NativePublicationFailure(std::current_exception());
                     }
-                    if (!hook_started_ && error.reason() == mapped::Refusal::preparation_required && error.segment()) {
+                    if (!hook_started_ && error.reason() == mapped::Refusal::preparation_required &&
+                        error.segment()) {
                         restore(error.segment());
                         continue;
                     }
@@ -366,17 +493,25 @@ public:
                 }
             }
         }
-        template<class Hook> View commit(Hook&& before_visible) {
-            return commit_with_space(std::forward<Hook>(before_visible), [](Space&) {});
+
+        template <class Hook> View commit(Hook &&before_visible) {
+            return commit_with_space(std::forward<Hook>(before_visible), [](Space &) {});
         }
-        View commit() { return commit([] {}); }
+
+        View commit() {
+            return commit([] {});
+        }
     };
 
     NativeUnitStorage(Folder folder, mapped::UnitSpec selected, Process process = {},
-                      typename MappedTraits::boot boot = {}, typename MappedTraits::uuids uuids = {},
-                      mapped::Access access = mapped::Access::reader, std::optional<PrivateSpaces> overrides = {})
-        : context_(std::make_shared<Context>(std::move(folder), std::move(selected), std::move(process),
-                                             std::move(boot), std::move(uuids), access, std::move(overrides))) {}
+                      typename MappedTraits::boot boot = {},
+                      typename MappedTraits::uuids uuids = {},
+                      mapped::Access access = mapped::Access::reader,
+                      std::optional<PrivateSpaces> overrides = {})
+        : context_(std::make_shared<Context>(std::move(folder), std::move(selected),
+                                             std::move(process), std::move(boot), std::move(uuids),
+                                             access, std::move(overrides))) {}
+
     View latest() const {
         context_->check_current();
         if (context_->private_spaces) {
@@ -389,49 +524,71 @@ public:
         }
         for (;;) {
             context_->check_current();
-            const auto before = Space::publication(context_->reader_space.context_handle()).load(std::memory_order_acquire);
+            const auto before = Space::publication(context_->reader_space.context_handle())
+                                    .load(std::memory_order_acquire);
             auto view = context_->reader.latest();
             context_->check_current();
-            const auto after = Space::publication(context_->reader_space.context_handle()).load(std::memory_order_acquire);
+            const auto after = Space::publication(context_->reader_space.context_handle())
+                                   .load(std::memory_order_acquire);
             // An unavailable replay interval may begin and end during one
             // capture. Its intermediate roots must not escape after ready is
             // restored; retry against the final stable publication instead.
-            if (before == after) { return view; }
+            if (before == after) {
+                return view;
+            }
         }
     }
+
     // The controller calls this only at its final no-throw activation boundary.
     // Existing captured views retain their original provider context and roots.
     void make_current() noexcept {
-        if (context_->private_spaces) { context_->private_spaces.reset(); }
+        if (context_->private_spaces) {
+            context_->private_spaces.reset();
+        }
         context_->access.store(mapped::Access::reader, std::memory_order_release);
     }
-    const mapped::UnitSpec& spec() const noexcept { return context_->spec; }
+
+    const mapped::UnitSpec &spec() const noexcept {
+        return context_->spec;
+    }
+
     std::shared_ptr<Proof> active_proof() const {
         context_->check_process();
         std::lock_guard held(context_->active_mutex);
         auto active = context_->active_writer.lock();
-        if (!active) { throw AuthorityRefused(AuthorityFault::released); }
+        if (!active) {
+            throw AuthorityRefused(AuthorityFault::released);
+        }
         active->proof->check_exclusive();
         return active->proof;
     }
+
     std::unique_ptr<Writer> begin() {
         context_->check_current();
-        return begin_with(context_->authority.unit(context_->spec.naming.handle.database, context_->spec.naming.handle.unit));
+        return begin_with(context_->authority.unit(context_->spec.naming.handle.database,
+                                                   context_->spec.naming.handle.unit));
     }
+
     std::unique_ptr<Writer> begin_with(Lease lease) {
         auto proof = lease.proof_handle();
         return make_writer(std::move(proof), std::make_unique<Lease>(std::move(lease)));
     }
+
     std::unique_ptr<Writer> begin_borrowing(std::shared_ptr<Proof> proof) {
         return make_writer(std::move(proof), {});
     }
-private:
-    std::unique_ptr<Writer> make_writer(std::shared_ptr<Proof> proof, std::unique_ptr<Lease> lease) {
+
+  private:
+    std::unique_ptr<Writer> make_writer(std::shared_ptr<Proof> proof,
+                                        std::unique_ptr<Lease> lease) {
         context_->check_current();
-        if (!proof) { throw AuthorityRefused(AuthorityFault::released); }
+        if (!proof) {
+            throw AuthorityRefused(AuthorityFault::released);
+        }
         proof->check_exclusive();
         context_->check_current();
-        if (proof->database() != context_->spec.naming.handle.database || proof->unit() != context_->spec.naming.handle.unit ||
+        if (proof->database() != context_->spec.naming.handle.database ||
+            proof->unit() != context_->spec.naming.handle.unit ||
             proof->purpose() != AuthorityPurpose::unit_writer) {
             throw AuthorityRefused(AuthorityFault::wrong_purpose);
         }
