@@ -103,6 +103,7 @@ private:
     };
     struct State : std::enable_shared_from_this<State> {
         Context context;
+        log::Channel logger;
         std::weak_ptr<Resources> resources;
         AuthorityType authority;
         typename WorkingBinding::template Catalog<Boot> catalog;
@@ -124,7 +125,7 @@ private:
         struct FrozenRepairMade {};
 
         State(Context supplied, std::weak_ptr<Resources> retained)
-            : context(std::move(supplied)), resources(std::move(retained)),
+            : context(std::move(supplied)), logger(files::diagnostic_channel(context.folder, "shared")), resources(std::move(retained)),
               authority(context.folder, *context.process), catalog(context.folder, context.database, context.boot) {
             if (context.access == Access::read_write) {
                 executor = std::make_unique<SealExecutor<Space, Folder, Process>>(context.folder, context.database, context.process);
@@ -387,7 +388,8 @@ private:
             }
         };
         void activated(UnitId unit) {
-            try { context.observer.reached(Point::new_files_in_place, unit); }
+            try { GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::new_files_in_place, "handle", (unit).uuid().text());
+ context.observer.reached(Point::new_files_in_place, unit); }
             catch (...) { throw NativePublicationFailure(std::current_exception()); }
         }
         struct ObservedReceiver {
@@ -675,9 +677,11 @@ private:
                     selected, context.boot, context.uuids));
                 predecessor->mark_rebuilding();
             }
+            GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::rebuild_started, "handle", (unit).uuid().text());
             context.observer.reached(Point::rebuild_started, unit);
             auto space = Space::create_unit(context.folder, spec, context.boot, context.uuids);
             space.record_boot();
+            GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::working_copy_made, "handle", (unit).uuid().text());
             context.observer.reached(Point::working_copy_made, unit);
             UnitAdmission admission{spec, chain.front().journal, Opened::rebuilt, mapped::Access::rebuilding};
             candidates.emplace(unit, CandidateSet{admission, space, std::move(predecessor), {}, std::move(orphans)});
@@ -899,12 +903,14 @@ private:
                 auto input = source(admission.journal, proof, represented_before, true, cut);
                 input.prepare(); input.make_durable();
                 old.mark_rebuilding();
+                GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::rebuild_started, "handle", (unit).uuid().text());
                 context.observer.reached(Point::rebuild_started, unit);
                 ReplayScope replay_scope(*this, unit);
                 auto borrowed = isolated.borrow_writing(unit.uuid(), proof);
                 RawReceiver receiver(make_owner(), NativeMarkEncoding{}, before.empty() && !genesis
                     ? Engine::ReplayMode::fresh : Engine::ReplayMode::catch_up, Engine::ChildReplayPolicy::adoption_only);
                 if (genesis) {
+                    GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change, "handle", (unit).uuid().text());
                     context.observer.reached(Point::applying_change, unit);
                     receiver.initialize_required_unit(*birth);
                 }
@@ -912,6 +918,7 @@ private:
                     replay->checkpoint(replay->space())->generation() == selected->seal.generation;
                 plan.for_each([&](const NativeChangeRecords& change, const auto&) {
                     if (change.handle != unit.uuid() || repair_complete) { return; }
+                    GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change, "handle", (unit).uuid().text());
                     context.observer.reached(Point::applying_change, unit);
                     engine::apply_change(receiver, engine::validate_change(change));
                     if (repairing && selected->sealing.replay && change.transaction == selected->sealing.replay->own()) { repair_complete = true; }
@@ -921,6 +928,7 @@ private:
                 drain_seals();
                 if (repairing) {
                     if (!repair_complete) { throw DatabaseRefused(Refusal::journal_mismatch, unit); }
+                    GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::old_files_marked, "handle", (unit).uuid().text());
                     context.observer.reached(Point::old_files_marked, unit);
                     static_cast<void>(replay->repair_target());
                     activated(unit);
@@ -932,6 +940,7 @@ private:
                 auto token = Physical::prepare(old, replay->space(), final, selected->common.file, context.uuids.next());
                 token.make_candidate_durable(); token.retire_old_durable();
                 replay->install_suffix();
+                GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::old_files_marked, "handle", (unit).uuid().text());
                 context.observer.reached(Point::old_files_marked, unit);
                 admission.access = mapped::Access::reader; admission.spec.initial_availability = mapped::Availability::ready;
                 std::optional<std::pair<UnitAdmission, std::optional<Engine>>> result;
@@ -1052,6 +1061,7 @@ private:
             }
             plan.for_each([&](const NativeChangeRecords& change, const auto&) {
                 if (change.handle != selected_unit.uuid()) { return; }
+                GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change, "handle", (UnitId::from_uuid(change.handle)).uuid().text());
                 context.observer.reached(Point::applying_change, UnitId::from_uuid(change.handle));
                 engine::apply_change(receiver, engine::validate_change(change));
             });
@@ -1074,6 +1084,7 @@ private:
                 static_cast<void>(unit);
                 if (candidate.predecessor) { candidate.predecessor->mark_replaced_durable(*candidate.activation); }
             }
+            GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::old_files_marked, "handle", (selected_unit).uuid().text());
             context.observer.reached(Point::old_files_marked, selected_unit);
             // Allocate/copy every returning and cached admission before ready
             // becomes visible. Promotion itself changes only local guards.

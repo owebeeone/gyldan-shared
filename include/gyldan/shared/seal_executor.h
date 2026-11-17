@@ -22,9 +22,11 @@ namespace gyldan::shared {
 template<class Space, class Folder, files::ProcessSource Process = files::SystemProcess>
 class SealExecutor {
     struct Diagnostics {
+        log::Channel logger;
         std::mutex mutex;
         std::optional<SealingFailure> last;
         void record(UnitId unit, SealingStage stage, std::exception_ptr cause) noexcept {
+            GYLDAN_LOG_ERROR(logger, "seal.failed", "handle", unit.uuid().text(), "stage", stage);
             try {
                 std::lock_guard held(mutex);
                 last.emplace(SealingFailure{unit, stage, std::move(cause)});
@@ -60,13 +62,14 @@ class SealExecutor {
         files::ProcessIdentity born;
         Authority<Folder, Process> authority;
         DatabaseId database;
+        log::Channel logger;
         std::mutex mutex;
         std::condition_variable wake;
         std::list<std::shared_ptr<Task>> tasks;
         std::map<UnitId, std::shared_ptr<Diagnostics>> diagnostics;
         bool stop = false;
         State(Folder folder, DatabaseId owner, std::shared_ptr<const Process> source)
-            : process(std::move(source)), born(process->current()), authority(std::move(folder), *process), database(owner) {}
+            : process(std::move(source)), born(process->current()), authority(folder, *process), database(owner), logger(files::diagnostic_channel(folder, "shared")) {}
         bool same_process() const { return process->current() == born; }
         void check_process() const {
             if (!same_process()) { throw core::StateError(core::StateFault::forked_session); }
@@ -76,6 +79,7 @@ class SealExecutor {
         bool run(Task& task) noexcept {
             try {
                 check_process();
+                GYLDAN_LOG_DEBUG(logger, "seal.started", "handle", task.unit.uuid().text());
                 auto held = authority.unit(database, task.unit, catalog::LockPurpose::seal_job);
                 if (task.space.standing() == mapped::Standing::replaced) { return true; }
                 if (task.space.availability() != mapped::Availability::ready) { return false; }
@@ -84,7 +88,10 @@ class SealExecutor {
                 }
                 for (;;) {
                     const auto result = task.space.seal_next();
-                    if (result.progress == mapped::SealProgress::idle) { return true; }
+                    if (result.progress == mapped::SealProgress::idle) {
+                        GYLDAN_LOG_DEBUG(logger, "seal.completed", "handle", task.unit.uuid().text());
+                        return true;
+                    }
                     if (result.progress == mapped::SealProgress::protection_failed) {
                         task.diagnostics->record(task.unit, SealingStage::file_protection, result.protection_error);
                         return false;
@@ -169,8 +176,10 @@ public:
         auto found = state->diagnostics.find(unit);
         if (found == state->diagnostics.end()) {
             auto diagnostics = std::make_shared<Diagnostics>();
+            diagnostics->logger = state->logger;
             found = state->diagnostics.emplace(unit, std::move(diagnostics)).first;
         }
+        GYLDAN_LOG_DEBUG(state->logger, "seal.scheduled", "handle", unit.uuid().text());
         auto task = std::make_shared<Task>(unit, std::move(space), state, found->second);
         state->tasks.push_back(task);
         return task;

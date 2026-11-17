@@ -40,6 +40,20 @@
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
       }
+    },
+    {
+      "name": "logging-debug",
+      "inherits": "debug",
+      "cacheVariables": {
+        "GYLDAN_SHARED_LOGGING_TESTS_ONLY": "ON"
+      }
+    },
+    {
+      "name": "logging-release",
+      "inherits": "release",
+      "cacheVariables": {
+        "GYLDAN_SHARED_LOGGING_TESTS_ONLY": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -57,6 +71,16 @@
       "name": "sanitize",
       "configurePreset": "sanitize",
       "configuration": "Debug"
+    },
+    {
+      "name": "logging-debug",
+      "configurePreset": "logging-debug",
+      "configuration": "Debug"
+    },
+    {
+      "name": "logging-release",
+      "configurePreset": "logging-release",
+      "configuration": "Release"
     }
   ],
   "testPresets": [
@@ -86,6 +110,28 @@
       "name": "sanitize",
       "configurePreset": "sanitize",
       "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "logging-debug",
+      "configurePreset": "logging-debug",
+      "configuration": "Debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "logging-release",
+      "configurePreset": "logging-release",
+      "configuration": "Release",
       "output": {
         "outputOnFailure": true
       },

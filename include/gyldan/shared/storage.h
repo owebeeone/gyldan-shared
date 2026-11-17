@@ -9,6 +9,7 @@
 #include <gyldan/core/storage.h>
 #include <gyldan/engine/journal.h>
 #include <gyldan/shared/sealing_failure.h>
+#include <gyldan/shared/logging.h>
 #include <gyldan/shared/types.h>
 
 namespace gyldan::shared {
@@ -27,6 +28,7 @@ using JournalResult = engine::JournalResult;
 using Durability = engine::Durability;
 using JournalFailure = engine::JournalFailure;
 
+
 class Storage {
 public:
     struct Services {
@@ -35,8 +37,15 @@ public:
         std::function<std::vector<UnitOpened>()> opened;
         std::function<TransactionOutcome(const Uuid&, const Uuid&)> outcome;
         std::function<std::vector<SealingFailure>()> sealing_failures{};
+        std::shared_ptr<DatabaseLogging> logging{};
     };
 private:
+    struct HandleLogContext {
+        Handle handle;
+        auto log_context() const {
+            return [this](log::RecordBuilder& entry) { entry.add("handle", handle.uuid().text()); };
+        }
+    };
     class Provider final : public core::StorageProvider<> {
         std::unique_ptr<core::Storage> engine_;
         std::shared_ptr<const Services> services_;
@@ -72,6 +81,20 @@ public:
     Storage(Storage&&) noexcept = default;
     Storage& operator=(Storage&&) noexcept = default;
     Handle get_handle(std::string_view name) { require_owner(); return core_->get_handle(name); }
+    DatabaseLogging& logging() const {
+        check_access();
+        if (!services_->logging) { throw StateError(core::StateFault::no_provider); }
+        return *services_->logging;
+    }
+    auto logger(const Handle& handle, std::string_view category) const {
+        if (handle.database_uuid().text() != logging().database_identity()) {
+            throw std::invalid_argument("logging handle belongs to a different database");
+        }
+        auto channel = logging().logger(category);
+        // The stable adapter supplies a non-owning callback and retains a handle
+        // copy. The returned view stays outside its owner, so there is no cycle.
+        return log::with_context(std::move(channel), std::make_shared<HandleLogContext>(HandleLogContext{handle}));
+    }
     TransactionOutcome transaction_outcome(const Uuid& handle, const Uuid& attempt) const {
         require_owner(); return core_->transaction_outcome(handle, attempt);
     }
@@ -95,4 +118,15 @@ struct OpenedDatabase {
     Opened opened;
     DatabaseId database;
 };
+inline std::filesystem::path enable_logging(Storage& database, log::Level level = log::Level::warning) {
+    return database.logging().enable(level);
+}
+inline std::filesystem::path enable_logging_in(Storage& database, const files::FolderPath& directory,
+                                               log::Level level = log::Level::warning) {
+    return database.logging().enable_in(directory, level);
+}
+inline void disable_logging(Storage& database) { database.logging().disable(); }
+inline void set_log_level(Storage& database, log::Level level, std::string_view category = {}) {
+    database.logging().set_level(level, category);
+}
 } // namespace gyldan::shared

@@ -19,6 +19,7 @@ template<DatabaseTraits Traits> struct Sources {
     typename Traits::process process;
     typename Traits::uuid_source uuids;
     typename Traits::watch watch;
+    std::optional<LoggingSettings> logging{};
 };
 
 namespace database_detail {
@@ -60,7 +61,8 @@ public:
 private:
     static Storage::Services services(Factory factory, Folder folder, DatabaseId database,
                                      std::shared_ptr<void> authority, std::shared_ptr<const Process> process,
-                                     std::function<std::vector<SealingFailure>()> sealing) {
+                                     std::function<std::vector<SealingFailure>()> sealing,
+                                     std::shared_ptr<DatabaseLogging> logging) {
         auto control = factory.control();
         return {
             [control, authority] { static_cast<void>(authority); control->check_read(ViewUse::retained); },
@@ -74,19 +76,20 @@ private:
                 auto selected = discovery.select(DatabaseSelector::by_id(database), control->access());
                 OutcomeResolver<Folder, Process> resolver(std::move(selected), process, control->guard(ViewUse::retained));
                 return resolver.transaction_outcome(unit, attempt);
-            }, std::move(sealing)};
+            }, std::move(sealing), std::move(logging)};
     }
     static OpenedDatabase assemble(Factory factory, Uuids uuids, Observer observer, Folder folder,
                                     DatabaseId database, Opened disposition,
                                     std::shared_ptr<void> authority, std::shared_ptr<const Process> process,
                                     std::optional<Engine> admitted = {},
-                                    std::function<std::vector<SealingFailure>()> sealing = {}) {
+                                    std::function<std::vector<SealingFailure>()> sealing = {},
+                                    std::shared_ptr<DatabaseLogging> logging = {}) {
         auto engine = admitted ? std::move(*admitted) : Engine(database.uuid(), factory);
         auto router = JournalRouter([factory](Uuid unit) { return factory.journal_binding(unit); },
             SessionJournalSink{factory.control()}, std::move(observer));
         auto core = engine.open(std::move(uuids), std::move(router), factory.control()->guard(ViewUse::retained));
         auto storage = std::make_unique<Storage>(std::move(core),
-            services(factory, std::move(folder), database, std::move(authority), std::move(process), std::move(sealing)));
+            services(factory, std::move(folder), database, std::move(authority), std::move(process), std::move(sealing), std::move(logging)));
         return {std::move(storage), disposition, database};
     }
 public:
@@ -107,13 +110,30 @@ public:
         creation.release();
         static_cast<void>(made);
         opened->retire();
-        auto native = Controller::open({.folder = folder, .database = database, .stem = std::move(stem),
+        auto selection = Discovery(folder).select(DatabaseSelector::by_id(database), Access::read_write);
+        auto logging = std::make_shared<DatabaseLogging>(database_folder(at), selection.root_journal().name, database);
+        folder = files::logged_folder(std::move(folder), logging->logger("files"));
+        if (sources.logging) {
+            if (sources.logging->directory) { logging->enable_in(*sources.logging->directory, sources.logging->level); }
+            else { logging->enable(sources.logging->level); }
+        }
+        GYLDAN_LOG_INFO(logging->logger("shared"), "database.open_started", "access", Access::read_write);
+        auto native = [&] { try { return Controller::open({.folder = folder, .database = database, .stem = std::move(stem),
             .root = root, .process = process, .boot = sources.boot, .uuids = sources.uuids,
             .access = Access::read_write, .options = options, .observer = sources.watch, .control = control});
+        } catch (const files::IoError& error) {
+            GYLDAN_LOG_ERROR(logging->logger("shared"), "database.open_failed", "phase", "native_open",
+                "operation", error.fault(), "os_error", error.code().value(), "error_category", error.code().category().name());
+            throw;
+        } catch (...) {
+            GYLDAN_LOG_ERROR(logging->logger("shared"), "database.open_failed", "phase", "native_open");
+            throw;
+        } }();
+        GYLDAN_LOG_INFO(logging->logger("shared"), "database.open_completed", "disposition", native.opened);
         const auto diagnostics = native.resources;
         return assemble(std::move(native.factory), std::move(sources.uuids), std::move(sources.watch),
             std::move(folder), database, native.opened, std::move(native.resources), std::move(process), std::move(native.engine),
-            [diagnostics] { return diagnostics->sealing_failures(); });
+            [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging));
     }
     static OpenedDatabase open(Folders& folders, const FolderPath& at, DatabaseSelector selector,
                                 Access access = Access::read_write, Options options = {}, Sources<Traits> sources = {}) {
@@ -123,15 +143,31 @@ public:
         auto selection = Discovery(folder).select(selector, access);
         const auto info = selection.database().info();
         const auto stem = selection.naming_stem();
+        auto logging = std::make_shared<DatabaseLogging>(database_folder(at), selection.root_journal().name, info.database);
+        folder = files::logged_folder(std::move(folder), logging->logger("files"));
+        if (sources.logging) {
+            if (sources.logging->directory) { logging->enable_in(*sources.logging->directory, sources.logging->level); }
+            else { logging->enable(sources.logging->level); }
+        }
+        GYLDAN_LOG_INFO(logging->logger("shared"), "database.open_started", "access", access);
         auto process = std::make_shared<const Process>(std::move(sources.process));
         auto control = std::make_shared<Control>(access, process);
-        auto native = Controller::open({.folder = folder, .database = info.database, .stem = stem,
+        auto native = [&] { try { return Controller::open({.folder = folder, .database = info.database, .stem = stem,
             .root = selection.root_journal().header.unit, .process = process, .boot = sources.boot,
             .uuids = sources.uuids, .access = access, .options = options, .observer = sources.watch, .control = control});
+        } catch (const files::IoError& error) {
+            GYLDAN_LOG_ERROR(logging->logger("shared"), "database.open_failed", "phase", "native_open",
+                "operation", error.fault(), "os_error", error.code().value(), "error_category", error.code().category().name());
+            throw;
+        } catch (...) {
+            GYLDAN_LOG_ERROR(logging->logger("shared"), "database.open_failed", "phase", "native_open");
+            throw;
+        } }();
+        GYLDAN_LOG_INFO(logging->logger("shared"), "database.open_completed", "disposition", native.opened);
         const auto diagnostics = native.resources;
         return assemble(std::move(native.factory), std::move(sources.uuids), std::move(sources.watch), std::move(folder),
             info.database, native.opened, std::move(native.resources), std::move(process), std::move(native.engine),
-            [diagnostics] { return diagnostics->sealing_failures(); });
+            [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging));
     }
     static OpenedDatabase open(Folders& folders, const FolderPath& at, Access access = Access::read_write,
                                 Options options = {}, Sources<Traits> sources = {}) {

@@ -32,6 +32,34 @@ caller commit is 2.
 
 ## Build and consume
 
+Native database logging is explicitly enabled per opened storage:
+
+```cpp
+auto logfile = gyldan::shared::enable_logging(*database.storage, gyldan::log::Level::debug);
+auto logger = database.storage->logger(root, "shared");
+GYLDAN_LOG_INFO(logger, "application.ready", "label", root.label());
+gyldan::shared::set_log_level(*database.storage, gyldan::log::Level::warning, "files");
+gyldan::shared::disable_logging(*database.storage);
+```
+
+The default is `.gyldan/logs/<full-root-journal-filename>.log` beneath the open
+path. `enable_logging_in(storage, FolderPath, level)` selects a different
+directory; both forms create missing directories and append to existing output.
+Entries carry database and process identity automatically. Bound handle views
+and Mapped unit/file contexts add handle identity on the producer. Native
+delivery writes to the file in the background, without invoking Python.
+
+For recovery logs, set `Sources<Traits>::logging` before calling the templated
+`Database<Traits>::open`/`create`; logging starts after root-journal selection.
+Pre-selection failures still return their normal errors. The initial creation
+bootstrap precedes that selection. Logging failures have independent counters
+and evidence through `storage.logging().statistics()` and `.last_failure()`.
+`disable_logging` drains accepted entries without requesting disk durability.
+Python-native bindings are not implemented by this change.
+
+The `logging-debug` and `logging-release` presets run the focused logging and
+multi-process native append tests. The ordinary presets retain the full suite.
+
 The public templates are provided by `gyldan::shared`. Native Files operations
 and Core's generated foundation remain compiled dependencies.
 
