@@ -1,0 +1,468 @@
+// Native storage assembly for Engine. Catalog candidates never grant adoption;
+// only Engine's committed unit metadata does so.
+#pragma once
+#include <algorithm>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <string_view>
+#include <utility>
+#include <gyldan/engine/unit_metadata.h>
+#include <gyldan/shared/journal_router.h>
+#include <gyldan/shared/native_store.h>
+#include <gyldan/shared/publication_work.h>
+#include <gyldan/shared/unit_files.h>
+
+namespace gyldan::shared {
+
+// The working-set controller supplies only a validated selection. It owns boot,
+// lineage, seal, rebuild and recovery decisions; this registry does not guess.
+struct UnitAdmission {
+    mapped::UnitSpec spec;
+    catalog::KnownFile journal;
+    Opened opened = Opened::as_found;
+    mapped::Access access = mapped::Access::reader;
+};
+
+template<class MappedTraits = mapped::MappedTraits<>,
+         files::ProcessSource Process = files::SystemProcess, Watch Observer = NoWatch,
+         class WorkingBinding = NativeWorkingSetBinding<MappedTraits>>
+class NativeFactory {
+public:
+    using Native = NativeUnitStorage<MappedTraits, Process, WorkingBinding>;
+    using Folder = typename Native::Folder;
+    using Space = typename Native::Space;
+    using AuthorityType = typename Native::AuthorityType;
+    using Lease = typename Native::Lease;
+    using Proof = typename Native::Proof;
+    using Control = SessionControl<Process>;
+    using Binding = JournalBinding<Folder, Proof, Process>;
+    enum class Promotion { made_current, unknown_unit, unavailable };
+    struct Context {
+        Folder folder;
+        catalog::DatabaseId database;
+        catalog::DatabaseStem stem;
+        std::shared_ptr<const Process> process;
+        typename MappedTraits::boot boot;
+        typename MappedTraits::uuids uuids;
+        std::shared_ptr<Control> session;
+        Options options{};
+        Observer observer{};
+        std::optional<catalog::UnitId> root_unit{};
+        std::function<UnitAdmission(core::Uuid)> admission{};
+        std::function<void(core::Uuid, std::shared_ptr<Proof>)> before_write{};
+        std::function<void()> retirement{};
+        std::function<std::optional<UnitAdmission>(const engine::UnitDefinition&)> preparation{};
+        std::function<void(core::Uuid, Space)> publication_space{};
+        // Admission and ownership happen before durability. Each actual
+        // candidate has its own completion ticket, including capacity retries.
+        std::function<std::shared_ptr<PublicationWork>(core::Uuid, Space)> publication_work{};
+    };
+private:
+    struct Entry {
+        Native native;
+        catalog::KnownFile journal;
+        Opened opened;
+        std::optional<engine::UnitDefinition> prepared;
+        std::optional<Lease> creation_lease;
+        std::weak_ptr<Proof> borrowed_writer;
+        std::mutex mutex;
+        Entry(Native storage, catalog::KnownFile input, Opened disposition,
+              std::optional<engine::UnitDefinition> definition = {}, std::optional<Lease> lease = {})
+            : native(std::move(storage)), journal(std::move(input)), opened(disposition),
+              prepared(std::move(definition)), creation_lease(std::move(lease)) {}
+    };
+    struct State {
+        Context context;
+        AuthorityType authority;
+        std::mutex mutex;
+        std::map<core::Uuid, std::shared_ptr<Entry>> units;
+        explicit State(Context input) : context(std::move(input)), authority(context.folder, *context.process) {}
+    };
+    std::shared_ptr<State> state_;
+    static Context checked(Context input) {
+        if (!input.process || !input.session) { throw core::StateError(core::StateFault::no_provider); }
+        if (input.session->access() == Access::read_write) { static_cast<void>(segment_size(input.options)); }
+        input.session->check_new_handle();
+        return input;
+    }
+    void validate(const UnitAdmission& admitted) const {
+        const auto& owner = admitted.spec.naming.handle;
+        const auto& header = admitted.journal.header;
+        if (owner.database != state_->context.database || header.database != owner.database
+            || header.unit != owner.unit || header.parents != owner.parents
+            || header.kind != catalog::FileKind::journal()
+            || header.role != (owner.parents.empty() ? catalog::FileRole::root_journal : catalog::FileRole::unit_journal)) {
+            throw DatabaseRefused(Refusal::journal_mismatch, owner.unit, header.file);
+        }
+        if (admitted.journal.metadata.check != catalog::KindCheck::good) {
+            throw DatabaseRefused(admitted.journal.metadata.check == catalog::KindCheck::unsupported
+                ? Refusal::unsupported_format : Refusal::journal_damaged, owner.unit, header.file);
+        }
+    }
+    std::shared_ptr<Entry> find(core::Uuid unit) const {
+        std::lock_guard held(state_->mutex);
+        const auto found = state_->units.find(unit);
+        return found == state_->units.end() ? nullptr : found->second;
+    }
+    std::shared_ptr<Entry> ensure(core::Uuid unit) const {
+        if (auto existing = find(unit)) { return existing; }
+        if (!state_->context.admission) { throw core::KeyError(core::KeyFault::unknown_instance); }
+        auto selected = state_->context.admission(unit);
+        if (selected.spec.naming.handle.unit.uuid() != unit) {
+            throw DatabaseRefused(Refusal::lineage_mismatch, catalog::UnitId::from_uuid(unit));
+        }
+        return admit_entry(std::move(selected));
+    }
+    std::shared_ptr<Entry> admit_entry(UnitAdmission admitted) const {
+        state_->context.session->check_new_handle();
+        if (state_->context.session->access() == Access::read_only && admitted.access != mapped::Access::reader) {
+            throw core::StateError(core::StateFault::read_only);
+        }
+        validate(admitted);
+        const auto unit = admitted.spec.naming.handle.unit.uuid();
+        if (auto existing = find(unit)) {
+            if (existing->native.spec().set != admitted.spec.set
+                || existing->journal.physical != admitted.journal.physical
+                || existing->journal.header.file != admitted.journal.header.file) {
+                throw DatabaseRefused(Refusal::files_replaced, admitted.spec.naming.handle.unit);
+            }
+            return existing;
+        }
+        auto& supplied = state_->context;
+        auto entry = std::make_shared<Entry>(Native(supplied.folder, admitted.spec, *supplied.process,
+            supplied.boot, supplied.uuids, admitted.access), std::move(admitted.journal), admitted.opened);
+        std::lock_guard held(state_->mutex);
+        auto [where, inserted] = state_->units.emplace(unit, entry);
+        if (inserted && entry->native.spec().naming.handle.parents.empty()) {
+            if (supplied.root_unit && *supplied.root_unit != catalog::UnitId::from_uuid(unit)) {
+                state_->units.erase(where);
+                throw DatabaseRefused(Refusal::role_conflict, catalog::UnitId::from_uuid(unit));
+            }
+            supplied.root_unit = catalog::UnitId::from_uuid(unit);
+        }
+        return where->second;
+    }
+    auto descriptor(const std::shared_ptr<Entry>& entry) const {
+        auto view = entry->native.latest();
+        auto found = engine::UnitMetadata<Native>::read(view);
+        if (!found || found->database_uuid != state_->context.database.uuid()
+            || found->definition.id != entry->native.spec().naming.handle.unit.uuid()) {
+            throw DatabaseRefused(Refusal::not_trusted, entry->native.spec().naming.handle.unit);
+        }
+        const auto& parents = entry->native.spec().naming.handle.parents;
+        if ((found->definition.parent && (parents.size() != 1 || parents.front().uuid() != *found->definition.parent))
+            || (!found->definition.parent && !parents.empty())) {
+            throw DatabaseRefused(Refusal::lineage_mismatch, entry->native.spec().naming.handle.unit);
+        }
+        return *found;
+    }
+    void require_adopted(const std::shared_ptr<Entry>& entry, std::set<core::Uuid>& visited) const {
+        const auto definition = descriptor(entry).definition;
+        if (!visited.insert(definition.id).second) {
+            throw DatabaseRefused(Refusal::lineage_cycle, catalog::UnitId::from_uuid(definition.id));
+        }
+        if (!definition.parent) {
+            if (!state_->context.root_unit || *state_->context.root_unit != catalog::UnitId::from_uuid(definition.id)) {
+                throw DatabaseRefused(Refusal::lineage_mismatch, catalog::UnitId::from_uuid(definition.id));
+            }
+            return;
+        }
+        auto parent = ensure(*definition.parent);
+        require_adopted(parent, visited);
+        auto parent_view = parent->native.latest();
+        const auto adopted = engine::UnitMetadata<Native>::children_metadata(parent_view);
+        if (std::ranges::find(adopted.children, definition.id) == adopted.children.end()) {
+            throw core::KeyError(core::KeyFault::unknown_instance);
+        }
+    }
+public:
+    class Storage {
+        friend class NativeFactory;
+        std::shared_ptr<State> owner_;
+        std::shared_ptr<Entry> entry_;
+        Storage(std::shared_ptr<State> owner, std::shared_ptr<Entry> entry)
+            : owner_(std::move(owner)), entry_(std::move(entry)) {}
+    public:
+        using InternId = typename Native::InternId;
+        using KeyView = typename Native::KeyView;
+        using Bytes = typename Native::Bytes;
+        using Row = typename Native::Row;
+        using Record = typename Native::Record;
+        using View = typename Native::View;
+        class Writer {
+            std::shared_ptr<State> owner_;
+            std::shared_ptr<Entry> entry_;
+            std::unique_ptr<typename Native::Writer> native_;
+            template<class Function> decltype(auto) use(Function&& action) {
+                owner_->context.session->check_write();
+                try { return std::invoke(std::forward<Function>(action)); }
+                catch (const files::IoError&) { owner_->context.session->mark_stale(); throw; }
+            }
+        public:
+            Writer(std::shared_ptr<State> owner, std::shared_ptr<Entry> entry,
+                   std::unique_ptr<typename Native::Writer> native)
+                : owner_(std::move(owner)), entry_(std::move(entry)), native_(std::move(native)) {}
+            auto find_intern(KeyView key) { return use([&] { return native_->find_intern(key); }); }
+            auto interned(InternId id) { return use([&] { return native_->interned(id); }); }
+            auto get(KeyView key) { return use([&] { return native_->get(key); }); }
+            auto first_at_or_after(KeyView key) { return use([&] { return native_->first_at_or_after(key); }); }
+            template<class Visit> void for_prefix(KeyView key, Visit&& visit) {
+                use([&] { native_->for_prefix(key, std::forward<Visit>(visit)); });
+            }
+            auto intern(KeyView key) { return use([&] { return native_->intern(key); }); }
+            void put(KeyView key, Bytes value) { use([&] { native_->put(key, value); }); }
+            bool erase(KeyView key) { return use([&] { return native_->erase(key); }); }
+            void record(engine::RecordNumber number, Bytes value) { use([&] { native_->record(number, value); }); }
+            void abort() { native_->abort(); }
+            auto proof_handle() const { return native_->proof_handle(); }
+            Space& space() { return native_->space(); }
+            template<class Hook> View commit(Hook&& before_visible) {
+                return use([&] {
+                    struct Completion {
+                        std::shared_ptr<PublicationWork> work;
+                        void finish() noexcept {
+                            if (work) { work->finished(); work.reset(); }
+                        }
+                        ~Completion() { finish(); }
+                    } completion;
+                    std::optional<mapped::ReplayAnchor> anchor;
+                    if (const auto publication = engine::ModelLayout<Native>::publication(*native_)) {
+                        const auto prior = JournalPublication::decode(publication->prior);
+                        const auto previous = prior.previous ? std::optional<base::Uuid>(prior.previous->uuid()) : std::nullopt;
+                        anchor = mapped::ReplayAnchor::from_bytes(prior.before.encode(), publication->attempt, previous);
+                    }
+                    native_->stage_replay_anchor(std::move(anchor));
+                    owner_->context.observer.reached(Point::state_built, entry_->native.spec().naming.handle.unit);
+                    auto view = native_->commit_with_space(std::forward<Hook>(before_visible), [&](Space& candidate) {
+                        completion.finish();
+                        if (owner_->context.publication_work) {
+                            completion.work = owner_->context.publication_work(
+                                entry_->native.spec().naming.handle.unit.uuid(), candidate);
+                        }
+                        if (owner_->context.publication_space) {
+                            owner_->context.publication_space(entry_->native.spec().naming.handle.unit.uuid(), candidate);
+                        }
+                    });
+                    try { owner_->context.observer.reached(Point::state_visible, entry_->native.spec().naming.handle.unit); }
+                    catch (...) {
+                        owner_->context.session->mark_stale();
+                        throw NativePublicationFailure(std::current_exception());
+                    }
+                    return view;
+                });
+            }
+            View commit() { return commit([] {}); }
+        };
+        View latest() const {
+            owner_->context.session->check_read();
+            return entry_->native.latest();
+        }
+        std::unique_ptr<Writer> begin() {
+            owner_->context.session->check_write();
+            try {
+                auto native = [&]() -> std::unique_ptr<typename Native::Writer> {
+                    std::unique_lock held(entry_->mutex);
+                    if (auto borrowed = entry_->borrowed_writer.lock()) {
+                        held.unlock();
+                        return entry_->native.begin_borrowing(std::move(borrowed));
+                    }
+                    auto lease = [&] {
+                        if (entry_->creation_lease) {
+                            auto lease = std::move(*entry_->creation_lease);
+                            entry_->creation_lease.reset();
+                            return lease;
+                        }
+                        return owner_->authority.unit(owner_->context.database, entry_->native.spec().naming.handle.unit);
+                    }();
+                    held.unlock();
+                    if (owner_->context.before_write) {
+                        owner_->context.before_write(entry_->native.spec().naming.handle.unit.uuid(), lease.proof_handle());
+                    }
+                    owner_->context.session->check_write();
+                    return entry_->native.begin_with(std::move(lease));
+                }();
+                return std::make_unique<Writer>(owner_, entry_, std::move(native));
+            } catch (const files::IoError&) { throw; }
+        }
+        Native native() const { return entry_->native; }
+    };
+
+    explicit NativeFactory(Context context) : state_(std::make_shared<State>(checked(std::move(context)))) {}
+    bool read_only() const { return state_->context.session->access() == Access::read_only; }
+    std::shared_ptr<Control> control() const noexcept { return state_->context.session; }
+    Promotion promote_current(core::Uuid unit, Opened disposition) const noexcept {
+        try {
+            static_cast<void>(state_->context.session->phase());
+            std::lock_guard held(state_->mutex);
+            const auto found = state_->units.find(unit);
+            if (found == state_->units.end()) { return Promotion::unknown_unit; }
+            found->second->native.make_current();
+            found->second->opened = disposition;
+            return Promotion::made_current;
+        } catch (...) { return Promotion::unavailable; }
+    }
+    void check_write() const { state_->context.session->check_write(); }
+    void check_new_handle() const { state_->context.session->check_new_handle(); }
+    void mark_stale() const noexcept { state_->context.session->mark_stale(); }
+    void ready(const engine::UnitDefinition&, const typename Native::View&) const {
+        // Fresh native files already have ready availability; Engine calls
+        // this only once complete bootstrap/adoption is visible. Rebuilding
+        // sets must be activated by their separately admitted controller.
+        state_->context.session->check_new_handle();
+    }
+    // Engine calls this only after destroying/aborting private writers. It
+    // retires capabilities without releasing retained mapped read ownership.
+    void retire_writing() const noexcept {
+        try {
+            static_cast<void>(state_->context.session->phase()); // process check before cleanup/callbacks
+            {
+                std::lock_guard held(state_->mutex);
+                for (const auto& [id, entry] : state_->units) {
+                    static_cast<void>(id);
+                    std::lock_guard unit_held(entry->mutex);
+                    entry->creation_lease.reset();
+                }
+            }
+            if (state_->context.retirement) { state_->context.retirement(); }
+        } catch (...) { /* Retirement cannot replace the primary failure. */ }
+    }
+    class Borrowing {
+        friend class NativeFactory;
+        std::shared_ptr<Entry> entry_;
+        std::shared_ptr<Proof> proof_;
+        Borrowing(std::shared_ptr<Entry> entry, std::shared_ptr<Proof> proof)
+            : entry_(std::move(entry)), proof_(std::move(proof)) {}
+    public:
+        Borrowing(const Borrowing&) = delete;
+        Borrowing& operator=(const Borrowing&) = delete;
+        Borrowing(Borrowing&&) noexcept = default;
+        Borrowing& operator=(Borrowing&&) = delete;
+        ~Borrowing() {
+            if (entry_) {
+                std::lock_guard held(entry_->mutex);
+                entry_->borrowed_writer.reset();
+            }
+        }
+    };
+    Borrowing borrow_writing(core::Uuid unit, std::shared_ptr<Proof> proof) const {
+        state_->context.session->check_write();
+        if (!proof) { throw AuthorityRefused(AuthorityFault::released); }
+        proof->check_exclusive();
+        if (proof->database() != state_->context.database || proof->unit() != catalog::UnitId::from_uuid(unit)
+            || proof->purpose() != AuthorityPurpose::unit_writer) {
+            throw AuthorityRefused(AuthorityFault::wrong_purpose);
+        }
+        const auto entry = ensure(unit);
+        std::lock_guard held(entry->mutex);
+        if (!entry->borrowed_writer.expired()) { throw core::StateError(core::StateFault::transaction_open); }
+        entry->borrowed_writer = proof;
+        return Borrowing(entry, std::move(proof));
+    }
+    core::Uuid root_uuid() const {
+        std::lock_guard held(state_->mutex);
+        return state_->context.root_unit ? state_->context.root_unit->uuid() : state_->context.database.uuid();
+    }
+    Storage admit(UnitAdmission selected) const { return Storage(state_, admit_entry(std::move(selected))); }
+    Storage prepare(const engine::UnitDefinition& definition) const {
+        state_->context.session->check_write();
+        if (!definition.parent) {
+            std::lock_guard held(state_->mutex);
+            if (state_->context.root_unit && state_->context.root_unit->uuid() != definition.id) {
+                throw DatabaseRefused(Refusal::lineage_mismatch, catalog::UnitId::from_uuid(definition.id));
+            }
+        }
+        if (auto existing = find(definition.id)) {
+            std::lock_guard held(existing->mutex);
+            auto view = existing->native.latest();
+            const auto metadata = engine::UnitMetadata<Native>::read(view);
+            if ((existing->prepared && *existing->prepared != definition)
+                || (metadata && metadata->definition != definition)) {
+                throw DatabaseRefused(Refusal::lineage_mismatch, catalog::UnitId::from_uuid(definition.id));
+            }
+            if (!existing->prepared) { existing->prepared = definition; }
+            return Storage(state_, std::move(existing));
+        }
+        auto& context = state_->context;
+        if (context.preparation) {
+            try {
+                if (auto selected = context.preparation(definition)) {
+                    if (selected->spec.naming.handle.unit.uuid() != definition.id) {
+                        throw DatabaseRefused(Refusal::lineage_mismatch, catalog::UnitId::from_uuid(definition.id));
+                    }
+                    static_cast<void>(admit_entry(std::move(*selected)));
+                    return prepare(definition);
+                }
+            } catch (const files::IoError&) { context.session->mark_stale(); throw; }
+        }
+        std::vector<catalog::UnitId> parents;
+        if (definition.parent) { parents.push_back(catalog::UnitId::from_uuid(*definition.parent)); }
+        const catalog::NamingContext naming{context.stem,
+            {context.database, catalog::UnitId::from_uuid(definition.id), std::move(parents)}};
+        try {
+            auto lease = state_->authority.unit(context.database, naming.handle.unit);
+            UnitFiles<Space, Folder, typename MappedTraits::boot, typename MappedTraits::uuids, Observer>
+                files(context.folder, context.boot, context.uuids, context.observer);
+            // Fresh empty creation is a ready interrupted-creation candidate.
+            // Engine metadata/bootstrap and parent adoption control visibility.
+            // Replacement candidates are admitted by the rebuilding controller.
+            auto made = files.create(naming, lease.proof(), context.options, mapped::Availability::ready);
+            catalog::Catalog<catalog::CatalogTraits<Folder>> catalog(context.folder, discovery_kind_readers());
+            const auto inventory = catalog.scan();
+            const auto* database = inventory.database(context.database);
+            const auto journal = database && made.journal.file ? database->find(*made.journal.file) : std::nullopt;
+            if (!journal) { throw DatabaseRefused(Refusal::journal_missing, naming.handle.unit); }
+            auto entry = std::make_shared<Entry>(Native(context.folder, made.spec, *context.process,
+                context.boot, context.uuids), *journal, Opened::as_found, definition,
+                std::optional<Lease>(std::move(lease)));
+            std::lock_guard held(state_->mutex);
+            auto [where, inserted] = state_->units.emplace(definition.id, entry);
+            if (!inserted) { throw core::WriterBusy(); }
+            if (!definition.parent) { context.root_unit = naming.handle.unit; }
+            return Storage(state_, where->second);
+        } catch (const files::IoError&) { context.session->mark_stale(); throw; }
+    }
+    Storage make(const engine::UnitDefinition& definition) const { return prepare(definition); }
+    std::optional<Storage> lookup_root(std::string_view name) const {
+        state_->context.session->check_new_handle();
+        std::optional<catalog::UnitId> root;
+        { std::lock_guard held(state_->mutex); root = state_->context.root_unit; }
+        if (!root) { return std::nullopt; }
+        auto entry = find(root->uuid());
+        if (!entry) {
+            if (!state_->context.admission) { return std::nullopt; }
+            entry = ensure(root->uuid());
+        }
+        auto view = entry->native.latest();
+        const auto metadata = engine::UnitMetadata<Native>::read(view);
+        if (!metadata) { return std::nullopt; }
+        const auto known = descriptor(entry);
+        if (known.definition.parent || known.definition.label != name) { throw core::KeyError(core::KeyFault::unknown_instance); }
+        return Storage(state_, entry);
+    }
+    Storage open(core::Uuid unit) const {
+        state_->context.session->check_new_handle();
+        const auto entry = ensure(unit);
+        std::set<core::Uuid> visited;
+        require_adopted(entry, visited);
+        return Storage(state_, entry);
+    }
+    Binding journal_binding(core::Uuid unit) const {
+        state_->context.session->check_write();
+        const auto entry = ensure(unit);
+        std::shared_ptr<Proof> proof;
+        { std::lock_guard held(entry->mutex); proof = entry->borrowed_writer.lock(); }
+        if (!proof) { proof = entry->native.active_proof(); }
+        return {state_->context.folder, entry->journal.name, std::move(proof), state_->context.process};
+    }
+    std::vector<UnitOpened> opened() const {
+        std::lock_guard held(state_->mutex);
+        std::vector<UnitOpened> result;
+        for (const auto& [id, entry] : state_->units) { result.push_back({catalog::UnitId::from_uuid(id), entry->opened}); }
+        return result;
+    }
+};
+} // namespace gyldan::shared

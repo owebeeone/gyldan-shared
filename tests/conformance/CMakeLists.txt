@@ -1,0 +1,11 @@
+add_executable(gyldan_shared_conformance_test ../conformance_test.cpp)
+target_link_libraries(gyldan_shared_conformance_test PRIVATE gyldan::shared gyldan::testing GTest::gtest_main)
+set_target_properties(gyldan_shared_conformance_test PROPERTIES CXX_EXTENSIONS OFF)
+if(MSVC)
+    target_compile_options(gyldan_shared_conformance_test PRIVATE /W4 /WX /permissive- /Zc:__cplusplus /bigobj)
+else()
+    target_compile_options(gyldan_shared_conformance_test PRIVATE -Wall -Wextra -Wpedantic
+        -Wconversion -Wsign-conversion -Werror)
+endif()
+include(GoogleTest)
+gtest_discover_tests(gyldan_shared_conformance_test DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 900)

@@ -1,0 +1,93 @@
+"""Real Shared processes; subprocess/timeout scaffolding stays outside the library."""
+from pathlib import Path
+import os
+import queue
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+
+EXE = str(Path(sys.argv[1]).resolve())
+OPTIONS = ({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt"
+           else {"start_new_session": True})
+
+
+def spawn(action, at):
+    return subprocess.Popen([EXE, action, str(at)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, **OPTIONS)
+
+
+def kill(proc):
+    if proc.poll() is None:
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
+
+
+def finish(proc, command=None):
+    try:
+        out, err = proc.communicate(command, timeout=45)
+    except subprocess.TimeoutExpired:
+        kill(proc)
+        out, err = proc.communicate(timeout=10)
+        raise AssertionError(("native Shared process timed out", out, err))
+    assert proc.returncode == 0, (proc.args, proc.returncode, out, err)
+    return out
+
+
+def run(action, at):
+    return finish(spawn(action, at))
+
+
+def ready(proc):
+    lines = queue.Queue()
+    thread = threading.Thread(target=lambda: lines.put(proc.stdout.readline()), daemon=True)
+    thread.start()
+    try:
+        line = lines.get(timeout=45)
+    except queue.Empty:
+        kill(proc)
+        raise AssertionError("native Shared writer did not become ready")
+    assert line.strip() == "held", ("unexpected writer handshake", line)
+
+
+def remove_readonly(function, path, _error):
+    os.chmod(path, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+    function(path)
+
+
+temp = tempfile.mkdtemp(prefix="gyldan-shared-process-")
+holder = None
+try:
+    at = Path(temp)
+    # Existing directory is fixture setup, not SHR-19 durability evidence.
+    (at / ".gyldan").mkdir()
+    run("seed", at)
+    holder = spawn("hold", at)
+    ready(holder)
+    assert "independent" in run("probe", at)
+    finish(holder, "release\n")
+    holder = None
+    run("verify", at)
+    if os.name == "posix":
+        run("fork", at)
+    else:
+        print("POSIX fork case is not available; Windows process cases completed")
+finally:
+    if holder is not None:
+        kill(holder)
+        holder.communicate(timeout=10)
+    target = Path(temp).resolve()
+    assert target.parent == Path(tempfile.gettempdir()).resolve()
+    assert target.name.startswith("gyldan-shared-process-")
+    shutil.rmtree(target, onerror=remove_readonly)
+
+print("Native Shared process writer exclusion, independent units, read-only views and process lifetime passed")

@@ -1,0 +1,880 @@
+// Native lifecycle orchestration. Engine owns every logical operation; Journal
+// and Mapped own framing, persistent heads, readiness and replacement bytes.
+#pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+#include <gyldan/shared/engine_recovery.h>
+#include <gyldan/shared/native_replay_plan.h>
+#include <gyldan/shared/replay_source.h>
+#include <gyldan/shared/seal_executor.h>
+#include <gyldan/shared/unit_catalog.h>
+#include <gyldan/shared/working_set_binding.h>
+
+namespace gyldan::shared {
+
+template<class MappedTraits = mapped::MappedTraits<>,
+         files::ProcessSource Process = SystemProcess, Watch Observer = NoWatch,
+         class WorkingBinding = NativeWorkingSetBinding<MappedTraits>>
+class NativeOpen {
+public:
+    using Factory = NativeFactory<MappedTraits, Process, Observer, WorkingBinding>;
+    using Folder = typename Factory::Folder;
+    using File = typename Folder::file;
+    using Space = typename Factory::Space;
+    using Proof = typename Factory::Proof;
+    using AuthorityType = typename Factory::AuthorityType;
+    using Lease = typename Factory::Lease;
+    using Engine = engine::BasicDatabase<Factory>;
+    using Storage = typename Factory::Storage;
+    using Control = typename Factory::Control;
+    using Receiver = EngineRecoveryReceiver<Factory>;
+    using RawReceiver = typename Engine::template BasicReplayReceiver<NativeMarkEncoding>;
+    using Boot = typename MappedTraits::boot;
+    using Uuids = typename MappedTraits::uuids;
+    struct Context {
+        Folder folder;
+        DatabaseId database;
+        DatabaseStem stem;
+        UnitId root;
+        std::shared_ptr<const Process> process;
+        Boot boot;
+        Uuids uuids;
+        Access access = Access::read_write;
+        Options options{};
+        Observer observer{};
+        std::shared_ptr<Control> control{};
+    };
+    class Resources {
+        friend class NativeOpen;
+        std::mutex mutex_;
+        std::optional<Lease> open_;
+        std::shared_ptr<const Process> process_;
+        files::ProcessIdentity born_;
+        std::shared_ptr<void> controller_;
+        std::function<std::vector<SealingFailure>()> sealing_;
+        explicit Resources(std::shared_ptr<const Process> process)
+            : process_(std::move(process)), born_(process_->current()) {}
+    public:
+        std::vector<SealingFailure> sealing_failures() const {
+            if (process_->current() != born_) { throw core::StateError(core::StateFault::forked_session); }
+            return sealing_ ? sealing_() : std::vector<SealingFailure>{};
+        }
+        void retire() noexcept {
+            try {
+                if (process_->current() != born_) { return; }
+                std::lock_guard held(mutex_);
+                open_.reset();
+            } catch (...) { /* Unknown process identity cannot authorize cleanup. */ }
+        }
+    };
+    struct Result {
+        Factory factory;
+        Engine engine;
+        Opened opened;
+        std::shared_ptr<Resources> resources;
+    };
+private:
+    using Reopen = journal::FileReopener<Folder>;
+    using NativeTraits = journal::JournalTraits<File, Proof, Process, Reopen>;
+    using Adapter = JournalAdapter<NativeTraits, SessionJournalSink<Control>>;
+    struct ReadFile {
+        Folder folder;
+        files::FileName name;
+        File operator()() { return folder.open(name, {files::FileAccess::read_only}); }
+    };
+    struct CandidateSet {
+        UnitAdmission admission;
+        Space space;
+        std::optional<Space> predecessor;
+        std::optional<typename Space::ActivationToken> activation;
+        std::vector<files::FileName> orphans;
+    };
+    struct State : std::enable_shared_from_this<State> {
+        Context context;
+        std::weak_ptr<Resources> resources;
+        AuthorityType authority;
+        typename WorkingBinding::template Catalog<Boot> catalog;
+        std::recursive_mutex mutex;
+        std::optional<Factory> factory;
+        std::map<UnitId, UnitAdmission> admitted;
+        std::map<UnitId, std::shared_ptr<Proof>> proofs;
+        std::vector<std::unique_ptr<Lease>> extra_leases;
+        std::vector<typename Factory::Borrowing> borrowings;
+        std::map<UnitId, CandidateSet> candidates;
+        std::vector<std::pair<UnitId, Space>> seal_work;
+        std::mutex seal_mutex;
+        std::optional<UnitId> replay_unit;
+        std::unique_ptr<SealExecutor<Space, Folder, Process>> executor;
+        std::atomic<bool> replaying{false};
+        bool rebuilding = false;
+        bool exposed = false;
+        struct DerivedRepair {};
+
+        State(Context supplied, std::weak_ptr<Resources> retained)
+            : context(std::move(supplied)), resources(std::move(retained)),
+              authority(context.folder, *context.process), catalog(context.folder, context.database, context.boot) {
+            if (context.access == Access::read_write) {
+                executor = std::make_unique<SealExecutor<Space, Folder, Process>>(context.folder, context.database, context.process);
+            }
+        }
+        bool replay_unit_is(UnitId unit) {
+            if (!replaying.load(std::memory_order_acquire)) { return false; }
+            std::lock_guard held(seal_mutex);
+            return replay_unit == unit;
+        }
+        void retain_replay_space(UnitId unit, Space space) {
+            if (!replaying.load(std::memory_order_acquire)) { return; }
+            std::lock_guard held(seal_mutex);
+            if (replay_unit == unit) { seal_work.emplace_back(unit, std::move(space)); }
+        }
+        void initialise() {
+            const auto weak = this->weak_from_this();
+            typename Factory::Context supplied{
+                .folder = context.folder, .database = context.database, .stem = context.stem,
+                .process = context.process, .boot = context.boot, .uuids = context.uuids,
+                .session = context.control, .options = context.options, .observer = context.observer,
+                .root_unit = context.root};
+            supplied.admission = [weak](core::Uuid unit) {
+                const auto state = weak.lock();
+                if (!state) { throw core::StateError(core::StateFault::no_provider); }
+                std::lock_guard held(state->mutex);
+                if (state->replaying) { return state->catalog.current(UnitId::from_uuid(unit), Access::read_only); }
+                return state->open_unit(UnitId::from_uuid(unit), {}).first;
+            };
+            supplied.before_write = [weak](core::Uuid unit, std::shared_ptr<Proof> proof) {
+                const auto state = weak.lock();
+                if (!state) { throw core::StateError(core::StateFault::no_provider); }
+                std::lock_guard held(state->mutex);
+                static_cast<void>(state->open_unit(UnitId::from_uuid(unit), std::move(proof)));
+            };
+            supplied.retirement = [retained = resources] {
+                if (const auto owner = retained.lock()) { owner->retire(); }
+            };
+            supplied.preparation = [weak](const engine::UnitDefinition& definition) -> std::optional<UnitAdmission> {
+                const auto state = weak.lock();
+                if (!state) { throw core::StateError(core::StateFault::no_provider); }
+                std::lock_guard held(state->mutex);
+                if (!state->replaying) { return std::nullopt; }
+                return state->prepare_replay(definition);
+            };
+            supplied.publication_space = [weak](core::Uuid unit, Space space) {
+                if (const auto state = weak.lock()) { state->retain_replay_space(UnitId::from_uuid(unit), std::move(space)); }
+            };
+            supplied.publication_work = [weak](core::Uuid unit, Space space) -> std::shared_ptr<PublicationWork> {
+                const auto state = weak.lock();
+                if (!state || state->replay_unit_is(UnitId::from_uuid(unit)) || !state->executor) { return {}; }
+                return state->executor->admit(UnitId::from_uuid(unit), std::move(space));
+            };
+            factory.emplace(std::move(supplied));
+        }
+        auto source(const catalog::KnownFile& known, const std::shared_ptr<Proof>& proof,
+                    const std::optional<RecoveryAnchor>& saved = {}, bool prevalidated = false) {
+            const auto reopen = Reopen{&context.folder, known.name};
+            const auto sink = SessionJournalSink<Control>{context.control};
+            try {
+                auto adapter = Adapter::open(context.folder.open(known.name), *proof, *context.process,
+                    reopen, known.header.unit.uuid(), {}, sink);
+                return ReplaySource(std::move(adapter), ReadFile{context.folder, known.name});
+            } catch (const journal::JournalRecoveryRefused& error) {
+                if (error.fault() != journal::RecoveryFault::untrusted_commit_boundary) { throw; }
+            }
+            // Torn publication slots have a separate owner-issued repair path.
+            // Before requesting it, validate the complete logical source and
+            // every required historical dependency, without changing a file.
+            std::vector<Lease> dependencies_held;
+            if (!prevalidated) {
+                auto selection = Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
+                const auto lookup = [folder = context.folder, selection](UnitId unit) mutable {
+                    auto chain = selection.journal_chain(unit);
+                    auto journal = chain.front().journal;
+                    auto file = folder.open(journal.name, {files::FileAccess::read_only});
+                    return NativeReplayInput<File>{std::move(journal), std::move(file)};
+                };
+                Engine validation_owner(context.database.uuid(), *factory);
+                RawReceiver validation(validation_owner, NativeMarkEncoding{}, Engine::ReplayMode::fresh,
+                    Engine::ChildReplayPolicy::adoption_only);
+                const auto dependencies = [&validation](const auto& header) {
+                    auto result = validation.required_dependencies(header);
+                    if (header.source) {
+                        for (const auto point : header.source->layers()) {
+                            if (std::ranges::find(result, point) == result.end()) { result.push_back(point); }
+                        }
+                    }
+                    return result;
+                };
+                const std::array requested{known.header.unit};
+                NativeReplayPlan plan(context.root, known.header.unit == context.root
+                    ? std::span<const UnitId>{} : std::span<const UnitId>(requested), lookup, dependencies);
+                plan.validate();
+                for (const auto unit : plan.units()) {
+                    if (unit != known.header.unit) { dependencies_held.push_back(authority.unit(context.database, unit)); }
+                }
+                for (const auto unit : plan.units()) {
+                    if (unit == known.header.unit) { continue; }
+                    const auto& dependency = plan.known_file(unit);
+                    if (plan.cut(unit) == NativeReplayCut::required_prefix) {
+                        const auto& prefix = plan.prefix(unit);
+                        if (!prefix) { throw RecoveryRefused(RecoveryFault::missing_dependencies); }
+                        auto reader = journal::JournalReader<File>::open(context.folder.open(dependency.name, {files::FileAccess::read_only}));
+                        reader.verify_position(prefix->end, prefix->own);
+                    }
+                    auto file = context.folder.open(dependency.name, {files::FileAccess::read_write});
+                    if (file.physical() != dependency.physical) { throw DatabaseRefused(Refusal::files_replaced, unit, dependency.header.file); }
+                    file.sync();
+                }
+            }
+            proof->check_exclusive();
+            auto reader = journal::JournalReader<File>::open(context.folder.open(known.name, {files::FileAccess::read_only}));
+            if (saved) { reader.verify_position(saved->before, saved->previous); }
+            JournalPublication cursor{reader.beginning_position(), {}};
+            bool represented_found = !saved;
+            auto input = std::move(reader).recovery_input([&](const journal::CommittedTransaction& transaction) {
+                static_cast<void>(decode_change(transaction, known.header.unit, cursor));
+                if (saved && cursor.before == saved->before) {
+                    if (cursor.previous != saved->previous || transaction.id != saved->own) {
+                        throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before);
+                    }
+                    represented_found = true;
+                }
+                cursor = {transaction.end, transaction.id};
+            });
+            if (!represented_found) { throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before); }
+            auto writable = context.folder.open(known.name, {files::FileAccess::read_write});
+            if (writable.physical() != known.physical) { throw DatabaseRefused(Refusal::files_replaced, known.header.unit, known.header.file); }
+            auto adapter = Adapter::recover_open(std::move(writable), *proof, *context.process, reopen,
+                known.header.unit.uuid(), std::move(input), {}, sink);
+            return ReplaySource(std::move(adapter), ReadFile{context.folder, known.name});
+        }
+        static std::optional<RecoveryAnchor> represented(typename Storage::View view) {
+            if (const auto link = engine::ModelLayout<Storage>::publication(view)) {
+                const auto prior = JournalPublication::decode(link->prior);
+                return RecoveryAnchor{prior.before, prior.previous, journal::TransactionId::from_uuid(link->attempt)};
+            }
+            return {};
+        }
+        Engine owner(UnitId unit, const Storage& storage) {
+            return owner(unit, storage, *factory);
+        }
+        Engine owner(UnitId unit, const Storage& storage, const Factory& binding) {
+            Engine result(context.database.uuid(), binding);
+            auto root = unit == context.root ? storage : binding.open(context.root.uuid());
+            if (!root.latest().empty()) { result.adopt(std::move(root)); }
+            if (unit != context.root) { result.ensure_required_unit(unit.uuid()); }
+            return result;
+        }
+        Factory private_factory(UnitAdmission admission) {
+            admission.access = mapped::Access::rebuilding;
+            const auto selected = admission.spec.naming.handle.unit;
+            const auto weak = this->weak_from_this();
+            typename Factory::Context supplied{
+                .folder = context.folder, .database = context.database, .stem = context.stem,
+                .process = context.process, .boot = context.boot, .uuids = context.uuids,
+                .session = context.control, .options = context.options, .observer = context.observer,
+                .root_unit = context.root};
+            supplied.admission = [weak, selected, admission](core::Uuid unit) {
+                if (unit == selected.uuid()) { return admission; }
+                const auto state = weak.lock();
+                if (!state) { throw core::StateError(core::StateFault::no_provider); }
+                return state->catalog.current(UnitId::from_uuid(unit), Access::read_only);
+            };
+            supplied.preparation = [selected, admission](const engine::UnitDefinition& definition) -> std::optional<UnitAdmission> {
+                if (definition.id != selected.uuid()) {
+                    throw DatabaseRefused(Refusal::lineage_mismatch, UnitId::from_uuid(definition.id));
+                }
+                return admission;
+            };
+            supplied.publication_space = [weak](core::Uuid unit, Space space) {
+                if (const auto state = weak.lock()) { state->retain_replay_space(UnitId::from_uuid(unit), std::move(space)); }
+            };
+            Factory result(std::move(supplied));
+            static_cast<void>(result.admit(std::move(admission)));
+            return result;
+        }
+        void borrow(UnitId unit, std::shared_ptr<Proof> proof) {
+            if (proofs.contains(unit)) { return; }
+            proofs.emplace(unit, proof);
+            borrowings.push_back(factory->borrow_writing(unit.uuid(), std::move(proof)));
+        }
+        void clear_replay() noexcept {
+            borrowings.clear(); proofs.clear(); extra_leases.clear();
+            replaying.store(false, std::memory_order_release); rebuilding = false;
+            candidates.clear();
+            std::lock_guard held(seal_mutex);
+            replay_unit.reset(); seal_work.clear();
+        }
+        struct ReplayScope {
+            State& state;
+            ReplayScope(State& owner, UnitId unit) : state(owner) {
+                std::lock_guard held(state.seal_mutex);
+                state.replay_unit = unit;
+                state.replaying.store(true, std::memory_order_release);
+            }
+            ~ReplayScope() { state.clear_replay(); }
+        };
+        struct ExclusiveOpen {
+            State& state;
+            std::shared_ptr<Resources> retained;
+            bool finished = false;
+            explicit ExclusiveOpen(State& owner) : state(owner), retained(owner.resources.lock()) {
+                if (!retained) { throw core::StateError(core::StateFault::no_provider); }
+                std::lock_guard held(retained->mutex_);
+                retained->open_.reset();
+                try { retained->open_.emplace(state.authority.open(state.context.database, files::LockHold::alone)); }
+                catch (...) {
+                    const auto primary = std::current_exception();
+                    try { retained->open_.emplace(state.authority.open(state.context.database)); }
+                    catch (...) { state.context.control->mark_stale(); retained->open_.reset(); }
+                    std::rethrow_exception(primary);
+                }
+            }
+            ~ExclusiveOpen() {
+                if (finished) { return; }
+                try {
+                    // Establish process identity before touching copied mutexes.
+                    static_cast<void>(state.context.control->phase());
+                    std::lock_guard held(retained->mutex_);
+                    if (!retained->open_) { return; }
+                    if (state.context.control->phase() != SessionPhase::healthy) { retained->open_.reset(); return; }
+                    if (retained->open_->proof().hold() == files::LockHold::alone) {
+                        static_cast<void>(retained->open_->make_shared());
+                    }
+                } catch (...) { state.context.control->mark_stale(); retained->retire(); }
+            }
+        };
+        void activated(UnitId unit) {
+            try { context.observer.reached(Point::new_files_in_place, unit); }
+            catch (...) { throw NativePublicationFailure(std::current_exception()); }
+        }
+        struct ObservedReceiver {
+            State& state;
+            UnitId unit;
+            Receiver& receiver;
+            void verify_initial() const { receiver.verify_initial(); }
+            void verify_current(const RecoveryAnchor& anchor) const { receiver.verify_current(anchor); }
+            void verify_represented(const journal::CommittedTransaction& transaction) { receiver.verify_represented(transaction); }
+            void validate_dependencies(const journal::CommittedTransaction& transaction) { receiver.validate_dependencies(transaction); }
+            void preflight(const journal::CommittedTransaction& transaction) const { receiver.preflight(transaction); }
+            auto prepare(const journal::CommittedTransaction& transaction, const RecoveryAnchor& anchor) { return receiver.prepare(transaction, anchor); }
+            void apply(typename Receiver::Candidate& candidate, const journal::CommittedTransaction& transaction) {
+                state.context.observer.reached(Point::applying_change, unit);
+                receiver.apply(candidate, transaction);
+            }
+            void publish(typename Receiver::Candidate& candidate) const { receiver.publish(candidate); }
+            bool published(const typename Receiver::Candidate& candidate) const noexcept { return receiver.published(candidate); }
+            void abort(typename Receiver::Candidate& candidate) noexcept { receiver.abort(candidate); }
+        };
+        void require_same_incarnation(UnitId unit, const mapped::RootSnapshot& snapshot) {
+            const auto previous = admitted.find(unit);
+            if (previous != admitted.end() && previous->second.spec.set != snapshot.identity().set) {
+                context.control->mark_replaced();
+                throw DatabaseRefused(Refusal::files_replaced, unit, snapshot.identity().file);
+            }
+        }
+        template<class Source> static void preflight(Source& input, const std::optional<RecoveryAnchor>& saved, Receiver& receiver) {
+            if (saved) { input.verify_boundary(saved->before, saved->previous); }
+            else { receiver.verify_initial(); }
+            auto reader = input.capture(saved ? std::optional(saved->before) : std::nullopt);
+            bool found = !saved;
+            const auto ended = reader.for_each_committed([&](const journal::CommittedTransaction& transaction) {
+                if (!found) {
+                    if (transaction.id != saved->own) { throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before); }
+                    receiver.verify_represented(transaction); found = true;
+                }
+                receiver.validate_dependencies(transaction);
+                receiver.preflight(transaction);
+            });
+            if (!found) { throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before); }
+            if (ended.end == journal::JournalEnd::damaged) { throw journal::JournalDamaged(ended.found, ended.good_end); }
+            // A torn uncommitted suffix is repairable only after every complete
+            // captured logical record and dependency has passed this scan.
+        }
+        void drain_seals() {
+            // The controller already retains the affected unit's seal-job
+            // exclusion before making it unavailable or changing its files.
+            for (auto& [unit, space] : seal_work) {
+                static_cast<void>(unit);
+                for (;;) {
+                    const auto result = space.seal_next();
+                    if (result.progress == mapped::SealProgress::idle || result.progress == mapped::SealProgress::protection_failed) { break; }
+                }
+            }
+        }
+        std::pair<UnitAdmission, std::optional<Engine>> open_unit(UnitId unit, std::shared_ptr<Proof> held) {
+            try { return open_unit_checked(unit, std::move(held)); }
+            catch (const DerivedRepair&) {
+                if ((!exposed || !admitted.contains(unit)) && context.access == Access::read_write) { return rebuild(unit); }
+                throw DatabaseRefused(Refusal::not_trusted, unit);
+            }
+            catch (const base::Damaged&) {
+                throw DatabaseRefused(Refusal::not_trusted, unit);
+            } catch (const mapped::DatabaseRefused& error) {
+                if (error.reason() == mapped::Refusal::replaced) {
+                    throw DatabaseRefused(Refusal::files_replaced, unit);
+                }
+                if (error.reason() == mapped::Refusal::rebuilding) {
+                    throw DatabaseRefused(Refusal::rebuilding, unit);
+                }
+                if (error.reason() == mapped::Refusal::unsupported_format) {
+                    throw DatabaseRefused(Refusal::unsupported_format, unit);
+                }
+                throw DatabaseRefused(Refusal::not_trusted, unit);
+            }
+        }
+        std::pair<UnitAdmission, std::optional<Engine>> open_unit_checked(UnitId unit, std::shared_ptr<Proof> held) {
+            context.control->check_new_handle();
+            auto inspected = catalog.inspect(unit, context.access);
+            if (inspected.choice.action != WorkingAction::use_current) {
+                if (context.access == Access::read_only) { throw DatabaseRefused(Refusal::not_trusted, unit); }
+                if (exposed && admitted.contains(unit)) { throw DatabaseRefused(Refusal::rebuilding, unit); }
+                if (inspected.choice.action == WorkingAction::resume_activation) { return resume(unit, std::move(inspected)); }
+                return rebuild(unit);
+            }
+            require_same_incarnation(unit, inspected.selected());
+            auto admission = WorkingBinding::admission(inspected.selection, inspected.selected(), inspected.choice,
+                context.boot.current(), context.access == Access::read_only ? Opened::as_published : Opened::as_found);
+            if (context.access == Access::read_only) {
+                admitted.insert_or_assign(unit, admission);
+                static_cast<void>(factory->admit(admission));
+                return {std::move(admission), {}};
+            }
+            std::optional<Lease> local;
+            if (!held) {
+                try { local.emplace(authority.unit(context.database, unit)); held = local->proof_handle(); }
+                catch (const core::WriterBusy&) {
+                    admission.opened = Opened::as_published;
+                    admitted.insert_or_assign(unit, admission);
+                    static_cast<void>(factory->admit(admission));
+                    return {std::move(admission), {}};
+                }
+                inspected = catalog.inspect(unit);
+                if (inspected.choice.action != WorkingAction::use_current) {
+                    local.reset();
+                    if (exposed && admitted.contains(unit)) { throw DatabaseRefused(Refusal::rebuilding, unit); }
+                    return rebuild(unit);
+                }
+                require_same_incarnation(unit, inspected.selected());
+                admission = WorkingBinding::admission(inspected.selection, inspected.selected(), inspected.choice, context.boot.current());
+            }
+            std::optional<Storage> opened_storage;
+            std::optional<typename Storage::View> opened_view;
+            std::optional<RecoveryAnchor> saved;
+            std::optional<Factory> initial_probe;
+            try {
+                if (admitted.contains(unit)) { opened_storage.emplace(factory->admit(admission)); }
+                else {
+                    initial_probe.emplace(private_factory(admission));
+                    auto private_admission = admission;
+                    private_admission.access = mapped::Access::rebuilding;
+                    opened_storage.emplace(initial_probe->admit(std::move(private_admission)));
+                }
+                opened_view.emplace(opened_storage->latest());
+                saved = represented(*opened_view);
+            } catch (const base::Damaged&) { throw DerivedRepair{}; }
+            catch (const mapped::DatabaseRefused& error) {
+                if (error.reason() == mapped::Refusal::damaged || error.reason() == mapped::Refusal::missing ||
+                    error.reason() == mapped::Refusal::wrong_length) { throw DerivedRepair{}; }
+                throw;
+            }
+            auto storage = std::move(*opened_storage);
+            auto captured = std::move(*opened_view);
+            WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(), saved);
+            auto input = source(admission.journal, held, saved);
+            auto file = context.folder.open(admission.journal.name, {files::FileAccess::read_only});
+            const auto beyond = journal::JournalReader<File>::beyond(file, input.position());
+            // A fresh/empty root is intentionally not bootstrapped here. The
+            // first Core get_handle owns ordinary journalled root creation.
+            if (!saved && !input.latest_transaction() && beyond == journal::Beyond::nothing_more) {
+                if (!captured.empty()) {
+                    const auto descriptor = engine::UnitMetadata<Storage>::require(captured);
+                    if (!descriptor.definition.parent || descriptor.change != core::ChangeNumber::before_first() || descriptor.closed ||
+                        descriptor.database_uuid != context.database.uuid() || descriptor.definition.id != unit.uuid()) {
+                        throw DatabaseRefused(Refusal::not_trusted, unit);
+                    }
+                    // Engine's ordinary adoption/hydration path proves the
+                    // committed parent registry and exact recorded birth view.
+                    // It reads immutable published state, taking no parent
+                    // writer lock and scanning no parent journal records.
+                    static_cast<void>(owner(unit, storage, initial_probe ? *initial_probe : *factory));
+                }
+                admitted.insert_or_assign(unit, admission);
+                return {std::move(admission), {}};
+            }
+            if (saved) {
+                const auto tail = journal::JournalReader<File>::beyond(file, input.position());
+                if (tail == journal::Beyond::nothing_more && WorkingBinding::journal_state(input, inspected.selected(), captured.generation(), saved) == MappedJournalState::current) {
+                    admitted.insert_or_assign(unit, admission);
+                    return {std::move(admission), {}};
+                }
+            }
+            auto source_selection = Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
+            const auto lookup = [folder = context.folder, source_selection](UnitId wanted) mutable {
+                auto chain = source_selection.journal_chain(wanted);
+                auto journal = chain.front().journal;
+                auto file = folder.open(journal.name, {files::FileAccess::read_only});
+                return NativeReplayInput<File>{std::move(journal), std::move(file)};
+            };
+            Engine validation_owner(context.database.uuid(), *factory);
+            RawReceiver validation(validation_owner, NativeMarkEncoding{}, Engine::ReplayMode::fresh,
+                Engine::ChildReplayPolicy::adoption_only);
+            const auto dependencies = [&validation](const auto& header) {
+                auto result = validation.required_dependencies(header);
+                if (header.source) {
+                    for (const auto point : header.source->layers()) {
+                        if (std::ranges::find(result, point) == result.end()) { result.push_back(point); }
+                    }
+                }
+                return result;
+            };
+            const std::array requested{unit};
+            NativeReplayPlan sources(context.root, unit == context.root
+                ? std::span<const UnitId>{} : std::span<const UnitId>(requested), lookup, dependencies);
+            sources.validate();
+            std::vector<Lease> dependencies_held;
+            for (const auto wanted : sources.units()) {
+                if (wanted != unit) { dependencies_held.push_back(authority.unit(context.database, wanted)); }
+            }
+            // Independent Engine owners keep receiver preflight/replay outside
+            // any live Engine metadata mutex. The first one is discarded.
+            const auto mode = captured.empty() ? Engine::ReplayMode::fresh : Engine::ReplayMode::catch_up;
+            {
+                Receiver checking(owner(unit, storage), storage, captured, unit,
+                    {saved ? saved->before : input.beginning_position(), saved ? saved->previous : std::nullopt}, mode);
+                preflight(input, saved, checking);
+            }
+            for (const auto wanted : sources.units()) {
+                if (wanted == unit) { continue; }
+                for (const auto& lease : dependencies_held) { lease.proof().check_exclusive(); }
+                const auto& known = sources.known_file(wanted);
+                if (sources.cut(wanted) == NativeReplayCut::required_prefix) {
+                    const auto& prefix = sources.prefix(wanted);
+                    if (!prefix) { throw RecoveryRefused(RecoveryFault::missing_dependencies); }
+                    auto proof_reader = journal::JournalReader<File>::open(context.folder.open(known.name, {files::FileAccess::read_only}));
+                    proof_reader.verify_position(prefix->end, prefix->own);
+                }
+                auto durable = context.folder.open(known.name, {files::FileAccess::read_write});
+                if (durable.physical() != known.physical) { throw DatabaseRefused(Refusal::files_replaced, wanted, known.header.file); }
+                durable.sync();
+            }
+            auto seal_exclusion = authority.unit(context.database, unit, catalog::LockPurpose::seal_job);
+            ReplayScope replay(*this, unit);
+            auto replay_space = Space::open(context.folder, admission.spec, mapped::Access::writer, context.boot, context.uuids);
+            auto replay_token = replay_space.begin_current_replay(inspected.selected());
+            auto isolated = private_factory(admission);
+            auto private_admission = admission;
+            private_admission.access = mapped::Access::rebuilding;
+            auto private_storage = isolated.admit(std::move(private_admission));
+            auto borrowing = isolated.borrow_writing(unit.uuid(), held);
+            Receiver receiver(owner(unit, private_storage, isolated), private_storage, captured, unit,
+                {saved ? saved->before : input.beginning_position(), saved ? saved->previous : std::nullopt}, mode);
+            ObservedReceiver observed{*this, unit, receiver};
+            const auto recovered = catch_up(input, saved, observed);
+            static_cast<void>(receiver.finish());
+            drain_seals();
+            admission.opened = recovered.disposition == RecoveryDisposition::as_found ? Opened::as_found : Opened::brought_up_to_date;
+            const bool already_admitted = admitted.contains(unit);
+            admitted.insert_or_assign(unit, admission);
+            auto ready = replay_space.prepare_current_ready(std::move(replay_token), replay_space.snapshot().head());
+            if (already_admitted && factory->promote_current(unit.uuid(), admission.opened) != Factory::Promotion::made_current) {
+                throw DatabaseRefused(Refusal::rebuilding, unit);
+            }
+            std::pair<UnitAdmission, std::optional<Engine>> result{std::move(admission), {}};
+            if (std::move(ready).publish() != Space::Activation::ready) {
+                throw DatabaseRefused(Refusal::rebuilding, unit);
+            }
+            return result;
+        }
+        UnitAdmission prepare_replay(const engine::UnitDefinition& definition) {
+            const auto unit = UnitId::from_uuid(definition.id);
+            if (const auto ready = candidates.find(unit); ready != candidates.end()) { return ready->second.admission; }
+            if (!rebuilding) {
+                auto inspected = catalog.inspect(unit);
+                auto admission = WorkingBinding::admission(inspected.selection, inspected.selected(), inspected.choice, context.boot.current());
+                static_cast<void>(factory->admit(admission));
+                auto lease = std::make_unique<Lease>(authority.unit(context.database, unit));
+                borrow(unit, lease->proof_handle()); extra_leases.push_back(std::move(lease));
+                return admission;
+            }
+            const auto proof = proofs.find(unit);
+            if (proof == proofs.end()) { throw RecoveryRefused(RecoveryFault::missing_dependencies); }
+            auto selected = Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
+            const auto chain = selected.journal_chain(unit);
+            auto inspected = catalog.inspect(unit);
+            const mapped::RootSnapshot* old = nullptr;
+            if (inspected.choice.root) {
+                const auto found = std::ranges::find_if(inspected.snapshots,
+                    [&](const auto& item) { return item.identity().file == inspected.choice.root; });
+                if (found != inspected.snapshots.end()) { old = &*found; }
+            }
+            if (!old && inspected.snapshots.size() == 1 && inspected.snapshots.front().lineage().intent) {
+                old = &inspected.snapshots.front();
+            }
+            std::vector<files::FileName> orphans;
+            for (const auto& item : selected.database().files_of(unit)) {
+                if (item.header.role != catalog::FileRole::unit_root && item.header.role != catalog::FileRole::unit_segment) { continue; }
+                const auto set = item.header.coordinates.working_set();
+                const bool recognized = std::ranges::any_of(inspected.snapshots, [&](const auto& root) {
+                    return root.identity().set == set && root.lineage().intent.has_value();
+                });
+                if (!recognized) { orphans.push_back(item.name); }
+            }
+            std::vector<UnitId> parents;
+            if (definition.parent) { parents.push_back(UnitId::from_uuid(*definition.parent)); }
+            mapped::UnitSpec spec{{context.stem, {context.database, unit, std::move(parents)}},
+                WorkingSetId::from_uuid(context.uuids.next()), old ? old->tier() : generations::Tier::of(1),
+                old ? old->capacity() : segment_size(context.options), mapped::Availability::rebuilding,
+                old ? old->lineage().incarnation.next() : mapped::Incarnation::first(),
+                old ? std::optional(old->identity()) : std::nullopt};
+            std::optional<Space> predecessor;
+            if (old) {
+                predecessor.emplace(WorkingBinding::open_predecessor(context.folder, *old, spec.naming,
+                    selected, context.boot, context.uuids));
+                predecessor->mark_rebuilding();
+            }
+            auto space = Space::create_unit(context.folder, spec, context.boot, context.uuids);
+            space.record_boot();
+            UnitAdmission admission{spec, chain.front().journal, Opened::rebuilt, mapped::Access::rebuilding};
+            candidates.emplace(unit, CandidateSet{admission, space, std::move(predecessor), {}, std::move(orphans)});
+            static_cast<void>(factory->admit(admission));
+            borrowings.push_back(factory->borrow_writing(unit.uuid(), proof->second));
+            return admission;
+        }
+        std::pair<UnitAdmission, std::optional<Engine>> resume(UnitId unit,
+            typename WorkingBinding::template Catalog<Boot>::Inspection inspected) {
+            ExclusiveOpen upgrade(*this);
+            const auto retained = upgrade.retained;
+            auto lease = authority.unit(context.database, unit);
+            auto seal_exclusion = authority.unit(context.database, unit, catalog::LockPurpose::seal_job);
+            auto proof = lease.proof_handle();
+            inspected = catalog.inspect(unit);
+            if (inspected.choice.action != WorkingAction::resume_activation) {
+                lease.release();
+                return rebuild(unit);
+            }
+            const auto& selected = inspected.selected();
+            const auto chain = inspected.selection.journal_chain(unit);
+            const catalog::NamingContext naming{context.stem, {context.database, unit, selected.common().parents}};
+            UnitAdmission admission{selected.unit_spec(naming), chain.front().journal, Opened::rebuilt, mapped::Access::rebuilding};
+            auto isolated = private_factory(admission);
+            auto storage = isolated.admit(admission);
+            auto captured = storage.latest();
+            const auto saved = represented(captured);
+            WorkingBinding::verify_checkpoint(selected, captured.generation(), saved);
+            auto input = source(admission.journal, proof, saved);
+            auto file = context.folder.open(admission.journal.name, {files::FileAccess::read_only});
+            if (journal::JournalReader<File>::beyond(file, input.position()) != journal::Beyond::nothing_more ||
+                WorkingBinding::journal_state(input, selected, captured.generation(), saved) != MappedJournalState::current) {
+                lease.release();
+                return rebuild(unit);
+            }
+            input.make_durable();
+            auto candidate = Space::open(context.folder, admission.spec, mapped::Access::rebuilding, context.boot, context.uuids);
+            auto activation = candidate.prepare_activation(selected.head());
+            candidate.make_candidate_durable(activation);
+            if (!selected.lineage().predecessor) { throw DatabaseRefused(Refusal::lineage_mismatch, unit); }
+            WorkingBinding::confirm_predecessor(candidate, activation, context.folder,
+                inspected.selection, *selected.lineage().predecessor);
+            admission.access = mapped::Access::reader;
+            admission.spec.initial_availability = mapped::Availability::ready;
+            admitted.insert_or_assign(unit, admission);
+            if (isolated.promote_current(unit.uuid(), admission.opened) != Factory::Promotion::made_current) {
+                throw DatabaseRefused(Refusal::rebuilding, unit);
+            }
+            std::pair<UnitAdmission, std::optional<Engine>> result{std::move(admission), {}};
+            if (candidate.activate(std::move(activation)) != Space::Activation::ready) {
+                throw DatabaseRefused(Refusal::rebuilding, unit);
+            }
+            activated(unit);
+            try {
+                std::lock_guard held(retained->mutex_);
+                const auto route = retained->open_->make_shared();
+                if (route.route == files::DowngradeRoute::non_atomic &&
+                    catalog.inspect(unit, Access::read_only).choice.root != selected.identity().file) {
+                    throw DatabaseRefused(Refusal::files_replaced, unit);
+                }
+            } catch (...) { throw NativePublicationFailure(std::current_exception()); }
+            upgrade.finished = true;
+            return result;
+        }
+        std::pair<UnitAdmission, std::optional<Engine>> rebuild(UnitId selected_unit) {
+            ExclusiveOpen upgrade(*this);
+            const auto retained = upgrade.retained;
+            auto selected = Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
+            const auto lookup = [folder = context.folder, selected](UnitId unit) mutable {
+                auto chain = selected.journal_chain(unit);
+                auto journal = chain.front().journal;
+                auto file = folder.open(journal.name, {files::FileAccess::read_only});
+                return NativeReplayInput<File>{std::move(journal), std::move(file)};
+            };
+            Engine validation_owner(context.database.uuid(), *factory);
+            RawReceiver validation(validation_owner, NativeMarkEncoding{}, Engine::ReplayMode::fresh,
+                Engine::ChildReplayPolicy::adoption_only);
+            const auto dependencies = [&validation](const auto& header) {
+                auto result = validation.required_dependencies(header);
+                // Adoption-only Engine replay consumes resolved merge facts;
+                // Shared still proves every recorded source coordinate from
+                // its own required journal, without loading that source model.
+                if (header.source) {
+                    for (const auto point : header.source->layers()) {
+                        if (std::ranges::find(result, point) == result.end()) { result.push_back(point); }
+                    }
+                }
+                return result;
+            };
+            const std::array requested{selected_unit};
+            NativeReplayPlan plan(context.root,
+                selected_unit == context.root ? std::span<const UnitId>{} : std::span<const UnitId>(requested), lookup, dependencies);
+            plan.validate();
+            auto units = plan.units();
+            auto locks = authority.units_ordered(context.database, units);
+            std::vector<Lease> maintenance;
+            for (const auto unit : units) { maintenance.push_back(authority.unit(context.database, unit, catalog::LockPurpose::maintenance)); }
+            auto seal_exclusion = authority.unit(context.database, selected_unit, catalog::LockPurpose::seal_job);
+            // All selected logical inputs are valid before any Journal.prepare
+            // truncation/checkpoint or old/candidate derived-file mutation.
+            for (const auto unit : units) {
+                auto proof = std::make_shared<Proof>(locks.for_unit(unit));
+                const auto& known = plan.known_file(unit);
+                if (plan.cut(unit) == NativeReplayCut::required_prefix) {
+                    proof->check_exclusive();
+                    const auto& prefix = plan.prefix(unit);
+                    if (!prefix) { throw RecoveryRefused(RecoveryFault::missing_dependencies); }
+                    auto reader = journal::JournalReader<File>::open(context.folder.open(known.name, {files::FileAccess::read_only}));
+                    reader.verify_position(prefix->end, prefix->own);
+                    auto durable = context.folder.open(known.name, {files::FileAccess::read_write});
+                    if (durable.physical() != known.physical) { throw DatabaseRefused(Refusal::files_replaced, unit, known.header.file); }
+                    durable.sync();
+                } else {
+                    auto input = source(known, proof, {}, true);
+                    input.prepare(); input.make_durable();
+                }
+            }
+            initialise(); admitted.clear();
+            ReplayScope replay(*this, selected_unit); rebuilding = true;
+            for (const auto unit : units) { proofs.emplace(unit, std::make_shared<Proof>(locks.for_unit(unit))); }
+            Engine database(context.database.uuid(), *factory);
+            if (selected_unit != context.root) {
+                const auto root_admission = catalog.current(context.root, Access::read_only);
+                auto root_storage = factory->admit(root_admission);
+                database.adopt(std::move(root_storage));
+                const auto& child = plan.child_proof(selected_unit);
+                if (!child) { throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit); }
+                database.ensure_required_unit(child->parent.uuid());
+            }
+            RawReceiver receiver(database, NativeMarkEncoding{}, selected_unit == context.root
+                ? Engine::ReplayMode::fresh : Engine::ReplayMode::catch_up,
+                Engine::ChildReplayPolicy::adoption_only);
+            if (selected_unit != context.root) {
+                const auto& child = *plan.child_proof(selected_unit);
+                auto parent = factory->open(child.parent.uuid());
+                auto parent_view = parent.latest();
+                const auto parent_metadata = engine::UnitMetadata<Storage>::require(parent_view);
+                const auto children = engine::UnitMetadata<Storage>::children_metadata(parent_view).children;
+                const auto found = std::ranges::find(children, selected_unit.uuid());
+                if (found == children.end()) { throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit); }
+                const auto ordinal = static_cast<std::size_t>(std::distance(children.begin(), found)) + 1;
+                const engine::UnitDefinition definition{selected_unit.uuid(), child.parent.uuid(), child.mode,
+                    parent_metadata.definition.label + "." + std::to_string(ordinal),
+                    {child.birth.layers().begin(), child.birth.layers().end()}};
+                receiver.initialize_required_unit(definition);
+            }
+            context.observer.reached(Point::rebuild_started, selected_unit);
+            plan.for_each([&](const NativeChangeRecords& change, const auto&) {
+                if (change.handle != selected_unit.uuid()) { return; }
+                context.observer.reached(Point::applying_change, UnitId::from_uuid(change.handle));
+                engine::apply_change(receiver, engine::validate_change(change));
+            });
+            auto recovered = receiver.finish();
+            drain_seals();
+            for (auto& [unit, candidate] : candidates) {
+                static_cast<void>(unit);
+                const auto current = candidate.space.snapshot();
+                candidate.activation.emplace(candidate.space.prepare_activation(current.head()));
+                candidate.space.make_candidate_durable(*candidate.activation);
+            }
+            // Retire only derived files proved owned by the selected unit,
+            // after its complete private replacement is validated and durable.
+            // A failure here leaves the ready bit unreleased for later repair.
+            for (auto& [unit, candidate] : candidates) {
+                static_cast<void>(unit);
+                for (const auto& name : candidate.orphans) { context.folder.remove(name); }
+            }
+            for (auto& [unit, candidate] : candidates) {
+                static_cast<void>(unit);
+                if (candidate.predecessor) { candidate.predecessor->mark_replaced_durable(*candidate.activation); }
+            }
+            context.observer.reached(Point::old_files_marked, selected_unit);
+            // Allocate/copy every returning and cached admission before ready
+            // becomes visible. Promotion itself changes only local guards.
+            for (auto& [unit, candidate] : candidates) {
+                auto current = candidate.admission;
+                current.access = mapped::Access::reader;
+                current.spec.initial_availability = mapped::Availability::ready;
+                admitted.insert_or_assign(unit, std::move(current));
+                if (factory->promote_current(unit.uuid(), Opened::rebuilt) != Factory::Promotion::made_current) {
+                    throw DatabaseRefused(Refusal::rebuilding, unit);
+                }
+            }
+            std::pair<UnitAdmission, std::optional<Engine>> result{
+                admitted.at(selected_unit), std::move(recovered)};
+            for (auto& [unit, candidate] : candidates) {
+                if (candidate.space.activate(std::move(*candidate.activation)) != Space::Activation::ready) {
+                    throw DatabaseRefused(Refusal::rebuilding, unit);
+                }
+            }
+            activated(selected_unit);
+            try {
+                std::lock_guard held(retained->mutex_);
+                const auto route = retained->open_->make_shared();
+                if (route.route == files::DowngradeRoute::non_atomic) {
+                    const auto current = catalog.inspect(selected_unit, Access::read_only);
+                    if (current.choice.root != candidates.at(selected_unit).space.root_identity().file) {
+                        throw DatabaseRefused(Refusal::files_replaced, selected_unit);
+                    }
+                }
+            } catch (...) {
+                // Native activation is already complete. A later OS lock
+                // downgrade failure must never be represented as rollback.
+                throw NativePublicationFailure(std::current_exception());
+            }
+            upgrade.finished = true;
+            return result;
+        }
+    };
+public:
+    static Result open(Context supplied) {
+        if (!supplied.process) { throw core::StateError(core::StateFault::no_provider); }
+        if (!supplied.control) { supplied.control = std::make_shared<Control>(supplied.access, supplied.process); }
+        supplied.control->check_new_handle();
+        if (supplied.access == Access::read_write) { static_cast<void>(segment_size(supplied.options)); }
+        auto resources = std::shared_ptr<Resources>(new Resources(supplied.process));
+        auto state = std::make_shared<State>(std::move(supplied), resources);
+        resources->controller_ = state;
+        resources->sealing_ = [weak = std::weak_ptr<State>(state)] {
+            const auto owner = weak.lock();
+            return owner && owner->executor ? owner->executor->failures() : std::vector<SealingFailure>{};
+        };
+        if (state->context.access == Access::read_write) {
+            resources->open_.emplace(state->authority.open(state->context.database));
+        }
+        state->initialise();
+        auto opened = state->open_unit(state->context.root, {});
+        auto root = state->factory->admit(opened.first);
+        auto engine = opened.second ? std::move(*opened.second) : Engine(state->context.database.uuid(), *state->factory);
+        if (!opened.second && !root.latest().empty()) { engine.adopt(std::move(root)); }
+        state->exposed = true;
+        return {*state->factory, std::move(engine), opened.first.opened, std::move(resources)};
+    }
+};
+
+} // namespace gyldan::shared

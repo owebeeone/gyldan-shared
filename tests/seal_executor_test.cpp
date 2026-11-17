@@ -1,0 +1,104 @@
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <thread>
+#include <gyldan/shared/seal_executor.h>
+
+namespace {
+namespace s = gyldan::shared;
+namespace f = gyldan::files;
+namespace b = gyldan::base;
+namespace c = gyldan::catalog;
+namespace m = gyldan::mapped;
+const auto first = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000001"));
+const auto second = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000002"));
+const auto fixture_database_id = c::DatabaseId::from_uuid(first.uuid());
+void require(bool value, const char* message) { if (!value) { throw std::runtime_error(message); } }
+template<class Predicate> void eventually(Predicate&& predicate, const char* message) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= until) { throw std::runtime_error(message); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+struct Job {
+    std::atomic<bool> pending{true};
+    std::atomic<bool> replaced{false};
+    std::atomic<bool> ready{true};
+    std::atomic<bool> fail_once{false};
+    std::atomic<unsigned> visits{0};
+    std::atomic<unsigned> completed{0};
+};
+struct Space {
+    std::shared_ptr<Job> job = std::make_shared<Job>();
+    m::Standing standing() const { return job->replaced ? m::Standing::replaced : m::Standing::current; }
+    m::Availability availability() const { return job->ready ? m::Availability::ready : m::Availability::rebuilding; }
+    m::Trust trust() const { return m::Trust::trusted; }
+    m::SealResult seal_next() {
+        ++job->visits;
+        if (job->fail_once.exchange(false)) {
+            throw f::IoError(f::IoFault::sync_file, std::make_error_code(std::errc::io_error),
+                             f::IoSubject::system(f::SystemResource::address_space));
+        }
+        if (job->pending.exchange(false)) {
+            ++job->completed;
+            return {m::SealProgress::completed, {}, {}};
+        }
+        return {m::SealProgress::idle, {}, {}};
+    }
+};
+using Executor = s::SealExecutor<Space, f::MemoryFolder, f::FixedProcess>;
+struct Fixture {
+    f::MemoryFolders folders;
+    f::MemoryFolder folder = folders.make(f::FolderPath::from_native("seal-executor"));
+    std::shared_ptr<const f::FixedProcess> process = std::make_shared<const f::FixedProcess>(
+        f::FixedProcess::identified_by(b::Uuid::parse("00000000-0000-4000-8000-000000000003")));
+};
+void tickets_gate_independent_publications() {
+    Fixture fixture;
+    Executor executor(fixture.folder, fixture_database_id, fixture.process);
+    Space early, late;
+    auto first_ticket = executor.admit(first, early);
+    auto second_ticket = executor.admit(second, late);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    require(early.job->visits == 0 && late.job->visits == 0, "staged unpublished work reached the worker");
+    first_ticket->finished();
+    eventually([&] { return early.job->completed == 1; }, "published first unit did not seal");
+    require(late.job->visits == 0, "another unit's completion released staged work");
+    second_ticket->finished();
+    eventually([&] { return late.job->completed == 1; }, "second publication lost its staged context");
+    first_ticket->finished();
+    require(executor.failures().empty(), "healthy sealing fabricated background errors");
+}
+void exclusion_replacement_and_faults_are_background_only() {
+    Fixture fixture;
+    Executor executor(fixture.folder, fixture_database_id, fixture.process);
+    s::Authority<f::MemoryFolder, f::FixedProcess> authority(fixture.folder, *fixture.process);
+    auto exclusion = authority.unit(fixture_database_id, first, c::LockPurpose::seal_job);
+    Space delayed;
+    auto ticket = executor.admit(first, delayed);
+    ticket->finished();
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    require(delayed.job->visits == 0, "worker ignored replacement's seal-job exclusion");
+    delayed.job->replaced = true;
+    exclusion.release();
+    Space retry;
+    retry.job->fail_once = true;
+    auto recoverable = executor.admit(second, retry);
+    recoverable->finished();
+    eventually([&] { return retry.job->completed == 1; }, "failed seal job was not retained for retry");
+    require(delayed.job->visits == 0, "retired working set was sealed by an old job");
+    const auto failures = executor.failures();
+    require(failures.size() == 1 && failures.front().unit == second && failures.front().stage == s::SealingStage::body_or_seal,
+            "background failure lost its independent unit/phase diagnostic");
+    bool exact = false;
+    try { std::rethrow_exception(failures.front().cause); }
+    catch (const f::IoError& error) { exact = error.fault() == f::IoFault::sync_file; }
+    require(exact, "background retry replaced the original Files failure");
+}
+}
+int main() {
+    try { tickets_gate_independent_publications(); exclusion_replacement_and_faults_are_background_only(); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+}

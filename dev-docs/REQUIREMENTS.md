@@ -1,7 +1,10 @@
 # gyldan-shared: requirements
 
-Status: 16 November 2026. Requirements, with proposed interfaces. A signature
+Status: 17 November 2026. Requirements, with proposed interfaces. A signature
 marked *proposed* is a starting point, not a decision.
+
+The authorized implementation and coordinated provider contracts are recorded
+in [IMPLEMENTATION_DECISIONS.md](IMPLEMENTATION_DECISIONS.md).
 
 ## Purpose
 
@@ -571,11 +574,14 @@ always be made again from them.
 
 ### What the journals hold
 
-- **SHR-71.** The built-in concepts and definitions of gyldan-core are in the
-  journal like everything else: the journal of the root's unit holds the
-  transaction that creates them, ahead of every other change to an instance.
-  A rebuild makes them by replaying that transaction and by no other means,
-  so a journal does not depend on what the code that reads it would make.
+- **SHR-71.** Root creation is an unnumbered lifecycle operation. It is
+  followed by an ordinary recorded transaction creating Core's built-in
+  concepts and definitions under their fixed UUIDs. That bootstrap commits
+  as root change 1; the first changing caller transaction commits as change 2.
+  The first root request exposes no partially initialized root and returns
+  only after bootstrap succeeds. Replay and rebuild create the baseline from
+  those recorded operations. A child inherits the baseline and performs no
+  separate bootstrap. No additional baseline-version marker is required.
 - **SHR-72.** History is kept for good. gyldan-shared never deletes, cuts
   short, compacts or rewrites a journal that holds a frame, and nothing
   takes the place of a journal's history. The only bytes ever cut off a

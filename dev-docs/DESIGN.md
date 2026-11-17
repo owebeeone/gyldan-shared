@@ -1,10 +1,15 @@
 # gyldan-shared design
 
-Status: 16 November 2026. Proposed implementation design, not an implementation
+Status: 17 November 2026. Proposed implementation design, not an implementation
 or a claim that runtime tests have passed. [REQUIREMENTS.md](REQUIREMENTS.md)
 is authoritative. [Integration handshakes](#integration-decisions-and-remaining-gates)
 identify implementation evidence still needed; this document does not claim
 that those protocols or their tests have been implemented.
+
+[Implementation decisions](IMPLEMENTATION_DECISIONS.md) record the accepted
+bootstrap change, native journal coordinates, alternating transaction heads,
+and the coordinated Engine/Mapped boundaries. They supersede older alternatives
+below while those sections are reconciled with the implemented public APIs.
 
 ## Responsibility and scope
 
@@ -22,9 +27,9 @@ gyldan-testing and the exported core conformance suite. Python binding and YIDL
 behavior belongs to gyldan-python, which consumes this factory through core.
 
 An implementation agent may add this member's headers, tests, local build
-metadata and documents when implementation is authorized. This task changes
-documentation only. External repositories, dependency APIs, workspace layout
-and existing requirements are reference-only until separately coordinated.
+metadata and documents; implementation is now authorized. Dependency API work
+is coordinated with its owning Engine and Mapped agents. Workspace structural
+changes remain managed by GWZ.
 Reclamation of used segment space, journal truncation by snapshot files, distributed machines,
 replication and migration/index features deferred by the model are not added.
 Oversized objects/larger-segment creation and sealed-file EOF truncation are

@@ -1,0 +1,476 @@
+# Shared API
+
+Implementation snapshot: 17 November 2026. Shared is a C++23 CMake interface
+library with target `gyldan::shared`; its headers live under `gyldan/shared/`.
+The public database factory, native working-set controller, journal adapters
+and Engine recovery receiver are implemented. Sealed-prefix restart and exact
+single-segment repair are still being integrated with their provider APIs;
+this document does not declare the complete Shared provider finished.
+See [validation](Validation.md) for the evidence and remaining gates.
+
+## Public database entrypoints
+
+Include `gyldan/shared/shared.h` and call `create(path, stem, options)`,
+`open(path, selector, access, options)` or `list(path)`. `open` also accepts
+directory-only and DatabaseId overloads. The native convenience overloads
+construct all Files, Catalog, Mapped, Journal and system-source collaborators.
+`Database<Traits>` exposes corresponding calls with explicit folders and
+`Sources<Traits>` for controlled provider and source injection.
+
+`create` makes the journal durable before the working files. `open` inventories
+the directory on every call, validates the selected unit, and obtains native
+authority only for the writable path. The result is an `OpenedDatabase` with
+the owning Core facade, database identity and `Opened` disposition. The
+factory keeps database-open authority alive through extracted Core values
+as well as through the Shared wrapper.
+
+The exported Core conformance suite and public model/query/history tests run
+over this native assembly. Their current local results do not establish the
+remaining restart, crash-cut or all-platform qualification.
+
+## Vocabulary and location
+
+`sources.h` reexports Files' system/fixed boot and process sources and supplies
+`SharedUuidSource<Source>`. Copies share one serialized UUID source, so model,
+journal and file creation do not accidentally restart independent scripted
+sequences. `traits.h` defines the `UnitSpace` and `DatabaseTraits` concepts and
+the native `DiskTraits` assembly using public Files Mapping/Reservation and
+Mapped SegmentFiles collaborators.
+
+`types.h` exposes Catalog's `DatabaseId`, `DatabaseStem`, `DatabaseInfo`,
+`UnitId`, `FileId` and `WorkingSetId`, Journal's opaque `JournalPosition`,
+Core's `TransactionOutcome`, `TransactionStatus` and `ChangeNumber`, Files'
+`FolderPath` and `IoError`, and Base's byte quantities. These are aliases, not replacement
+wire formats or alternate identity domains.
+
+`Access` distinguishes `read_write` and `read_only`. `Options::segment_size`
+is an optional `ByteCount`; `segment_size(options)` in `location.h` validates
+it against the public Generations segment-size contract before file creation.
+`Opened` and `UnitOpened` describe how an opened unit was obtained.
+
+`Location<Folders, Boot>` receives public Files collaborators:
+
+| Operation | Result and effect |
+| --- | --- |
+| `create(at, options)` | Validate options and known boot, then durably create `at/.gyldan` through Files. |
+| `observe(at)` | Open the existing `at/.gyldan`, returning no folder if absent; create nothing. |
+| `open(at)` | Require a known boot and an existing folder; otherwise throw `DatabaseRefused`. |
+
+Files owns native directory-creation support and error reporting. In particular,
+tests using a precreated native folder do not establish durable recursive
+creation support on Windows.
+
+## Discovery and diagnostics
+
+`Discovery<Folder>` owns a Files folder and a Catalog observation scope.
+`discovery_kind_readers()` registers the public Journal and Mapped kind
+readers, including mapped root and segment metadata.
+
+`scan()` returns the complete Catalog inventory. `list()` returns its
+`DatabaseInfo` values, preserving their diagnostics. Neither operation takes
+writer authority or repairs a file. `select(selector)` always scans afresh,
+including when the selector supplies an explicit UUID or filename. Its
+optional `Access` argument defaults to read-write and controls alias policy.
+
+`DatabaseSelector` has four factories:
+
+- `only_database()` selects the sole unambiguous database.
+- `by_id(DatabaseId)` selects that database identity in this folder.
+- `by_stem(DatabaseStem)` selects its naming stem.
+- `by_root_journal(FileName)` selects that exact root journal filename.
+
+The returned `DiscoverySelection<Folder>` owns the observed inventory and its
+Catalog lifetime. `database()` and `root_journal()` expose the selected
+metadata; `lookup(FileId)` reopens through Catalog and checks the observed
+physical/common identity. `journal_chain(UnitId)` validates the requested
+unit's journal and required ancestors, returning the unit first, then its
+ancestors. It rejects missing/ambiguous journals, unsupported or damaged kind
+headers, inconsistent ancestry and cycles. An unrelated child's damaged
+journal does not prevent validation of its parent.
+
+Distinct physical files claiming one FileId refuse selection. A read-only
+selection may coalesce names only when Catalog proves the same physical file
+and identical common identity; diagnostics remain in the inventory. Writable
+selection refuses second names. `naming_stem()` preserves the selected
+Catalog-derived stem, including explicit read-only journal aliases. Discovery
+does not choose a replacement working set from a filename, UUID order or
+readiness bit.
+
+`DatabaseRefused` carries a `Refusal` accessible through `reason()` or
+`refusal()`, plus optional `unit()`, `file()` and opaque Journal `position()`
+context. Original Files I/O failures keep their `IoError` details.
+
+## Authority and lifetime
+
+`Authority<Folder, Process>` uses Catalog-generated names and Files locks.
+
+| Operation | Capability |
+| --- | --- |
+| `unit(database, unit, purpose=writer)` | Nonwaiting exclusive writer, seal-job or maintenance lease. |
+| `open(database, hold=shared)` | Shared/exclusive database-open lease. |
+| `units_ordered(database, units)` | Deduplicate and sort UUIDs, then acquire nonwaiting; release every acquired lease if any acquisition fails. |
+
+An occupied unit writer throws Core's `WriterBusy`. Other lock contention
+throws `DatabaseRefused(Refusal::busy)`. One open unit does not occupy another
+unit's writer slot.
+
+`Lease` is move-only. `proof()` returns a lifetime-safe copy of its `Proof`;
+`held_lock()` returns a stable borrowed object; `proof_handle()` additionally
+pins that object for collaborators retaining a pointer. Both Generations and
+Journal consume the same already-held proof. Releasing the lease invalidates
+all copies, rather than leaving a detached usable native lock.
+
+`Lease::make_shared()` applies only to database-open leases and preserves
+Files' `DowngradeReport`. An already shared lease is unchanged. If Files reports
+a non-atomic downgrade, the assembly must revalidate facts that could have
+changed during the authority gap. `OrderedLeases::release()` releases in
+reverse order; `proofs()` and `for_unit()` expose the held capabilities.
+
+Proof access checks the captured process before any potentially inherited
+mutex. Inherited release/destruction does not unlock the parent's authority
+or run ordinary cleanup against it. New child-process use must reopen its own
+session.
+
+## Creating and accessing a working unit
+
+`UnitFiles<Space, Folder, Boot, Uuids, Observer>::create(naming, proof,
+options, availability)` requires the matching unit-writer proof. It creates
+and durably names the Journal through Catalog/Journal before creating Mapped
+files, records the current boot, and returns `PreparedUnit<Space>` containing
+the Mapped `UnitSpec`, Journal creation result and segment space. Core's record
+encoding version is written through its public numeric boundary.
+
+`NativeUnitStorage<MappedTraits, Process>` binds the unchanged Engine
+`UnitStorage` to `GenerationStore<SegmentFiles<...>, ...>`. `latest()` captures
+a published view. `begin()` obtains a transaction-scoped unit lease;
+`begin_with(Lease)` consumes an already acquired matching writer lease.
+
+Its writer provides Engine's indexed-storage operations (`get`, `put`,
+`erase`, prefix and lower-bound traversal, interning and logical `record`),
+`commit(before_visible)` and `abort()`. `proof_handle()` exposes that writer's
+proof for Journal routing. `active_proof()` refuses when there is no active
+writer. Captured views retain their backing context after writer authority is
+released.
+
+Segment admission is explicit. A preparation-required refusal abandons the
+private candidate, prepares the required segment, and reconstructs the private
+storage operations deterministically. It does not rerun a durability hook
+that has begun. `NativePublicationFailure` preserves the original error if
+publication became visible before constructing the returned view failed;
+that failure must not trigger ordinary rollback of the visible state.
+
+## Journal attempts and replay input
+
+`native_factory.h` supplies `NativeFactory<MappedTraits, Process, Observer>`,
+the Engine storage-factory registry over those native units. Its `Context`
+retains the folder/database/stem, shared process/session state, sources,
+options and observer, plus explicit admission/before-write/retirement policy
+hooks. `UnitAdmission` is a validated Mapped spec plus its selected Journal
+metadata and opening disposition; inventory candidates alone do not grant
+adoption. `prepare`/`make` create units through `UnitFiles`, `admit` registers
+validated existing units, and `lookup_root`/`open` use Engine's committed
+`UnitMetadata` and parent child-list ownership. `journal_binding` uses the
+active storage proof. `borrow_writing` lends an already-held recovery proof;
+it does not reacquire native authority. `opened()` reports admitted units.
+The surrounding working-set controller remains responsible for deciding
+trust, dependencies, recovery, rebuild and readiness.
+
+`JournalAdapter<NativeTraits, FailureSink, ModelTraits>` implements Engine's
+`ChangeJournal` over the public native Journal writer. `open(...)` borrows
+the exclusive proof and process source, and retains its public reopener.
+Those collaborators must outlive the adapter and its attempts.
+
+`begin(unit, transaction)` prepares the journal before capturing the native
+prior position and preceding committed UUID. Its move-only `Attempt` provides
+`before()`, `previous_transaction()`, `publication_bytes()`, `add(record)`,
+`add_batch(records)`, `make_durable(commit)` and nonthrowing `rollback()`.
+Native Journal performs complete batch admission before the first append.
+
+`JournalPublication` encodes the opaque native prior position plus its
+optional preceding transaction UUID; the state's own attempt UUID remains
+in the Engine publication. It never converts a native position to an ordinal
+or reconstructs Journal's private coordinates.
+
+Native commit uncertainty becomes Engine durability `unknown`, preserving
+the original primary error, commit stage and cleanup evidence in
+`JournalFault`. Streamed staging I/O becomes an Engine staging error;
+ordinary preflight errors retain their ordinary behavior. `last_failure()`
+exposes the full diagnostic. Engine owns the agreed known-uncommitted
+staging-failure behavior: instance reads return to the pinned base, newly
+staged instances disappear, and ending that transaction reports the recorded
+failure. This differs from commit I/O or an unknown outcome, which retain
+Core's published-plus-pending logical view and stale-session rules. A
+nonthrowing sink owns the surrounding session transition and cleanup policy;
+it must preserve the exact failure phase and durability evidence.
+
+The later Core policy requires same-session recovery after known-uncommitted
+staging I/O: other units remain usable, ending the failed transaction reports
+its sticky error, and the next begin repairs only the proven uncommitted tail
+and replaces the stopped native Journal writer before drawing a new attempt
+identity. It does not globally stale or retire writing. This additional
+Journal/Engine capability is being integrated and needs its own qualification;
+ordinary stopped Journal writers are never reused.
+
+`JournalRouter<Lookup, FailureSink, Observer>` obtains a fresh adapter for
+each Engine attempt. Lookup returns a `JournalBinding` owning the selected
+folder, filename, active storage proof and process source. It does not acquire
+a second writer lease. The attempt pins all borrowed collaborators, and a
+stopped native writer is not reused after reacquisition. A `record_durable`
+observer failure retains confirmed durability and retires writing capability;
+it does not relabel that commit as an abort.
+
+`ReplaySource<Adapter, ReaderFactory>` supplies `prepare()`,
+`make_durable()`, `capture(optional prior_position)`,
+`beginning_position()`, `verify_boundary(position, preceding_uuid)` and
+`latest_transaction()`. Boundary verification is Journal-owned and does not
+scan the healthy prefix to rediscover a saved boundary. Captures own a fixed
+reader end. Recovery durability is an explicit barrier before apply, not an
+assumption that readable frames already reached durable storage.
+
+## Recovery and replacement protocols
+
+`native_replay.h` supplies `NativeReplayTraits`, whose mark is
+`JournalPublication`, and `NativeChangeRecords`, Engine's owning change
+envelope under those traits. `decode_change(native_transaction, journal_unit,
+before, decode_limits)` decodes through Core's bounded record/commit codecs,
+validates the complete `RecordedUnit` and journal-owner/lifecycle envelope,
+then delegates structural decisions/effect validation to the public Engine
+`validate_change` seam and preserves all original documents and identities. It performs no model
+operation. `NativeMarkEncoding` supplies the exact publication bytes to
+Engine's `BasicReplayReceiver`.
+
+`NativeReplayStream<File>::open(file, unit, optional_start, limits)` owns a
+captured Journal reader. A supplied start contains the native position and
+preceding transaction UUID; Journal validates that boundary before scanning
+the corresponding suffix. Without a start, Journal supplies its initial
+position. `for_each(visitor)` calls `visitor(owning_change, native_end)` one
+committed unit at a time, threads each native end/UUID into the next prior
+mark, and returns Journal's `JournalEnded`. Repeating the scan retains the
+same original EOF even if the file grows. No complete-journal change vector
+or transaction-outcome index is built: replay uses Journal's public
+`OutcomeRetention::discard` scan. `for_each_prefix(visitor)` uses Journal's
+explicit historical-prefix scan, which validates required frames without
+depending on an unrelated later checkpoint/tail. A caller must stop at its
+required commit; that method makes no latest/current-tail claim. The caller
+must check the returned end, validate dependencies and
+complete the durability barrier before applying effects; stream iteration
+does not replace that recovery protocol.
+
+`RecoveryAnchor` groups `before`, optional `previous`, and `own` native attempt
+identity. `catch_up(source, represented_anchor, receiver)` is implemented
+orchestration with a documented collaborator contract in `recovery.h`.
+It verifies the represented state, validates all required dependencies and
+pending input against one captured end, makes that input durable, then applies
+and publishes one candidate per committed unit. It builds no complete
+whole-history record vector. A logical apply failure can retain an already
+published prefix. `PublishedRecoveryFailure` preserves an anchor and original
+cause when a receiver confirms visibility before failing its return path.
+
+`engine_recovery.h` implements `EngineRecoveryReceiver<Factory>` over the
+public Engine `BasicReplayReceiver<NativeMarkEncoding>`. Its constructor
+receives the Engine database, owner storage and exact captured storage view,
+journal UnitId, initial `JournalPublication`, and explicit `fresh` or
+`catch_up` Engine replay mode. `represented()` derives the own attempt and
+native prior position from Engine's public publication metadata. Current and
+represented checks compare that complete identity and the captured generation;
+they do not infer identity from a change number alone.
+
+The final optional child replay policy defaults to `adoption_only`. Replaying
+a parent Child event then publishes the parent-owned adoption metadata without
+opening or rebuilding that child's storage/journal. Explicit `full` mode is
+available when physical child reconstruction is required. Engine's instance
+`required_dependencies` follows this policy: resolved merge facts in a parent
+do not automatically require reconstructing their provenance source.
+
+The first pass decodes bounded owning plans through public
+`validate_change`, then calls Engine's dependency preflight. A witness
+recognizes only contiguous change-coordinate intervals established by
+eligible earlier source units; it keeps one frontier per unit, not complete
+transaction documents. Unavailable external ancestry refuses before applying
+an otherwise eligible prefix. The second pass invokes public `apply_change`
+through a publication-tracking proxy; Engine alone prepares, applies and
+publishes model candidates. The caller retains its writer proof and
+`NativeFactory::borrow_writing` scope across these publications.
+
+Call `catch_up(source, receiver.represented(), receiver)`, then `finish()` only
+after the complete captured input succeeds. The healthy represented-tail fast
+path validates owner/publication metadata and Journal's bounded prior proof
+without a record scan. A known native post-publication failure prevents
+rollback and becomes `PublishedRecoveryFailure`. Child-initial visibility is
+checked separately against the parent's publication; it cannot claim that the
+parent-owned lifecycle attempt was published. The controller still supplies
+Mapped trust/lineage/adoption evidence, complete required-journal selection,
+rebuild activation and restart policy.
+
+`native_replay_plan.h` supplies the read-only source-forest preflight used
+before any Journal preparation or candidate-file creation:
+
+```cpp
+NativeReplayPlan plan(root_unit, requested_units, lookup, dependencies);
+plan.validate();
+const auto required_units = plan.units();
+plan.for_each([](const NativeChangeRecords& change, const JournalPosition& end) {
+    // Apply through the public Engine receiver after required durability.
+});
+```
+
+`lookup(unit)` returns `NativeReplayInput<File>{KnownFile journal, File file}`
+using Catalog's observed physical/common identity and required ancestry at the
+opened location. `dependencies(header)` delegates to the chosen Engine
+receiver's instance `required_dependencies`; it does not duplicate model rules.
+Seeds are the root and explicitly requested units. Required parents and actual
+numbered external dependencies add sources. A committed Child record grants
+adoption authority but, by itself, never causes its child journal to be read.
+This preserves parent-only reconstruction when an unrelated child journal is
+missing or damaged. A child zero state is proved by its parent's creation.
+
+`validate()` checks each required fixed input, committed birth authority,
+structural plans, per-unit progression, duplicate attempts and causal
+eligibility without applying a model effect. It retains only adoption facts
+and one next owning Core plan per required journal, and discards Journal's
+transaction-outcome index. `units()` returns stable UUID order for
+authority acquisition. `child_proof(unit)` exposes a required child's parent,
+mode, captured birth view, creation attempt and prior position. `known_file`,
+`database` expose typed source evidence.
+
+`cut(unit)` distinguishes `full_tail` from `required_prefix`. The root and
+explicitly requested units validate their full captured tail. A dependency-only
+unit is read only through its maximum required change and any required parent
+birth events. `prefix(unit)` exposes the exact `NativeReplayPrefix`: native
+prior publication, own transaction UUID, native end position and reached local
+change. Requirement growth extends this prefix from the same captured reader;
+it cannot admit frames appended after that capture. Later malformed logical
+records, unrelated child definitions, and a damaged or truncated later native
+tail do not spoil an already proved required prefix. Damage before the required
+boundary still refuses. `journal_end(unit)` is available only when the scan
+actually reached the input end; a deliberately bounded prefix never fabricates
+that evidence.
+
+The controller verifies the required native boundary and makes those input
+bytes durable under its held authority. Historical dependencies use a raw
+file barrier after proof, without a whole-tail Journal writer open/prepare or
+repair. Full own inputs retain their normal Journal preparation policy. A torn
+uncommitted suffix in a full input is reported without contributing a
+transaction or being repaired by this plan; damaged required data or missing
+dependencies refuse validation.
+
+`for_each` repeats the same deterministic causal merge, preserving every
+journal's order and captured EOF. No whole-journal document vector or global
+transaction-UUID index is built. The current public reader has no pull cursor,
+so advancing an owning Core plan rescans its captured prefix; this is a
+quadratic initial-replay baseline. It must not replace the healthy bounded
+checkpoint shortcut. A future Journal-owned cursor can improve this without
+changing the model or source proof policy.
+
+`replace_unit(operations, watch)` in `replacement.h` sequences validated,
+durable source input; sticky old-state unavailability; private rebuilding;
+candidate validation and durable preparation; predecessor replacement; and
+nonthrowing final activation. Activation preparation must produce a move-only
+token. Failure quarantines the candidate rather than restoring the old live
+state to ready. Concrete lineage and activation records belong to Mapped.
+
+`working_set.h` defines `WorkingSetObservation` and
+`select_working_set(observations, database, unit, access)`. This pure policy
+consumes validated public Mapped evidence: control and member health,
+incarnation, predecessor/successor links, exact final head/replay identity,
+activation, trust and availability. It returns `use_current`,
+`resume_activation` or `rebuild` with a named `WorkingNeed`; read-only access
+refuses any result requiring recovery. It checks both link directions,
+cycles, duplicate roots/sets, contradictory chains and exact activation
+evidence. An unproven orphan or a larger UUID does not establish authority.
+Constructing validated provider observations remains an explicit adapter
+operation, rather than inference inside this pure policy function.
+
+`working_set_mapped.h` supplies that public observation boundary:
+`observation(RootSnapshot, members, boot, evidence)`,
+`validate_mapped_lineage`, `mapped_replay_anchor`/`recovery_anchor`,
+`verify_mapped_checkpoint`, `mapped_journal_state` and
+`assemble_unit_admission`. It checks the complete public RootIdentity and
+exact generation/anchor, rather than equating the working-set UUID to a root
+file UUID. Readable bytes alone never establish durable activation intent;
+`MappedEvidence::validated_durable` is an explicit caller proof requirement.
+The healthy journal-tail fast path uses Journal's public boundary proof and
+latest committed UUID without scanning records. Admission requires the chosen
+current ready/trusted working set, matching Catalog metadata and its required
+journal chain.
+
+`replay_seal_requests(space, requests)` reissues the exact retained segment,
+generation and used-end values. Capacity or a later allocator frontier is
+not a substitute for a completed segment's durable seal job.
+
+`SealExecutor<Space, Folder, Process>` retains ordinary publication contexts
+through `admit(unit, space) -> shared_ptr<PublicationWork>`. This admission
+allocates before the journal durability hook. `PublicationWork::finished()`
+is nonthrowing and signals only its own candidate after native cleanup. The
+executor performs public `seal_next` work on a separate thread under seal-job
+authority, verifies current/ready/trusted state, and retries background I/O
+without staling the session or changing the acknowledged outcome. Replacement
+holds the same seal-job authority before retiring a working set. Forked
+destruction does not join inherited threads or release parent authority.
+
+`Storage::sealing_failures()` returns the latest observed failure for each
+affected unit. `SealingFailure` preserves its original cause and distinguishes
+body/seal work from additional filesystem protection. Successful later retry
+does not rewrite the recorded failure into a commit failure.
+
+## Session health and uncertain outcomes
+
+`SessionControl<Process>` owns permanent `healthy`,
+`stale_after_io_failure`, `replaced` or `closed` state. Current read guards,
+new handles and writes refuse a stale/replaced state; previously retained
+read guards remain usable until explicit close or fork. Read-only sessions
+reject writing. `mark_stale()` does no I/O; the surrounding facade must retain
+the correct published-plus-pending state and release writable capabilities
+after cleanup. Unrelated read I/O must not call it.
+
+`OutcomeResolver<Folder, Process>` implements the read-only evidence lookup
+for `transaction_outcome(handle_uuid, transaction_uuid)`. Its constructor
+owns a `DiscoverySelection`, a process source and an optional Core view guard.
+It reopens the selected handle's observed journal through Catalog and captures
+a native Journal reader. It never searches another folder for matching UUIDs,
+takes writer authority, recovers, writes or retries.
+
+`resolve_outcome(reader, owner_unit, attempt)` is also available for an already
+captured native reader, including suffix readers:
+
+- A native committed attempt must decode to a valid Core `RecordedUnit`,
+  match its journal owner, and provide its optional local number. Child
+  creation belongs to its parent's journal; lifecycle commits have no number.
+- Only an explicit native abort in a clean, trusted captured scan proves
+  `not_committed` with the current evidence policy.
+- Absence, missing history, a suffix outside the attempt, unfinished/live
+  work, or insufficient/torn abort evidence remains `unknown`.
+- Damaged history, unsupported formats, malformed Core bytes, contradictory
+  duplicate commits or replaced file identity preserve named errors. Original
+  read I/O stays an `IoError`. None is translated into noncommit.
+
+The lookup does not allocate a retry number or prove that a copied folder is
+the original attempt's location. A retry is a separate fresh UUID operation.
+
+## Integration boundary
+
+`storage.h` exposes move-only Shared `Storage` with ordinary Core
+`get_handle`, `transaction_outcome`, `opened`, `as_core` and rvalue
+`into_core`. `Services` supplies session checks, unit-opening diagnostics and
+outcome lookup. Its Core provider wrapper pins those services even when the
+caller extracts the Core storage. `OpenedDatabase` carries the owning Shared
+storage, opening disposition and DatabaseId.
+
+Engine remains the sole model/query/history/merge implementation. The agreed
+Core baseline is an ordinary journalled bootstrap at root change 1; caller
+changes begin at 2, children inherit, and replay reuses recorded identities.
+Shared introduces no baseline marker or separate migration policy.
+
+`NativeOpen` composes these components into ordinary Core providers with
+required-unit readiness checks, open-lock ownership, native tail catch-up,
+private full replay and lazy selected-child recovery. It preflights captured
+source dependencies before journal preparation or candidate creation and
+retains one writer proof across replay publications. Prepared replacement
+activation follows Mapped's durable predecessor and candidate evidence.
+
+The ordinary-heap test binding exercises Engine storage, seals and private
+replacement without OS mappings. Required sealed-prefix restart and exact
+individual-segment repair use additional checkpoint/overlay/certificate APIs
+owned by Generations and Mapped; whole-journal replacement alone does not
+satisfy them. Component and local integration tests do not establish complete
+multi-process, crash-cut or final all-platform qualification.

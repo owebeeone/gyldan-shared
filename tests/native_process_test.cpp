@@ -1,0 +1,98 @@
+// Native process worker. Python owns launch/timeout/IPC scaffolding; the
+// operations being exercised use the public Shared provider and actual files.
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <gyldan/shared/shared.h>
+
+int shared_native_process_fork(const std::filesystem::path& at);
+
+namespace {
+namespace s = gyldan::shared;
+namespace f = gyldan::files;
+namespace c = gyldan::catalog;
+namespace e = gyldan::engine;
+namespace core = gyldan::core;
+const char* native_process_stage = "dispatch";
+void require(bool accepted, const char* message) { if (!accepted) { throw std::runtime_error(message); } }
+void seed(const std::filesystem::path& at) {
+    // The existing directory is fixture setup, not SHR-19 qualification.
+    f::DiskFolders folders;
+    auto folder = folders.open(f::FolderPath::from_native(at / ".gyldan"));
+    const auto database = s::SystemUuidSource{}.next(), root_id = s::SystemUuidSource{}.next();
+    auto process = std::make_shared<const f::SystemProcess>();
+    using Factory = s::NativeFactory<>;
+    Factory::Context context{
+        .folder = folder, .database = c::DatabaseId::from_uuid(database), .stem = c::DatabaseStem::from_text("process"),
+        .process = process, .boot = {}, .uuids = {}, .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
+        .options = {gyldan::generations::SegmentSize::smallest().bytes()}, .root_unit = c::UnitId::from_uuid(root_id)};
+    Factory factory(std::move(context));
+    e::BasicDatabase<Factory> engine(database, factory);
+    auto router = s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); }, s::SessionJournalSink{factory.control()});
+    auto session = engine.open(s::SystemUuidSource{}, std::move(router));
+    auto root = session->get_handle("main");
+    root.start_transaction(); root.set_store("value", core::Key::none(), core::Value::string("published")); root.commit();
+    static_cast<void>(root.create_handle(core::HandleMode::overlay));
+}
+void hold(const std::filesystem::path& at) {
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    root.start_transaction(); root.set_store("value", core::Key::none(), core::Value::string("private parent"));
+    std::cout << "held\n" << std::flush;
+    std::string release;
+    require(static_cast<bool>(std::getline(std::cin, release)) && release == "release", "holder did not receive its release command");
+    root.rollback();
+    require(root.try_get_store("value") == core::Value::string("published"), "holder rollback changed published value");
+}
+void probe(const std::filesystem::path& at) {
+    native_process_stage = "open while root held";
+    auto rival = s::open(at);
+    require(rival.opened == s::Opened::as_published, "cross-process occupied writer did not yield as_published");
+    auto root = rival.storage->get_handle("main");
+    native_process_stage = "same-root writer refusal";
+    bool busy = false;
+    try { root.start_transaction(); } catch (const core::WriterBusy&) { busy = true; }
+    require(busy, "another OS process entered the held root writer");
+    native_process_stage = "read-only open";
+    auto reading = s::open(at, s::Access::read_only);
+    auto published = reading.storage->get_handle("main");
+    require(reading.opened == s::Opened::as_published && published.try_get_store("value") == core::Value::string("published"),
+        "read-only process observed private changes or needed writer authority");
+    native_process_stage = "open adopted child";
+    auto children = root.children();
+    require(children.size() == 1, "committed child registry missing in independent process");
+    auto& child = children.front();
+    native_process_stage = "independent child writer";
+    child.start_transaction(); child.set_store("child-process", core::Key::none(), core::Value::string("independent"));
+    native_process_stage = "independent child commit";
+    child.commit();
+    require(child.try_get_store("child-process") == core::Value::string("independent"), "independent unit process could not publish");
+    require(published.try_get_store("value") == core::Value::string("published"), "independent unit changed parent read snapshot");
+    std::cout << "independent\n";
+}
+void verify(const std::filesystem::path& at) {
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    require(root.try_get_store("value") == core::Value::string("published"), "foreign process exposed abandoned parent transaction");
+    const auto children = root.children();
+    require(children.size() == 1 && children.front().try_get_store("child-process") == core::Value::string("independent"),
+        "fresh process lost independently committed child state");
+    root.start_transaction(); root.set_store("after-process", core::Key::none(), core::Value::string("reacquired")); root.commit();
+    require(root.try_get_store("after-process") == core::Value::string("reacquired"), "finished process left writer authority occupied");
+}
+}
+int main(int argc, char** argv) {
+    if (argc != 3) { std::cerr << "usage: native_process_test seed|hold|probe|verify|fork path\n"; return 2; }
+    try {
+        const std::filesystem::path at(argv[2]);
+        const std::string action(argv[1]);
+        if (action == "seed") { seed(at); }
+        else if (action == "hold") { hold(at); }
+        else if (action == "probe") { probe(at); }
+        else if (action == "verify") { verify(at); }
+        else if (action == "fork") { return shared_native_process_fork(at); }
+        else { throw std::runtime_error("unknown native process worker mode"); }
+    } catch (const std::exception& error) { std::cerr << argv[1] << " at " << native_process_stage << ": " << error.what() << '\n'; return 1; }
+}
