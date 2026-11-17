@@ -83,18 +83,35 @@ include exported Core conformance on real native storage, public factory and
 recovery integration, an ordinary-heap segment binding, source rules, isolated
 headers, and source/installed package consumers. GCI snapshots all working
 dependencies and runs hosts in parallel; heavy profiles sharing one Pi must
-be staggered to avoid exhausting its compiler resources.
+run serially, with one compiler job, to avoid exhausting its resources.
 
 ## Implementation state
 
-The native Core conformance suite and composed public API have passed local
-MSVC tests. Provider integration and final all-platform qualification continue.
-The native controller now uses the coordinated checkpoint, private-overlay and
-physical-replacement interfaces for certified sealed restart and individual
-segment repair. Composed local tests cover roots and children, damaged and
-truncated bodies, retained healthy members and later canonical writes. Final
-cross-platform and recovery-boundary qualification remains in progress.
-No GitHub Actions are run or checked for this work.
+18 November 2026. Archived Shared **E (`7ffc53f1…`) passed all 13 configured
+profiles: 24 fresh JUnit reports, 1,104 tests, zero failures, errors or skips**.
+This includes eleven normal Debug/Release profiles and GCC/Clang ASan/UBSan on
+WSL: Windows 10/11 NTFS/ReFS, WSL GCC/Clang, native ARM64 Mac, x86-64 Mac through
+Rosetta, and native ARM64 Pi with ext4/XFS/Btrfs fixtures. The four standalone
+providers passed **88 reports / 5,918 tests** on the eleven normal profiles.
+
+E derives from immutable D by replacing only `tests/native_open_test.cpp`
+(`ba50d0f2…`). The correction compares exact directory membership independent
+of enumeration order, retains logical identity and original recovery/payload
+checks, and tests reversed listings and changed membership/identity. It fixes
+the earlier D Btrfs assertion without changing production behavior. All 615
+entries in the other 17 members match the providers' BFDF capsule exactly.
+Later workspace logging/dependency changes, including the logging surface
+described above, are **not qualified by these archived results**.
+
+Pi primary Debug/Release builds ran on XFS; the verified same artifacts then
+executed complete CTest on real ext4/Btrfs fixtures with fresh XML, source rules
+and consumer checks. Those filesystem runs are not separate primary builds.
+One job, Debug `-g1` with assertions, no-pipe compilation, XFS compiler temps
+and process-only FD 4096 settings kept resource usage bounded. Rosetta is not
+separate Intel hardware. Windows' durable-directory limitation above remains,
+and controlled fault/process tests do not prove every device's power-cut
+behavior. Exact hashes, audit paths and environment limits are in
+[validation](dev-docs/Validation.md). No GitHub Actions were run or checked.
 
 See [API](dev-docs/API.md), [requirements](dev-docs/REQUIREMENTS.md),
 [decisions](dev-docs/IMPLEMENTATION_DECISIONS.md), and

@@ -1,69 +1,271 @@
 # Shared validation
 
-Evidence recorded on 17 November 2026 during initial implementation. Full
-cross-platform GCI and complete public-provider qualification remain pending.
-No GitHub Actions were run or checked for this work.
+18 November 2026. **Archived Shared E and its standalone provider matrix are
+fully audited and passing.** Shared: 24 fresh XML reports / 1,104 tests.
+Providers: 88 reports / 5,918 tests. Later workspace logging/dependency changes
+are not qualified by these archives. No GitHub Actions were run or checked.
 
-The first full working-source attempt, snapshot `211d36d1a6c4`, exposed a
-portable fixture assumption about moved-from `std::function` ownership and the
-Mac SSH process's 256-descriptor limit during retained native history. The
-fixture now explicitly releases its own callbacks. Mac qualification uses a
-private process-only 4096-descriptor launcher after measuring descriptor drops
-at reopen; this does not alter global OS limits or remove history checks.
-Standalone provider checks also exposed Files' missing sibling dependency-root
-default and MSVC 19.33's need for `/bigobj` on the large Journal test. Both CMake
-issues are corrected. Failed initial results are retained separately from the
-final source qualification.
+## Shared E GCI result
 
-## Integrated native evidence
+Captured source E passed all thirteen profiles: eleven normal Debug/Release
+profiles and both WSL GCC/Clang ASan/UBSan profiles. The independent audit
+accepted **24 fresh JUnit files, 1,104 tests, zero failures, errors or skips**:
+46 tests in every configuration. Fresh XML names/counts/hashes, matching CTest
+commands and controller outcomes were verified; cached reports were not
+counted as new executions. On Pi only XFS performed primary compilation;
+ext4/Btrfs executed actual complete CTest from verified identical artifacts.
 
-The public `Database` factory and `NativeOpen` controller now compose the
-unchanged Engine with actual Disk Files, Catalog, Mapped and Journal
-collaborators. These later local checks extend the initial component evidence
-below; they are not a final all-platform pass.
+| Profile | Compiler / target | Test filesystem | Debug | Release | ASan/UBSan |
+| --- | --- | --- | ---: | ---: | ---: |
+| `win11-x64-ntfs` | MSVC 19.44.35228.0 / x86-64 | NTFS | 46 | 46 | — |
+| `win11-x64-refs` | MSVC 19.44.35228.0 / x86-64 | ReFS | 46 | 46 | — |
+| `win10-x64-ntfs` | MSVC 19.33.31630.0 / x86-64 | NTFS | 46 | 46 | — |
+| `win10-x64-refs` | MSVC 19.33.31630.0 / x86-64 | ReFS | 46 | 46 | — |
+| `wsl-gcc` | GCC 14.3.0 / x86-64 | ext4 | 46 | 46 | — |
+| `wsl-clang` | Clang 18.1.8 / x86-64 | ext4 | 46 | 46 | — |
+| `macos-arm` | Apple Clang 21.0.0.21000099 / ARM64 | macOS native temporary folder | 46 | 46 | — |
+| `macos-x86` | Apple Clang 21.0.0.21000099 / x86-64 through Rosetta | macOS native temporary folder | 46 | 46 | — |
+| `rpi-xfs` | GCC 14.2.0 / ARM64 | XFS; primary build | 46 | 46 | — |
+| `rpi` | GCC 14.2.0 / ARM64 | ext4; primary artifacts reused | 46 | 46 | — |
+| `rpi-btrfs` | GCC 14.2.0 / ARM64 | Btrfs; primary artifacts reused | 46 | 46 | — |
+| `wsl-gcc-shared-sanitize` | GCC 14.3.0 / x86-64 | ext4 | — | — | 46 |
+| `wsl-clang-shared-sanitize` | Clang 18.1.8 / x86-64 | ext4 | — | — | 46 |
 
-| Check | Result and scope |
-| --- | --- |
-| Exported Core conformance | All 16 cases passed on MSVC Debug with actual native storage, including the 1,000-step independent-map oracle and fresh Engine owners on reopen. |
-| Public Shared API | Passed native read-only model/query/history and journal outcome lookup; independently opened writer exclusion; busy-open published snapshots; live refresh with fixed snapshots; read-only physical aliases; renamed mapped members; missing unrelated child journal; copied-location isolation; original mapping-I/O propagation. |
-| Ordinary-heap binding | MSVC Debug and WSL GCC 14 Debug passed the actual public `Database<HeapTraits>` through the same NativeOpen/Factory/Engine: numbered bootstrap and user changes, same-boot open, read-only no effects, changed-boot refusal/rebuild, journal-only reconstruction, failed private candidate isolation and later retry. Real MemoryFolder Catalog, Journal and authority remain in use; no mapped working-copy files are fabricated. Separate heap checks cover exact seals/checksums, old snapshots and durable crash-image replay with source-sync failure before model publication. |
-| Real native processes | MSVC Debug on Windows and GCC 14.3 Debug on WSL passed same-root writer exclusion, published read-only/busy opens, independent child commit while another process holds the root writer, and writer reacquisition after process exit. The WSL run also executed real POSIX fork: inherited read/rollback refuse, destroying inherited objects preserves the parent's lock, a fresh child session still observes WriterBusy, and the parent can roll back afterward. |
-| Composed durable failure | MSVC Debug passed a real confirmed-Journal observer failure through the public Shared facade: precise phase/durability/cause, retained uncached root/child pending reads and fixed views, permanent old-session write/new-handle refusal, all native authority released with old handles alive, fresh recovery and later write without reviving the stale session. |
-| Definite native staging failure | MSVC Debug and WSL GCC 14 Debug passed actual partial native append plus `no_space_on_device`: immediate exact failure, pinned-base reads and pending-only instance removal, sticky explicit-end acknowledgement, independent child writing, then a new successful transaction through the same open session. Adapter/router tests also cover failed recovery sync and later retry without global staling. |
-| Native recovery controller | MSVC Debug and Release passed selected-child reconstruction, captured tail catch-up, interrupted durable activation resume, exact clean torn-checkpoint repair, invalid logical-record refusal before slot writes and torn-native/untrusted-checkpoint refusal with unchanged bytes/names. |
-| Asynchronous sealing | MSVC Debug passed per-candidate completion gating across independent units, seal-job exclusion, retired-context discard, retained I/O retry and exact background diagnostics. A repeated idle-worker handoff verifies progress without another publication. The public native rollover test completed real durable seals without adding a seal barrier to commit. |
-| Certified restart and repair | MSVC Debug passed composed root/child sealed restart, damaged/truncated target-only repair, multiple damaged members, original healthy physical IDs/bytes, same logical root/set/incarnation and later canonical writes/live refresh. A native read fence rejects earlier Root/bootstrap record reads while torn checkpoint slots are repaired from the certified suffix. Final interruption gates and the platform matrix remain separate qualification. |
-| Abrupt native commit exits | MSVC Debug passed real process exit without destructors at state-built, record-durable and state-visible hooks. Fresh processes recover the journal-authoritative value and successfully commit afterward. |
-| Checkpoint storage entry | MSVC Debug passed Generations' cached checkpoint-to-published view in both checking modes, and Engine index/table historic view plus validated writer entry, without changing ordinary latest/begin behavior. |
-| Isolated headers and source rules | Passed on the integrated MSVC Debug tree. Required component test sources are registered explicitly so a missing source cannot silently remove its check. |
+The non-Pi portion contributes 18 XML / 828 tests; Pi contributes 6 XML /
+276 tests. Pi fixtures use the actual selected filesystem, with source rules
+and both consumers executed in every phase. Consumer tests retain their normal
+nested configure/build/test operations. Only `TMPDIR` and the expected-filesystem
+variable differ; source, inherited compiler/runtime environment, compiler/flags,
+test inventory, primary artifacts and installed-file provenance are verified
+before/after. These are runtime filesystem qualifications, not independent
+primary compilations on ext4/Btrfs. Exact E source derivation is recorded below.
 
-The extended Mapped suite passed **81/81** with MSVC Release and WSL GCC Debug,
-including certificate corruption/semantic bounds, v1/v2 metadata, exact frozen
-byte/extent verification, read-only original rebind, private retries, suffix
-seals, damaged/truncated target-only repair, physical retirement/retry,
-processes and both consumers. These remain local provider results.
+The x86 Mac result executes through Rosetta on Apple Silicon, not separate
+Intel hardware. Mac workers use a private process-only 4,096-descriptor Python
+launcher; the SSH default is 256. Diagnostic sampling showed descriptors
+released on reopen. No global OS limit or history/oracle check was changed.
 
-Files passed **67/67** on MSVC Release and WSL GCC Debug, including explicit
-physical pins, temporary images, staged replacement and fork/process checks.
-Catalog passed **53/53** on MSVC Debug/Release and WSL GCC Debug. Journal passed
-**68/68** on MSVC Debug/Release, including bounded certified-suffix checkpoint
-repair with an enforced earlier-frame read fence and stopped-writer orphan
-finalization. Their final filesystem/OS matrix remains separate work.
+The normal build includes isolated public headers. CTest covers source rules,
+source and installed-package consumers, all 16 exported Core conformance cases
+including the 1,000-step independent oracle, and the composed public native
+factory/model/query/history suites. The same suite covers:
 
-The immutable `gyldan-alpha-0.0.0` tag captured unfinished work during a source
-freeze. The later passing fixes and integration changes are not retroactive
-qualification of that tag, and the tag is not moved by this implementation.
+- Real native writer exclusion, independent unit writers, live/fixed views,
+  process exits and POSIX fork inheritance where available.
+- Journal-authoritative catch-up/rebuild, bounded saved-native-position proofs,
+  fixed captures, ancestry preflight and parent-only recovery without unrelated
+  child journals.
+- Certified sealed-prefix restart, damaged/truncated target-only repair,
+  preserved healthy members, interrupted retirement/activation and later writes.
+- Definite staging I/O followed by same-session retries and journal-only replay;
+  confirmed/unknown failure retention, released authority and fresh recovery.
+- Ordinary-heap working-set binding through the same controller and Engine,
+  background seal completion/retry, and a deterministic ready/replay/ready
+  capture race using real mapped publications.
+- Shared-only public error aliases, including compound Files observations and
+  the Catalog replacement refusal, through both public consumers.
 
-The first GCI component snapshot was `83191d6b58dc6eae8e9b3ea443bd97dc0341f30e4ad4a4cef5d578eaad86a7be`,
-report `20261117-145742-kn_hhep9`. Debug and Release passed on `rpi`, `rpi-xfs`,
-`rpi-btrfs`, `macos-arm`, `macos-x86`, `wsl-gcc` and `wsl-clang`. Windows found
-a nested consumer path-length failure and an optimized always-throwing test
-warning; both were fixed afterward. This snapshot predates the later public
-provider and recovery work and is not their qualification. The final matrix
-must cover all eleven canonical platform/filesystem profiles, installed
-consumers and the Linux sanitizer checks from one coherent source snapshot.
+These are functional native and controlled-fault results. They do not establish
+physical power-cut survival for every device/controller.
 
-## Focused results
+## Standalone provider GCI
+
+Files, Catalog, Journal and Mapped passed Debug and Release on **all eleven
+normal profiles**. The independent final audit accepted **88 fresh JUnit files,
+5,918 tests, zero failures, errors or skips**. Each cell is actual Debug / Release
+execution count; it does not imply independent primary compilation on each Pi
+filesystem.
+
+| Profile | Files | Catalog | Journal | Mapped |
+| --- | ---: | ---: | ---: | ---: |
+| `win11-x64-ntfs` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `win11-x64-refs` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `win10-x64-ntfs` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `win10-x64-refs` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `wsl-gcc` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `wsl-clang` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `macos-arm` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `macos-x86` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `rpi-xfs` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `rpi` (ext4 fixtures) | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+| `rpi-btrfs` | 67 / 67 | 53 / 53 | 68 / 68 | 81 / 81 |
+
+Each provider has 22 accepted XML files: Files 1,474 tests, Catalog 1,166,
+Journal 1,496 and Mapped 1,782. The non-Pi portion has 64 XML / 4,304 tests;
+the Pi portion has 24 XML / 1,614 tests. Providers ran sequentially with one
+build/test job per profile. On Pi, primary Debug and Release builds ran once
+on XFS; verified primary artifacts then ran **complete unfiltered CTest on real
+ext4 and Btrfs fixtures**, with fresh XML for every configuration. Source rules
+and both consumers execute in every phase; consumers perform their ordinary
+nested configure/build/test checks. Ext4/Btrfs are explicit runtime filesystem
+qualifications, not additional primary compilations.
+
+The reuse proof checks the immutable source manifest, compiler executable and
+flags, test inventory, primary binaries and generated inputs before/after,
+installed-file provenance and fresh nested consumer execution. Pinned fetched
+public files are matched by exact installed-relative path and actual Git blob,
+not omitted by extension. Only fixture `TMPDIR` and expected filesystem differ
+between Pi environments; actual mounts are verified. Debug retains assertions
+with `-g1`, no-pipe compilation and compiler temporary files/build caches on
+XFS. One compiler/test job runs at a time. The process-only descriptor setting
+is recorded as soft 4096 / hard 524288; no global configuration changed.
+
+Evidence: `~/.gci/runs/providers-non-pi-akd661_k/` and
+`~/.gci/runs/providers-pi-reuse-20261117-233713-_m_b9jvb/`. The independent final
+audit is `build/private.gci/audits/providers-BFDF-final-01/qualification.json`.
+The Pi configuration SHA is
+`708f2142d9a469ac6ebb3e3801ff2609178f82095fd0c5071563ece1e6f63e48`,
+private toolchain SHA
+`2cdcbd014362a63ddc4a1cf04d7d0a88f8c63e1cb69857cf2e52423bf7889958`,
+and sent phase-worker SHA
+`807b3c61e8db8ea2491c9e16a06e77ddd3c8775653dcca5faff1998bfe5819aa`.
+Actual Files tests assert NTFS, ReFS, ext4, XFS and Btrfs expectations. The Mac
+profiles do not assert a filesystem type; x86-64 Mac uses Rosetta. No current
+standalone provider sanitizer result is claimed. These archives do **not**
+qualify the later unrelated workspace logging/dependency changes.
+
+## Source and evidence identity
+
+The provider, Shared D and derived Shared E source capsules each contain
+697 files from the same 18 workspace members:
+Shared, Engine, Core, Base, Bigint, Query, Key Encoding, Store, Radix Map,
+Object Table, B+ Tree, Grow List, Generations, Files, Catalog, Journal, Mapped
+and Testing.
+
+| Evidence | Capture / report | Full manifest SHA-256 |
+| --- | --- | --- |
+| Shared D | `20261117-202145-o1yxyiqe` | `5430156ec23af3e7425fe4255b316b1338cacc9c034cfd91e6bbb281153d04ce` |
+| Shared E (fully audited) | `build/private.gci/capsules/E-7ffc53f1-20261117` | `7ffc53f1f9a3066492e9cdb301e34d27cdfeb4add3616b86b93668e57e291a86` |
+| Standalone provider source | `20261117-192820-i3ens2ni` | `bfdf2b78bf05ebbffd1ba30e2c9b8b59fcc452be6136c0425558627db8f5366a` |
+
+The provider and D full hashes differ in exactly four Shared paths: `storage.h`,
+`tests/consumer/other.cpp`, `tests/engine_recovery_test.cpp` and
+`tests/native_factory_test.cpp`. The changes add public error aliases and
+portable test/consumer qualification. **All 615 entries across the other 17
+members are byte-for-byte and mode-for-mode identical**, including every
+standalone provider/dependency source, CMake file and test. Their canonical
+manifest projection SHA-256 is
+`5eb7fa127b45b33e48cbb4f8709adb0e70de0d1af4f68bf29bf3eac8e1fa3272`.
+Shared E replaces only D's `tests/native_open_test.cpp`; all other 696 entries
+retain D's bytes and modes. Its reviewed test SHA is
+`ba50d0f248d82ed99b189221fd5112e2289c7153f21b1727e88bceb9a4793c9d`.
+The same 615-entry non-Shared projection therefore also matches E.
+This establishes provider-input equivalence; it does not make the complete
+bundle hashes equal. These documentation updates follow capture and do not
+modify any archived source.
+
+Private evidence retained by the controller:
+
+- `~/.gci/runs/20261117-202145-o1yxyiqe/junit-audit/`: audit summary and 18 actual
+  XML files. Private configuration SHA-256:
+  `66ebb7499e7a706591c66c8146fb99c75d72709d30f58143467a7a2a91e61cf9`.
+- `~/.gci/shared-final-D-junit-summary.json`: 10 accepted profiles, 18
+  configurations, 828 tests. This was the earlier non-Pi summary, before
+  subsequent D Pi attempts; it is not final E acceptance.
+- `~/.gci/runs/providers-non-pi-akd661_k/`: per-provider summaries,
+  per-profile logs/results, 64 actual XML files, `qualification.json` and
+  `provider-input-projection.json`.
+- `~/.gci/runs/providers-pi-reuse-20261117-233713-_m_b9jvb/`: 24 actual Pi XML
+  files, per-phase proofs, compiler/artifact/installed-origin hashes and logs.
+- `build/private.gci/audits/providers-BFDF-final-01/qualification.json`: final
+  independent provider audit, 88 XML / 5,918 tests.
+- Final E runs: `~/.gci/runs/shared-E-non-pi-7ffc53f1-01` and
+  `~/.gci/runs/gyldan-shared-E-pi-reuse-20261117-235743-g9qkm8fo`: actual logs,
+  XML and source/compiler/environment/artifact/installed-origin proofs.
+- Final Shared E independent audit: `build/private.gci/audits/shared-E-final-01/qualification.json`: complete,
+  24 XML / 1,104 tests, zero failures/errors/skips.
+
+The source archives, transport payloads, compiler metadata and XML hashes
+remain with those reports. Private login/configuration contents are not stored
+in the repository. No commit, push or tag change was made by these runs.
+
+## Retained initial failures and final Pi qualification
+
+Initial attempts are retained separately, not relabelled as passes. They found
+an explicit Files sibling dependency-root requirement, MSVC 19.33's object
+section limit on the large Journal test, moved-from `std::function` ownership
+assumptions on libc++, and old MSVC Release `/WX` unreachable-code warnings in
+always-throwing fixtures. The fixes supply the sibling root, use `/bigobj`,
+release fixture-owned callbacks explicitly and keep injected exceptions behind
+opaque callbacks. No oracle iterations, fault cases or warning policy were
+removed. The Mac descriptor-limit adjustment is described above.
+
+The first full attempt used `211d36d1a6c4825f6dd8544295730923c632222cb4ceebc69163a1b6769ab9ed`;
+its provider reports are under `providers-non-pi-xybo00e7`. Earlier component
+snapshot `83191d6b58dc6eae8e9b3ea443bd97dc0341f30e4ad4a4cef5d578eaad86a7be`
+(`20261117-145742-kn_hhep9`) and the immutable `gyldan-alpha-0.0.0` tag predate
+the later integration. Their Pi passes do not qualify D, and the tag is not
+moved retroactively.
+
+Overlapping heavy Pi compiler profiles were followed by host/SSH unavailability
+and a power cycle. RAM/swap pressure is suspected; the cause is **unconfirmed**.
+Btrfs device error counters were zero and a 3.83 GiB scrub completed without
+errors. This neither identifies the reset cause nor qualifies database
+power-loss recovery. The kernel reported an experimental 4 KiB-sector /
+16 KiB-page Btrfs warning, which remains an environment caveat.
+
+The first serial full-debug/`-pipe` retry was intentionally aborted before
+tests when the single NativeOpen compiler drove swap use to about 1.64 of
+2 GiB. The host recovered without another reboot. That attempt is incomplete
+and supplies no passing Pi XML.
+
+The lower-memory D attempt passed XFS Debug/Release. After cancelling the
+redundant full-build queue, the verified primary build executed actual full
+ext4 and Btrfs CTest. Ext4 passed; Btrfs Debug executed 46 cases and failed only
+`shared.native_open` (45 passed). Btrfs Release did not run after that failure.
+The failed run is retained under
+`~/.gci/runs/gyldan-shared-pi-reuse-20261117-230924-yr802wne`; it is not a pass.
+
+The assertion compared raw directory vectors even though Files leaves listing
+order unspecified. The interrupted hook can perform sealed physical-control
+recovery, which legitimately replaces the control at the same logical name.
+E changes only that test: exact filename multiplicities are compared without
+ordering, with added/removed diagnostics and stable logical RootIdentity;
+original byte/refusal/rebuilt/payload checks remain. Reversed-enumeration and
+changed-membership/identity regressions run in the same case. Physical/head/
+lineage/action changes are recorded without imposing the other recovery
+family's contract. An isolated D-plus-test MSVC Debug focused run passed 1/1
+in 74.56s and recorded physical retiring-to-ready recovery. Final E then
+passed the complete Btrfs Debug and Release suites with this exact membership
+and logical-identity regression in place; no production fix or skipped case
+was used to obtain that result.
+
+Final E uses one profile/compiler/test job at a time on Pi with live
+kernel/vmstat monitoring. Debug uses `-g1` with assertions retained, no-pipe
+compilation and a pinned inherited private toolchain. Compiler intermediates
+and caches use XFS, off the nearly-full SD filesystem; fixtures still use real
+ext4/XFS/Btrfs. A fresh ordinary E XFS Debug/Release build/test precedes actual
+full filesystem CTest reuse. Process-only FD limits, compiler/environment,
+source and artifact identities are attested. The private Pi configuration SHA
+is `708f2142d9a469ac6ebb3e3801ff2609178f82095fd0c5071563ece1e6f63e48`.
+All E cells were accepted from their own actual tests and complete audit,
+not from D results or compilation progress. The archived D non-Pi audit
+(18 XML / 828 tests) and partial Pi results remain historical evidence only.
+
+## Qualification scope and native limits
+
+Functional matrix qualification is complete for archived Shared E and the
+provider BFDF inputs with their verified identical 17-member projection. It
+does not qualify later workspace logging/dependency changes or prove physical
+device power-cut survival. Connectivity losses, interrupted compilers, failed
+or missing XML and skipped tests remain failed/incomplete attempts. Controlled
+process-exit/fault coverage is separate from device-level acceptance.
+
+Windows durable recursive native directory creation remains explicitly
+unsupported by Files. Shared propagates that named failure. Native tests that
+prepare an existing directory qualify operations inside it, not the complete
+SHR-19 creation guarantee. Passing Windows configurations do not remove this
+capability limitation.
+
+See [API](API.md), [requirements](REQUIREMENTS.md), and
+[implementation decisions](IMPLEMENTATION_DECISIONS.md).
+
+## Historical focused results
+
+The following initial component/local results retain their original scope.
+The complete E matrix and provider results above supersede their former
+matrix-pending wording; no historical result is used to infer an E pass.
+
 
 The following were compiled and run directly in the Shared CMake project with
 Visual Studio 17 2022, MSVC 19.44.35228.0, Windows x86-64, Debug, C++23,
@@ -130,73 +332,14 @@ The Journal owner also reported **48/48 Journal tests passed** with MSVC Debug,
 including its Disk world and both installed consumers. That is dependency
 evidence; it does not replace Shared's own composed recovery and crash tests.
 
-## Reproducing focused checks
+## Reproducing checks
 
-From the workspace root, with CMake on PATH and a matching installed compiler:
-
-```powershell
-cmake -S gyldan-shared -B gyldan-shared/build/local -G "Visual Studio 17 2022" -A x64 -DGYLDAN_SHARED_INSTALL=OFF
-cmake --build gyldan-shared/build/local --config Debug --target shared_discovery_test shared_authority_test shared_outcome_test shared_native_replay_test shared_native_replay_plan_test shared_engine_recovery_test --parallel
-ctest --test-dir gyldan-shared/build/local -C Debug -R 'shared\.(discovery|authority|outcome|native_replay|native_replay_plan|engine_recovery)$' --output-on-failure
-```
-
-The repository's normal Debug, Release and sanitizer presets are the intended
-entrypoints for the complete suite. Standalone header checks, source rules and
-build-tree/installed consumers belong to the normal build. Focused checks
-must not be reported as substitutes for those checks or for GCI.
-
-## Remaining completion evidence
-
-The final matrix must rerun the ordinary Engine/Core model suites through the
-native binding and the composed public factory checks, including
-create/open/reopen, rollback, retained snapshots, ancestry/history,
-schema/reference validation, merges, journal equivalence and read-only
-behavior. The baseline follows current Core:
-ordinary recorded root bootstrap change 1, first caller change 2, no child
-rebootstrap, no additional baseline-version marker.
-
-The focused Engine Recovery suite uses real Journal and Mapped collaborators
-with the unchanged Engine receiver. Complete controller/rebuild qualification
-must retain evidence for native saved-boundary validation,
-fixed input capture and durability-before-apply, dependency refusal before
-mutation, represented-own-attempt verification, correct published-prefix
-retention and publication-return failure handling. Replacement needs durable
-predecessor/activation evidence and sticky unavailable candidates at all
-restart points. Read-only alias selection and complete required-unit capture
-remain explicit integration cases in the final matrix.
-
-SHR-47 and SHR-48 additionally require sealed-prefix restart without rewriting
-valid sealed segments and exact isolated repair of a damaged sealed segment.
-Generations checkpoint and Mapped two-origin certificate/overlay/repair APIs
-are being implemented for these cases. Full-journal replacement is a useful
-baseline but does not satisfy either requirement.
-
-Session tests currently prove the health guard transitions. Composed fault
-tests must additionally prove that commit I/O or an unknown outcome retains
-safe published-plus-pending logical reads after abandoned allocations can be
-reused, releases writable capabilities, permits a fresh session to recover,
-and never revives the old stale session. Unrelated read I/O must preserve
-normal error reporting without staling the session. Unrelated unit replacement
-must not invalidate otherwise usable required-unit captures.
-
-Native multi-process tests must prove independent unit writers, same-unit
-exclusion, shared/exclusive open locks, downgrade gaps, real fork inheritance
-where supported, and retained mapping lifetimes. Native restart/crash-cut tests
-must exercise journal append and both durability barriers, alternating Mapped
-publication heads, candidate activation and exact seal-job replay. In-memory
-fault controls and precreated folders do not establish disk crash durability.
-
-Run the normal suite, header/source checks, installed consumer checks, Debug
-and Release, and Linux sanitizer jobs using GCI in parallel on every configured
-development platform. The local `~/.gci/config.yml` supplies actual hosts and
-compiler versions. Record platform/compiler/configuration and result for each
-job when it has run. At this snapshot no such full Shared GCI matrix result is
-claimed.
-
-Files currently documents unsupported durable recursive native directory
-creation on Windows. Shared must propagate that named failure. Native tests
-that create their directory with test scaffolding validate the operations
-inside it, not the complete SHR-19 directory-creation guarantee.
-
-See [API](API.md), [requirements](REQUIREMENTS.md), and
-[implementation decisions](IMPLEMENTATION_DECISIONS.md).
+Use the normal Debug, Release and Linux sanitizer presets with the private GCI
+configuration and the complete 18-repository collection. The [GCI collection
+instructions](../../gyldan-gci/README.md#a-collection-of-repositories) describe
+`--repo` and `--project`. Source/header checks, both consumers and full Core
+conformance belong to the normal build; a filtered local run is not a substitute.
+Coordinate physical hosts: parallel profiles on independent hosts are useful,
+but the Pi filesystem profiles and provider projects run serially with one
+compiler job. Record exact snapshot, compiler, configuration and fresh XML for
+each run. No GitHub Actions are required or checked.

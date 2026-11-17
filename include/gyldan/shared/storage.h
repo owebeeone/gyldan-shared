@@ -27,7 +27,19 @@ using JournalErrorPhase = engine::JournalPhase;
 using JournalResult = engine::JournalResult;
 using Durability = engine::Durability;
 using JournalFailure = engine::JournalFailure;
-
+using CreationFailed = files::CreationFailed;
+using TemporaryFileFailed = files::TemporaryFileFailed;
+using ReplacementFailed = files::ReplacementFailed;
+using CleanupFailed = files::CleanupFailed;
+using CreationObservation = files::CreationObservation;
+using TemporaryFileObservation = files::TemporaryFileObservation;
+using ReplacementObservation = files::ReplacementObservation;
+using EntryObservation = files::EntryObservation;
+using EntryPresence = files::EntryPresence;
+using EntryDurability = files::EntryDurability;
+using PhysicalFile = files::PhysicalFile;
+using CatalogReplacementRefused = catalog::ReplacementRefused;
+using CatalogLookupState = catalog::LookupState;
 
 class Storage {
 public:
@@ -85,6 +97,10 @@ public:
         check_access();
         if (!services_->logging) { throw StateError(core::StateFault::no_provider); }
         return *services_->logging;
+    }
+    std::shared_ptr<DatabaseLogging> logging_owner() const {
+        static_cast<void>(logging());
+        return services_->logging;
     }
     auto logger(const Handle& handle, std::string_view category) const {
         if (handle.database_uuid().text() != logging().database_identity()) {

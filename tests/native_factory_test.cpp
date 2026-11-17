@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -207,10 +208,11 @@ void publication_tickets_are_per_candidate_and_complete_after_cleanup() {
     auto failed = root.begin();
     failed->put(bytes(key), bytes(std::string("unpublished")));
     bool stopped = false;
-    try { failed->commit([&] {
+    const std::function<void()> stop_publication = [&] {
         require(tickets.size() == 3 && !tickets.back()->done, "failed candidate ticket finished before its hook");
         throw std::runtime_error("stop native publication hook");
-    }); }
+    };
+    try { failed->commit(stop_publication); }
     catch (const std::runtime_error& error) { stopped = std::string_view(error.what()) == "stop native publication hook"; }
     require(stopped && tickets.back()->done, "failed native publication did not finish its own retained ticket");
     const auto latest = root.latest();

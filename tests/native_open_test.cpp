@@ -1,9 +1,11 @@
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <thread>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
+#include <sstream>
 #include <gyldan/shared/native_open.h>
 #include "support/native_read_fence.h"
 
@@ -18,6 +20,66 @@ const auto database_uuid = b::Uuid::parse("00000000-0000-4000-8000-000000002101"
 const auto root_uuid = b::Uuid::parse("00000000-0000-4000-8000-000000002102");
 void require(bool value, const char* message) { if (!value) { throw std::runtime_error(message); } }
 const char* fixture_phase = "starting";
+std::string inventory_difference(const std::vector<f::FileName>& before, const std::vector<f::FileName>& after) {
+    auto added = after;
+    std::vector<f::FileName> removed;
+    for (const auto& name : before) {
+        const auto found = std::ranges::find(added, name);
+        if (found == added.end()) { removed.push_back(name); }
+        else { added.erase(found); }
+    }
+    if (added.empty() && removed.empty()) { return {}; }
+    std::ostringstream result;
+    result << "added=[";
+    for (const auto& name : added) { result << name.native().generic_string() << ';'; }
+    result << "] removed=[";
+    for (const auto& name : removed) { result << name.native().generic_string() << ';'; }
+    result << ']';
+    return result.str();
+}
+void require_inventory(const std::vector<f::FileName>& before, const std::vector<f::FileName>& after,
+                       std::string_view context) {
+    if (const auto difference = inventory_difference(before, after); !difference.empty()) {
+        throw std::runtime_error(std::string(context) + ": " + difference);
+    }
+}
+struct ActivationState {
+    std::vector<f::FileName> names;
+    gyldan::mapped::RootIdentity identity;
+    f::PhysicalFile physical;
+    gyldan::mapped::RootHead head;
+    gyldan::mapped::RootLineage lineage;
+    s::WorkingAction action;
+    s::WorkingNeed need;
+    std::optional<gyldan::mapped::PhysicalRecoveryPhase> physical_recovery;
+};
+std::string activation_difference(const ActivationState& before, const ActivationState& after) {
+    if (const auto names = inventory_difference(before.names, after.names); !names.empty()) { return names; }
+    if (before.identity != after.identity) { return "prepared candidate database/unit/set/file identity changed"; }
+    return {};
+}
+void inventory_and_activation_checks_ignore_only_enumeration_order(const ActivationState& expected) {
+    // Model a provider returning the same entries in reverse order on its
+    // second enumeration. Files deliberately does not promise listing order.
+    auto enumerate = [names = expected.names, count = 0]() mutable {
+        auto result = names;
+        if (count++ != 0) { std::ranges::reverse(result); }
+        return result;
+    };
+    auto before = expected;
+    auto after = expected;
+    before.names = enumerate(); after.names = enumerate();
+    require(activation_difference(before, after).empty(), "directory order changed activation equivalence");
+    require(!before.names.empty(), "activation inventory fixture was empty");
+    auto changed = after; changed.names.pop_back();
+    require(!activation_difference(before, changed).empty(), "removed entry escaped activation validation");
+    changed = after; changed.names.push_back(changed.names.front());
+    require(!activation_difference(before, changed).empty(), "added entry escaped activation validation");
+    changed = after;
+    changed.identity.set = c::WorkingSetId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000002110"));
+    require(changed.identity != before.identity && !activation_difference(before, changed).empty(),
+        "changed working-set identity escaped activation validation");
+}
 struct OpenProbe {
     std::optional<Open::Space> observed;
     bool fail_old_marked = false;
@@ -70,6 +132,18 @@ struct Fixture {
         } catch (...) { /* Preserve the test result. */ }
     }
 };
+
+ActivationState activation_state(Fixture& fixture) {
+    auto inspection = s::UnitCatalog(fixture.folder, c::DatabaseId::from_uuid(database_uuid), f::SystemBoot{}).inspect(
+        c::UnitId::from_uuid(root_uuid));
+    const auto& selected = inspection.selected();
+    const auto candidate = inspection.selection.lookup(selected.identity().file);
+    require(candidate.state == c::LookupState::found && candidate.metadata,
+        "activation candidate physical control was missing");
+    return {fixture.folder.entries(), selected.identity(), candidate.metadata->physical, selected.head(), selected.lineage(),
+        inspection.choice.action, inspection.choice.need, selected.physical_recovery()
+            ? std::optional(selected.physical_recovery()->phase) : std::nullopt};
+}
 template<class Factory> auto router(const Factory& factory) {
     return s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); },
         s::SessionJournalSink{factory.control()});
@@ -194,7 +268,7 @@ void durable_unpublished_tail_catches_up_and_preflight_precedes_repair() {
     auto after = fixture.folder.open(info.name, {f::FileAccess::read_only});
     require(after.read(b::ByteOffset::zero(), after.length()) == before,
         "Journal.prepare repaired a tail before logical preflight refusal");
-    require(fixture.folder.entries() == names, "invalid logical source created replacement files");
+    require_inventory(names, fixture.folder.entries(), "invalid logical source created replacement files");
     auto still_readonly = Open::open(fixture.context(s::Access::read_only));
     auto surviving = still_readonly.engine.open(b::CountingUuidSource{});
     require(surviving->get_handle("main").try_get_store("payload") == core::Value::string("journal tail"),
@@ -260,8 +334,9 @@ void checkpoint_repair_requires_clean_complete_logical_preflight() {
     catch (const s::DatabaseRefused& error) { refused = error.reason() == s::Refusal::journal_invalid; }
     require(refused, "invalid logical source was repaired before refusal");
     auto after = fixture.folder.open(info.name, {f::FileAccess::read_only});
-    require(after.read(b::ByteOffset::zero(), after.length()) == before && fixture.folder.entries() == names,
+    require(after.read(b::ByteOffset::zero(), after.length()) == before,
         "logical checkpoint-repair refusal changed folder contents");
+    require_inventory(names, fixture.folder.entries(), "logical checkpoint-repair refusal changed folder contents");
 }
 void torn_data_with_untrusted_checkpoint_is_not_destructively_repaired() {
     Fixture fixture;
@@ -280,8 +355,9 @@ void torn_data_with_untrusted_checkpoint_is_not_destructively_repaired() {
     try { static_cast<void>(Open::open(fixture.context())); }
     catch (const gyldan::journal::JournalDamaged&) { refused = true; }
     require(refused, "untrusted checkpoint admitted destructive torn-data repair");
-    require(file.read(b::ByteOffset::zero(), file.length()) == before && fixture.folder.entries() == names,
+    require(file.read(b::ByteOffset::zero(), file.length()) == before,
         "torn native source refusal changed its bytes or names");
+    require_inventory(names, fixture.folder.entries(), "torn native source refusal changed its bytes or names");
     auto readonly = Open::open(fixture.context(s::Access::read_only));
     auto published = readonly.engine.open(b::CountingUuidSource{});
     require(published->get_handle("main").try_get_store("payload") == core::Value::string("survives torn source"),
@@ -499,14 +575,30 @@ void catchup_visibility_and_durable_activation_restart() {
     try { static_cast<void>(WatchedOpen::open(watched)); }
     catch (const std::runtime_error& error) { interrupted = std::string_view(error.what()) == "interrupted before activation"; }
     require(interrupted, "rebuild did not reach the injected durable activation boundary");
-    const auto names = fixture.folder.entries();
+    const auto prepared = activation_state(fixture);
     const auto predecessor = s::Discovery(fixture.folder).select().lookup(initial_space.root_identity().file);
     require(predecessor.state == c::LookupState::found,
         "interrupted replacement deleted its validated predecessor before activation");
+    inventory_and_activation_checks_ignore_only_enumeration_order(prepared);
     fixture_phase = "resume durable activation";
     auto resumed = Open::open(fixture.context());
     require(resumed.opened == s::Opened::rebuilt, "durable candidate activation was not resumed");
-    require(fixture.folder.entries() == names, "activation restart created another working set");
+    const auto activated = activation_state(fixture);
+    // old_files_marked is shared by ordinary working-set activation and sealed
+    // physical-control recovery. The latter legitimately replaces a physical
+    // control while preserving its logical identity; record which path ran.
+    std::cout << "activation-restart set=" << prepared.identity.set.uuid().text()
+              << " file=" << prepared.identity.file.uuid().text()
+              << " action=" << static_cast<int>(prepared.action) << "->" << static_cast<int>(activated.action)
+              << " need=" << static_cast<int>(prepared.need) << "->" << static_cast<int>(activated.need)
+              << " physical-phase=" << (prepared.physical_recovery ? static_cast<int>(*prepared.physical_recovery) : -1)
+              << "->" << (activated.physical_recovery ? static_cast<int>(*activated.physical_recovery) : -1)
+              << " physical-changed=" << (prepared.physical != activated.physical)
+              << " head-changed=" << (prepared.head != activated.head)
+              << " lineage-changed=" << (prepared.lineage != activated.lineage) << '\n';
+    if (const auto difference = activation_difference(prepared, activated); !difference.empty()) {
+        throw std::runtime_error("activation restart changed its prepared working set: " + difference);
+    }
     auto replayed = resumed.engine.open(b::CountingUuidSource{}, router(resumed.factory));
     require(replayed->get_handle("main").try_get_store("payload") == core::Value::string("journal tail"),
         "resumed durable candidate lost its final journal facts");

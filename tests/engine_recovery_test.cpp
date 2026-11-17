@@ -1,4 +1,5 @@
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -22,7 +23,10 @@ const auto fixture_root = b::Uuid::parse("00000000-0000-4000-8000-000000000903")
 const auto fixture_invalid = b::Uuid::parse("00000000-0000-4000-8000-000000000999");
 const char* fixture_phase = "starting";
 void require(bool value, const char* message) { if (!value) { throw std::runtime_error(message); } }
-struct NoModelUuids { b::Uuid next() { throw std::runtime_error("recovery drew a model UUID"); } };
+struct NoModelUuids {
+    std::function<b::Uuid()> draw = []() -> b::Uuid { throw std::runtime_error("recovery drew a model UUID"); };
+    b::Uuid next() { return draw(); }
+};
 struct Folder {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
         ("shared-engine-recovery-" + f::SystemUuidSource{}.next().text());
@@ -43,7 +47,13 @@ struct Folder {
         return result;
     }
     ~Folder() {
-        try { for (const auto& name : folder.entries()) { folder.remove(name); } std::filesystem::remove_all(path); }
+        try {
+            const auto absolute = std::filesystem::weakly_canonical(path);
+            if (absolute.parent_path() != std::filesystem::weakly_canonical(std::filesystem::temp_directory_path())
+                || !absolute.filename().string().starts_with("shared-engine-recovery-")) { return; }
+            for (const auto& name : folder.entries()) { folder.remove(name); }
+            std::filesystem::remove_all(absolute);
+        }
         catch (...) { /* Preserve the test result. */ }
     }
 };

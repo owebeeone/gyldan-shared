@@ -1,12 +1,15 @@
 # Shared API
 
-Implementation snapshot: 17 November 2026. Shared is a C++23 CMake interface
+Implementation snapshot: 18 November 2026. Shared is a C++23 CMake interface
 library with target `gyldan::shared`; its headers live under `gyldan/shared/`.
 The public database factory, native working-set controller, journal adapters
-and Engine recovery receiver are implemented. Sealed-prefix restart and exact
-single-segment repair are still being integrated with their provider APIs;
-this document does not declare the complete Shared provider finished.
-See [validation](Validation.md) for the evidence and remaining gates.
+and Engine recovery receiver are implemented, including certified sealed-prefix
+restart and exact single-segment repair through the public provider APIs.
+The archived E functional matrix is fully audited: 13 profiles, 24 fresh
+JUnit reports, 1,104 tests, zero failures/errors/skips. E is D plus only the
+reviewed native-open test correction (`ba50d0f2…`); later workspace logging
+changes are not qualified by this matrix. See [validation](Validation.md) for
+exact source hashes, provider equivalence and native capability limits.
 
 ## Public database entrypoints
 
@@ -25,8 +28,11 @@ factory keeps database-open authority alive through extracted Core values
 as well as through the Shared wrapper.
 
 The exported Core conformance suite and public model/query/history tests run
-over this native assembly. Their current local results do not establish the
-remaining restart, crash-cut or all-platform qualification.
+over this native assembly. The archived E suite passed eleven normal
+Debug/Release profiles, including actual Pi ext4/XFS/Btrfs tests, and two WSL
+sanitizer profiles. Pi primary compilation occurred on XFS; verified artifacts
+ran complete CTest on each fixture filesystem. Functional qualification and
+device-level power-loss acceptance remain distinct; see the validation report.
 
 ## Vocabulary and location
 
@@ -40,7 +46,7 @@ Mapped SegmentFiles collaborators.
 `types.h` exposes Catalog's `DatabaseId`, `DatabaseStem`, `DatabaseInfo`,
 `UnitId`, `FileId` and `WorkingSetId`, Journal's opaque `JournalPosition`,
 Core's `TransactionOutcome`, `TransactionStatus` and `ChangeNumber`, Files'
-`FolderPath` and `IoError`, and Base's byte quantities. These are aliases, not replacement
+`FolderPath`, `FileName` and I/O details, and Base's byte quantities. These are aliases, not replacement
 wire formats or alternate identity domains.
 
 `Access` distinguishes `read_write` and `read_only`. `Options::segment_size`
@@ -98,12 +104,44 @@ readiness bit.
 
 `DatabaseRefused` carries a `Refusal` accessible through `reason()` or
 `refusal()`, plus optional `unit()`, `file()` and opaque Journal `position()`
-context. Original Files I/O failures keep their `IoError` details.
+context. Original Files failures retain their provider identity and details.
 
 First-use mapped content/admission failures remain available as
 `WorkingCopyError` and `WorkingCopyFault` in Shared's namespace. These aliases
 preserve Mapped's named reason and segment context; body checksum damage stays
 distinct from the original Files `IoError` raised by a failed attachment.
+
+### Public failure names
+
+`storage.h` reexports Core's `KeyError`, `ValueError`, `StateError`, their
+`KeyFault`/`ValueFault`/`StateFault` reasons, `WriterBusy` and
+`CommitOutcomeUnknown`. Journal failures are available as `JournalError`,
+`JournalResult`, `Durability` and `JournalFailure`. `JournalErrorPhase` is the
+phase returned by that error; the separate adapter diagnostic `JournalPhase`
+retains its `preparing`, `staging`, `committing`, `rolling_back` and
+`recovery_sync` vocabulary.
+
+Files namespace operations can report more than a single `IoError`:
+
+| Shared error alias | Preserved observation |
+| --- | --- |
+| `CreationFailed` | `CreationObservation`: attempted subject/identity and temporary/final entries. |
+| `TemporaryFileFailed` | `TemporaryFileObservation`: attempted subject/identity and temporary entry. |
+| `ReplacementFailed` | `ReplacementObservation`: expected and attempted identity, temporary/final entries. |
+| `CleanupFailed` | Subject and `EntryObservation`, alongside the primary and cleanup failures. |
+
+These are the original Files classes. `primary()` preserves the original
+exception, `cleanup_failures()` exposes `IoFailure` values, and
+`observation()` retains the namespace outcome. They are not subclasses of
+`IoError`; catching only `IoError` does not catch a compound creation or cleanup
+failure. `EntryObservation`, `EntryPresence`, `EntryDurability`, `PhysicalFile`,
+`IoSubject`, `SubjectKind`, `SystemResource` and `IoFault` are also named in
+Shared, so callers can inspect those payloads without naming Files.
+
+Catalog replacement refusal is exposed as `CatalogReplacementRefused`, with
+its original `CatalogLookupState` reason. No wrapper discards the original
+reason, cause or physical-identity evidence. Source and installed public
+consumers compile and inspect this vocabulary using Shared names.
 
 ## Authority and lifetime
 
@@ -147,7 +185,10 @@ encoding version is written through its public numeric boundary.
 
 `NativeUnitStorage<MappedTraits, Process>` binds the unchanged Engine
 `UnitStorage` to `GenerationStore<SegmentFiles<...>, ...>`. `latest()` captures
-a published view. `begin()` obtains a transaction-scoped unit lease;
+a published view and retries if the publication changes across capture. This
+also detects a complete unavailable/replay/ready interval that fits between
+readiness checks, preventing an intermediate replay root from escaping.
+`begin()` obtains a transaction-scoped unit lease;
 `begin_with(Lease)` consumes an already acquired matching writer lease.
 
 Its writer provides Engine's indexed-storage operations (`get`, `put`,
@@ -512,8 +553,11 @@ The ordinary-heap test binding exercises Engine storage, seals and private
 replacement without OS mappings. Required sealed-prefix restart and exact
 individual-segment repair use additional checkpoint/overlay/certificate APIs
 owned by Generations and Mapped; whole-journal replacement alone does not
-satisfy them. Component and local integration tests do not establish complete
-multi-process, crash-cut or final all-platform qualification.
+satisfy them. The fully audited E GCI suite covers the composed native
+protocols on all configured normal and sanitizer profiles, including the
+actual Pi filesystems. Functional process/crash tests do not prove every
+device's physical power-loss behavior; Windows durable recursive directory
+creation remains explicitly unsupported by Files.
 
 Certified restart uses `NativeReplaySeeds` to begin at the newest seal's saved
 checkpoint and native boundary. Seeded sources validate only required suffix

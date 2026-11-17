@@ -1,8 +1,9 @@
 # Shared implementation decisions and integration contract
 
-17 November 2026. This records the authorized Shared implementation and its
-coordination with the Engine/Memory and Mapped owners. It is not a claim that
-the complete database or native durability qualification has passed.
+18 November 2026. This records the authorized Shared implementation and its
+coordination with the Engine/Memory and Mapped owners. The archived E functional
+matrix is fully audited; this does not claim physical power-cut acceptance for
+every device or qualification of later workspace logging changes.
 
 ## Ownership and model reuse
 
@@ -72,9 +73,11 @@ identity draws or provider effects, following the later accepted Core policy.
 A normal writer takes one unit lease, runs catch-up under that proof, then
 begins its own private writer. Recovery borrows the same proof across internal
 publications. A separate, unexposed Engine owner avoids re-entering the calling
-Engine's metadata mutex. Journal failure retires the shared database-open lease
-only after private unit writers have been released. Retained read ownership
-does not retain writer authority.
+Engine's metadata mutex. When a commit failure stales the session, retirement
+releases the shared database-open lease only after private unit writers have
+been released. Known-uncommitted staging I/O follows the per-unit recovery rule
+below and does not retire the whole session. Retained read ownership does not
+retain writer authority.
 
 ## Publication and replacement
 
@@ -106,8 +109,9 @@ Capture a fixed committed input boundary and make the input durable before
 applying any recovered change. Verify the prior boundary and represented own
 attempt before mutation. Catch-up skips only that verified represented
 transaction. Required ancestor versions must exist. Replay uses recorded
-identities, bases and decisions, draws no replacement model UUIDs and writes
-no new journal records.
+identities, bases and decisions, draws no replacement model UUIDs and creates
+no new model/logical records. Journal-owned preparation may append the native
+abort frames described below.
 
 Logical input and required ancestry are preflighted before any tail repair that
 could modify a journal. The source plan keeps one pending owning transaction
@@ -163,12 +167,12 @@ the additional filesystem guard failed. It does not change transaction outcome
 evidence. Worker teardown checks process identity before mutexes or joins;
 forked children cannot join inherited threads or release the parent's authority.
 
-## Required sealed-prefix provider work
+## Certified sealed-prefix restart and repair
 
-SHR-47 and SHR-48 remain first-build requirements. The original seal interface
-contains extent, generation and checksum, but no trusted snapshot checkpoint or
-frozen-prefix replay/adoption capability. Complete replay is a safe integration
-baseline and is not evidence that either requirement is complete.
+SHR-47 and SHR-48 remain first-build requirements. The original extent/generation/
+checksum seal interface was insufficient by itself. The implemented path uses
+trusted snapshot checkpoints and frozen-prefix replay/adoption; complete replay
+alone is not a substitute for either requirement.
 
 The coordinated provider interfaces now carry explicit durable pre-boundary
 checkpoints, private writable replay overlays preserving logical segment/offset
@@ -197,7 +201,18 @@ abort frames only for recovered unfinished assemblies, preserving acknowledged
 commits and intervening writers; it creates no model change or extra normal
 commit barrier. The following two commits must remain fully replayable.
 
-## Validation and current native limit
+## Public failure vocabulary
+
+Shared reexports the provider error classes without changing their behavior.
+The public namespace includes Core reasons, Journal phase/durability/results,
+and Files' compound creation, temporary-file, replacement and cleanup errors
+with their complete observation/physical-identity payload types. Catalog's
+replacement refusal and lookup reason have domain-prefixed Shared names.
+The public source and installed consumers exercise these aliases. A compound
+failure must not be flattened into `IoError` and lose cleanup or namespace
+evidence. See [API](API.md#public-failure-names).
+
+## Validation and current native limits
 
 Run Shared's ordinary Core/model suites, public provider integration, independent
 memory-folder recovery/crash cases, native multi-process cases, source/header
@@ -219,17 +234,51 @@ changes. Applications must likewise budget descriptors for loaded segments and
 retained views. Sharing more read backing between publications is a future
 resource optimization, not a reason to weaken history or the 1,000-step test.
 
-The first GCI component snapshot (`83191d6b58dc`) passed Debug and Release on
-both macOS architectures, both WSL compilers, and all three Pi filesystem
-profiles. Windows found a nested consumer path-length limit and an optimized
-always-throwing fault-test warning; both were corrected for the next snapshot.
-That run does not qualify the later full provider. The exported Core suite has
-separately passed all 16 cases on the actual native Shared binding with MSVC
-Debug, including the 1,000-step oracle with fresh Engine owners on reopen.
-Final all-platform, recovery and crash evidence is still required. The Pi
-subsequently recovered from overlapping heavy compiler loads without a reboot;
-final heavy filesystem profiles on that host must be serialized and coordinated
-with other agents' GCI runs.
+The final archived Shared E source passed eleven normal profiles in Debug
+and Release and both WSL sanitizer profiles: **24 audited fresh JUnit reports,
+1,104 tests, zero failures/errors/skips**. Standalone providers passed **88
+reports / 5,918 tests**. E manifest is
+`7ffc53f1f9a3066492e9cdb301e34d27cdfeb4add3616b86b93668e57e291a86`;
+it derives from D by replacing only `tests/native_open_test.cpp`, SHA
+`ba50d0f248d82ed99b189221fd5112e2289c7153f21b1727e88bceb9a4793c9d`.
+The 615 entries in all 17 non-Shared members remain byte/mode-identical to
+the provider BFDF capsule. Later workspace logging/dependency changes are
+**not qualified by these results**. Full hashes and audit paths are in
+[validation](Validation.md).
+
+The initial attempts exposed portable fault-fixture assumptions, an explicit
+Files sibling dependency-root requirement and old MSVC's test-object section
+limit. Opaque callbacks, `/bigobj` and the sibling-root default preserve the
+checks. D's Btrfs Debug run executed 46 cases and failed only the native-open
+test's comparison of unsorted directory vectors; Release did not run afterward.
+Files leaves enumeration order unspecified, and interrupted physical recovery
+can replace a control at the same logical filename. E compares exact filename
+multiplicities independent of order, retains full logical RootIdentity and the
+original byte/refusal/rebuilt/payload checks, and tests reversed enumeration
+plus changed membership/identity. Physical/head/lineage transitions are
+diagnostic and follow the actual recovery family. No production behavior,
+oracle iterations or fault cases were removed to obtain the passing E matrix.
+
+The earlier overlapping Pi compiler runs were followed by SSH unavailability
+and a power cycle; memory/swap pressure is suspected, but the cause is
+unconfirmed. Btrfs device error counters were zero and a 3.83 GiB scrub reported
+no errors. Neither observation establishes the reset's cause or database
+power-loss durability. The kernel's experimental 4 KiB-sector/16 KiB-page
+Btrfs warning remains an environment caveat. A serial full-debug/`-pipe`
+attempt was intentionally aborted before tests at about 1.64 of 2 GiB swap;
+the host recovered without another reboot. Preserve incomplete/failed attempts
+as such, rather than relabelling them as successful qualifications.
+
+Final Pi qualification compiled primary Debug/Release artifacts once on XFS,
+then executed the complete unfiltered suite on actual ext4 and Btrfs fixtures
+with fresh XML and normal source/consumer checks. Reuse validates source,
+compiler/flags, primary artifacts, installed-file origins and inherited
+environment before/after; only runtime fixture selection changes. Ext4/Btrfs
+are runtime qualifications, not independent primary builds. One profile/job,
+`-g1` Debug with assertions, no-pipe compilation and XFS compiler intermediates
+avoid the earlier memory pressure. Actual process-only descriptor limits were
+soft 4096 / hard 524288 on Pi, with no global setting change; Mac workers also
+use a private 4096 launcher. No GitHub Actions were run or checked.
 
 See [requirements](REQUIREMENTS.md), [design](DESIGN.md),
 [Core bootstrap contract](../../gyldan-core/dev-docs/REQUIREMENTS.md),
