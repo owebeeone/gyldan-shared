@@ -556,8 +556,10 @@ owned by Generations and Mapped; whole-journal replacement alone does not
 satisfy them. The fully audited E GCI suite covers the composed native
 protocols on all configured normal and sanitizer profiles, including the
 actual Pi filesystems. Functional process/crash tests do not prove every
-device's physical power-loss behavior; Windows durable recursive directory
-creation remains explicitly unsupported by Files.
+device's physical power-loss behavior. Those archived inputs predate Files'
+qualified local NTFS directory-creation route. Fresh Shared/Python creation is
+now tested separately; ReFS and remote/unqualified routes remain unsupported.
+See [fresh-creation validation](../../gyldan-shared-py/dev-docs/WINDOWS_CREATION_VALIDATION.md).
 
 Certified restart uses `NativeReplaySeeds` to begin at the newest seal's saved
 checkpoint and native boundary. Seeded sources validate only required suffix

@@ -219,10 +219,13 @@ memory-folder recovery/crash cases, native multi-process cases, source/header
 checks and installed consumers through GCI on all configured development
 platforms. Do not run or check GitHub Actions.
 
-Files currently documents unsupported durable recursive directory creation on
-Windows. Shared must preserve that named failure; a test using a precreated
-folder does not claim SHR-19's complete native creation guarantee. This limit
-must remain explicit until the Files owner supplies the required behavior.
+Files now supplies a strict directory barrier on qualified local Windows NTFS.
+ReFS and unqualified Windows routes retain the named unsupported failure.
+Shared preserves these capabilities without OS-specific model behavior. A
+test using a precreated folder does not claim SHR-19's complete native creation
+guarantee; the new public fresh-creation test starts with missing ancestors.
+See [Windows creation evidence](../../gyldan-shared-py/dev-docs/WINDOWS_CREATION_VALIDATION.md)
+and the [Files rationale](../../gyldan-files/dev-docs/WINDOWS_DIRECTORY_DURABILITY.md).
 
 The Mac SSH environment starts with an open-file soft limit of 256. The long
 native history test can exceed it: Engine retains published storage views in

@@ -251,11 +251,13 @@ device power-cut survival. Connectivity losses, interrupted compilers, failed
 or missing XML and skipped tests remain failed/incomplete attempts. Controlled
 process-exit/fault coverage is separate from device-level acceptance.
 
-Windows durable recursive native directory creation remains explicitly
-unsupported by Files. Shared propagates that named failure. Native tests that
-prepare an existing directory qualify operations inside it, not the complete
-SHR-19 creation guarantee. Passing Windows configurations do not remove this
-capability limitation.
+The archived inputs above predate Files' qualified local NTFS directory barrier.
+Their precreated native fixtures qualify operations inside existing directories,
+not SHR-19 fresh creation. New, separately scoped
+[Windows fresh-creation evidence](../../gyldan-shared-py/dev-docs/WINDOWS_CREATION_VALIDATION.md)
+covers the production path on local NTFS; ReFS and unqualified Windows routes
+still propagate the named unsupported failure. The new evidence does not
+retroactively extend the archived results or certify physical power-cut survival.
 
 See [API](API.md), [requirements](REQUIREMENTS.md), and
 [implementation decisions](IMPLEMENTATION_DECISIONS.md).

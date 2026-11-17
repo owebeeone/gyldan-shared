@@ -19,9 +19,12 @@ auto value = reader.storage->get_handle("main").try_get_store("message");
 ```
 
 Creation makes `.gyldan` beneath the supplied path and requires Files' durable
-recursive-directory capability. Windows currently returns an explicit unsupported
-directory-barrier error; native tests with an existing directory do not claim
-that complete creation guarantee. Opening and listing create no directories.
+recursive-directory capability. Files now supports this path on local Windows
+NTFS with ordinary directory write permissions. ReFS and unqualified Windows
+routes retain an explicit unsupported directory-barrier error. Fresh creation
+and reopen evidence is recorded in
+[Windows creation validation](../gyldan-shared-py/dev-docs/WINDOWS_CREATION_VALIDATION.md).
+Opening and listing create no directories.
 
 `OpenedDatabase` owns the Core facade and reports its logical database identity
 and open disposition. `storage->opened()` reports units admitted so far.
@@ -108,8 +111,8 @@ executed complete CTest on real ext4/Btrfs fixtures with fresh XML, source rules
 and consumer checks. Those filesystem runs are not separate primary builds.
 One job, Debug `-g1` with assertions, no-pipe compilation, XFS compiler temps
 and process-only FD 4096 settings kept resource usage bounded. Rosetta is not
-separate Intel hardware. Windows' durable-directory limitation above remains,
-and controlled fault/process tests do not prove every device's power-cut
+separate Intel hardware. Those archived Windows results predate the local NTFS
+creation fix described above, and controlled fault/process tests do not prove every device's power-cut
 behavior. Exact hashes, audit paths and environment limits are in
 [validation](dev-docs/Validation.md). No GitHub Actions were run or checked.
 
