@@ -134,7 +134,7 @@ void staging_failure_releases_old_authority_and_resumes_same_router() {
     s::JournalRouter router([&](core::Uuid) { return binding; }, s::SessionJournalSink{control}, s::NoWatch{},
                             j::WriterOptions{b::ByteCount::bytes(1)});
     auto attempt = router.begin(fixture_unit, first_attempt);
-    fixture.folder.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(1), b::ByteCount::bytes(3),
+    fixture.folder.open(fixture.filename).faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(1), b::ByteCount::bytes(3),
                                            std::make_error_code(std::errc::io_error));
     bool failed = false;
     try { attempt.add(core::Records::root(fixture_unit, "main")); }
@@ -144,6 +144,19 @@ void staging_failure_releases_old_authority_and_resumes_same_router() {
     lease.release();
     auto next_lease = fixture.lease();
     binding = fixture.binding(next_lease);
+    auto repairing_file = fixture.folder.open(fixture.filename);
+    repairing_file.faults().fail_on(f::IoFault::sync_file, f::FailureOrdinal::at(1), std::make_error_code(std::errc::io_error));
+    bool repair_failed = false;
+    try { router.recover_after_staging_failure(fixture_unit, first_attempt); }
+    catch (const e::JournalError& error) {
+        require(error.phase() == e::JournalPhase::staging && error.result().durability == e::Durability::refused,
+                "staging repair failure lost its precommit phase");
+        try { std::rethrow_exception(error.result().cause); }
+        catch (const f::IoError& native) { repair_failed = native.fault() == f::IoFault::sync_file; }
+    }
+    require(repair_failed && control->phase() == s::SessionPhase::healthy,
+            "failed staging repair discarded its exact cause or stopped the opened session");
+    repairing_file.heal();
     router.recover_after_staging_failure(fixture_unit, first_attempt);
     auto next = router.begin(fixture_unit, next_attempt);
     next.add(core::Records::root(fixture_unit, "main"));

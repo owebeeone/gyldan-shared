@@ -41,9 +41,17 @@ class SealExecutor {
         Task(UnitId owner, Space retained, std::shared_ptr<State> worker, std::shared_ptr<Diagnostics> errors)
             : unit(owner), space(std::move(retained)), state(std::move(worker)), diagnostics(std::move(errors)) {}
         void finished() noexcept override {
-            complete.store(true, std::memory_order_release);
             try {
-                if (const auto worker = state.lock(); worker && worker->same_process()) { worker->wake.notify_one(); }
+                if (const auto worker = state.lock(); worker && worker->same_process()) {
+                    {
+                        // The predicate and the transition to waiting share
+                        // this mutex. An atomic flag alone can lose a notify
+                        // between the worker's last check and its wait.
+                        std::lock_guard held(worker->mutex);
+                        complete.store(true, std::memory_order_release);
+                    }
+                    worker->wake.notify_one();
+                }
             } catch (...) { /* Never acquire inherited mutexes to signal work. */ }
         }
     };
@@ -114,6 +122,7 @@ class SealExecutor {
                         held.unlock();
                         const auto done = run(*task);
                         held.lock();
+                        if (stop) { return; }
                         if (done) { item = tasks.erase(item); }
                         else { retry = true; ++item; }
                     }

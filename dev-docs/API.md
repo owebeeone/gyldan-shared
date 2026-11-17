@@ -100,6 +100,11 @@ readiness bit.
 `refusal()`, plus optional `unit()`, `file()` and opaque Journal `position()`
 context. Original Files I/O failures keep their `IoError` details.
 
+First-use mapped content/admission failures remain available as
+`WorkingCopyError` and `WorkingCopyFault` in Shared's namespace. These aliases
+preserve Mapped's named reason and segment context; body checksum damage stays
+distinct from the original Files `IoError` raised by a failed attachment.
+
 ## Authority and lifetime
 
 `Authority<Folder, Process>` uses Catalog-generated names and Files locks.
@@ -208,8 +213,10 @@ staging I/O: other units remain usable, ending the failed transaction reports
 its sticky error, and the next begin repairs only the proven uncommitted tail
 and replaces the stopped native Journal writer before drawing a new attempt
 identity. It does not globally stale or retire writing. This additional
-Journal/Engine capability is being integrated and needs its own qualification;
-ordinary stopped Journal writers are never reused.
+Journal/Engine capability passes the actual native partial-append regression on
+MSVC and WSL. Recovered unfinished native assemblies are finalized before the
+next Core attempt identity; two subsequent commits and journal-only full replay
+remain valid. Ordinary stopped Journal writers are never reused.
 
 `JournalRouter<Lookup, FailureSink, Observer>` obtains a fresh adapter for
 each Engine attempt. Lookup returns a `JournalBinding` owning the selected
@@ -318,11 +325,42 @@ plan.for_each([](const NativeChangeRecords& change, const JournalPosition& end) 
 using Catalog's observed physical/common identity and required ancestry at the
 opened location. `dependencies(header)` delegates to the chosen Engine
 receiver's instance `required_dependencies`; it does not duplicate model rules.
-Seeds are the root and explicitly requested units. Required parents and actual
+Without a checkpoint seed, full inputs are the root and explicitly requested units. Required parents and actual
 numbered external dependencies add sources. A committed Child record grants
 adoption authority but, by itself, never causes its child journal to be read.
 This preserves parent-only reconstruction when an unrelated child journal is
 missing or damaged. A child zero state is proved by its parent's creation.
+
+An admitted checkpoint can supply an optional final `NativeReplaySeeds`
+constructor argument. Its `units` contain `NativeReplaySeed{owner, before,
+base, initial_root = false}`: the exact opaque native publication boundary and
+the checkpoint model's complete Core version. Each selected seed opens its
+reader directly at that boundary and initializes only its own change counter;
+required external ancestry is still proved from its required journals. The
+caller must first validate the physical/root identity, certificate, checkpoint
+publication and durable Journal boundary. The plan does not turn arbitrary
+caller metadata into that authority. It reads no earlier record frames to
+rediscover the seed; Journal performs its bounded position/preceding-attempt
+proof. Full selected suffixes retain their captured EOF and ordinary damaged
+or torn-tail classification.
+
+`initial_root = true` represents an independently admitted deterministic
+genesis checkpoint whose restored Engine view is empty. It is valid only for
+the root, a root-only zero-change version and an initial native boundary with
+no preceding attempt. It allows the first Root record to create the logical
+unit. An existing zero-change root keeps the default `false`; generation
+numbers alone must not decide this distinction.
+
+The optional `adopted(unit)` callback lazily returns an owning, committed
+Engine `UnitDefinition` from that same admitted checkpoint model. Only needed
+child definitions are requested. This authority can prove a pre-cut child
+zero state without its journal, or a needed source's birth without scanning
+the selected owner's earlier journal. It never fabricates the native Child
+creation attempt or its prior bytes. `checkpoint_definition(unit)` exposes
+this distinct proof; `child_proof(unit)` remains evidence from an actual
+streamed Child record. Unrelated checkpoint-adopted children are neither
+enumerated nor opened. The existing unseeded constructors retain their
+ordinary source-discovery and birth-proof policy.
 
 `validate()` checks each required fixed input, committed birth authority,
 structural plans, per-unit progression, duplicate attempts and causal
@@ -334,7 +372,9 @@ mode, captured birth view, creation attempt and prior position. `known_file`,
 `database` expose typed source evidence.
 
 `cut(unit)` distinguishes `full_tail` from `required_prefix`. The root and
-explicitly requested units validate their full captured tail. A dependency-only
+explicitly requested units validate their full captured tail. With checkpoint
+seeds, selected owners validate their full captured suffix, while an unseeded
+parent needed only for recorded ancestry can remain a historical prefix. A dependency-only
 unit is read only through its maximum required change and any required parent
 birth events. `prefix(unit)` exposes the exact `NativeReplayPrefix`: native
 prior publication, own transaction UUID, native end position and reached local
@@ -474,3 +514,27 @@ individual-segment repair use additional checkpoint/overlay/certificate APIs
 owned by Generations and Mapped; whole-journal replacement alone does not
 satisfy them. Component and local integration tests do not establish complete
 multi-process, crash-cut or final all-platform qualification.
+
+Certified restart uses `NativeReplaySeeds` to begin at the newest seal's saved
+checkpoint and native boundary. Seeded sources validate only required suffix
+records; parent-owned `UnitMetadata::child_definition` supplies lazy pre-cut
+child birth authority. A child with no own journalled change is initialized
+from that exact definition, with no fabricated own attempt or root identity.
+Dependency-only inputs remain bounded historical prefixes.
+
+If native checkpoint slots need repair on this path, Journal's
+`recovery_input_from(position, previous, visitor)` supplies the opaque clean
+suffix proof after independent certificate admission. Shared does not fall
+back to a whole-prefix scan just to reconstruct those slots. Required protected
+suffix damage refuses before replay.
+
+Mapped's `FrozenReplay` keeps frozen bodies read-only, verifies regenerated
+bytes and used extents at their original boundary, and privately constructs
+the suffix. Its repair path reconstructs only damaged certified members from
+their allocation-opening checkpoints. Shared holds unit writer, maintenance,
+seal-job and exclusive database-open authority; it makes the affected old gate
+unavailable before model replay, installs verified suffix files and replaces
+the physical control last. The final provider graph pins the actual staged
+destination before visibility. Logical root/set/incarnation stay unchanged;
+full journal-only rebuild uses the separate logical-successor protocol. See
+[Mapped's sealed replay contract](../../gyldan-mapped/dev-docs/SEALED_REPLAY.md).

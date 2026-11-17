@@ -202,6 +202,7 @@ void confirmed_commit_failure_retires_writing_and_keeps_retained_reads() {
 }
 void definite_native_staging_failure_rolls_back_locally_and_retries_same_session() {
     Fixture fixture;
+    {
     StagingTraits::folders folders;
     fixture_phase = "public staging-fault native open";
     auto opened = s::Database<StagingTraits>::open(folders, f::FolderPath::from_native(fixture.place.path));
@@ -209,10 +210,14 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
     auto child = root.children().front();
     root.start_transaction();
     const auto newborn = root.create_instance(fixture.kind, "");
+    // Emit one complete records chunk first. The next append fails partway,
+    // so recovery must finalize a real abandoned assembly, not just cut three
+    // bytes that never formed a frame.
+    root.set(fixture.item, "payload", core::Key::none(), core::Value::string(std::string(80U << 10, 'x')));
     StagingOperations::fail_append = true;
     bool exact = false;
     fixture_phase = "actual partial native record append";
-    try { root.set(fixture.item, "payload", core::Key::none(), core::Value::string(std::string(80U << 10, 'x'))); }
+    try { root.set(fixture.item, "payload", core::Key::none(), core::Value::string(std::string(80U << 10, 'y'))); }
     catch (const e::JournalError& error) {
         require(error.phase() == e::JournalPhase::staging && error.result().failure == e::JournalFailure::io
             && error.result().durability == e::Durability::refused, "staging append lost its definite noncommit phase");
@@ -249,6 +254,21 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
         && opened.storage->get_handle("main").get(fixture.item, "payload") == core::Value::string("same session retry")
         && child.get(fixture.item, "payload") == core::Value::string("child remains healthy"),
         "retry required a new session or damaged an independent child transaction");
+    root.start_transaction();
+    root.set(fixture.item, "payload", core::Key::none(), core::Value::string("second later commit"));
+    root.commit();
+    }
+    fixture_phase = "journal-only full replay after two post-staging commits";
+    const auto selected = s::Discovery(fixture.folder).select(
+        s::DatabaseSelector::by_id(c::DatabaseId::from_uuid(fixture.database)));
+    for (const auto& file : selected.database().files()) {
+        if (file.header.role == c::FileRole::unit_root || file.header.role == c::FileRole::unit_segment) {
+            fixture.folder.remove(file.name);
+        }
+    }
+    auto replayed = s::open(fixture.place.path);
+    require(replayed.storage->get_handle("main").get(fixture.item, "payload") == core::Value::string("second later commit"),
+            "full replay disagreed with opaque native positions after abandoned staging chunks");
 }
 } // namespace
 

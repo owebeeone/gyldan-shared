@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <gyldan/engine/database.h>
 #include <gyldan/shared/native_factory.h>
 #include <gyldan/shared/native_open.h>
@@ -21,6 +22,12 @@ template<DatabaseTraits Traits> struct Sources {
 };
 
 namespace database_detail {
+template<class Traits, class = void> struct WorkingBindingSelection {
+    using type = NativeWorkingSetBinding<typename Traits::mapped_traits>;
+};
+template<class Traits> struct WorkingBindingSelection<Traits, std::void_t<typename Traits::working_set_binding>> {
+    using type = typename Traits::working_set_binding;
+};
 template<class Lease> class OpenAuthority {
     std::mutex mutex_;
     std::optional<Lease> lease_;
@@ -42,9 +49,11 @@ public:
     using Uuids = typename Traits::uuid_source;
     using Observer = typename Traits::watch;
     using Space = typename Traits::space;
-    using Factory = NativeFactory<typename Traits::mapped_traits, Process, Observer>;
+    using WorkingBinding = typename database_detail::WorkingBindingSelection<Traits>::type;
+    static_assert(std::same_as<Space, typename WorkingBinding::Space>, "Shared traits and working-set binding must select the same space");
+    using Factory = NativeFactory<typename Traits::mapped_traits, Process, Observer, WorkingBinding>;
     using Engine = engine::BasicDatabase<Factory>;
-    using Controller = NativeOpen<typename Traits::mapped_traits, Process, Observer>;
+    using Controller = NativeOpen<typename Traits::mapped_traits, Process, Observer, WorkingBinding>;
     using Control = SessionControl<Process>;
     using AuthorityType = Authority<Folder, Process>;
     using OpenAuthority = database_detail::OpenAuthority<typename AuthorityType::Lease>;

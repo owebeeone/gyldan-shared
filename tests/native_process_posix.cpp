@@ -26,6 +26,10 @@ int shared_native_process_fork(const std::filesystem::path& at) {
             try { root->rollback(); }
             catch (const core::StateError& error) { rollback_refused = error.reason() == core::StateFault::forked_session; }
             if (!rollback_refused) { status = 11; }
+            bool conversion_refused = false;
+            try { static_cast<void>(std::move(*opened->storage).into_core()); }
+            catch (const s::StateError& error) { conversion_refused = error.reason() == s::StateFault::forked_session; }
+            if (!conversion_refused) { status = 14; }
             // Exercise inherited destruction before trying a new child-owned
             // public session. It must not abort/unlock the parent's attempt.
             root.reset(); opened.reset();

@@ -170,12 +170,32 @@ contains extent, generation and checksum, but no trusted snapshot checkpoint or
 frozen-prefix replay/adoption capability. Complete replay is a safe integration
 baseline and is not evidence that either requirement is complete.
 
-The Mapped/Generations owner is implementing explicit durable pre-boundary
-checkpoints, private writable replay overlays that preserve exact logical
-segment/offset identities, verification against retained sealed bytes, and
-typed single-segment repair/installation. Shared must not infer these facts
-from capacity, read private headers, placement-construct into read-only retained
-segments, or silently mark this work deferred.
+The coordinated provider interfaces now carry explicit durable pre-boundary
+checkpoints, private writable replay overlays preserving logical segment/offset
+identities, retained sealed-byte/extent verification, and target-only physical
+repair. Mapped's [sealed replay contract](../../gyldan-mapped/dev-docs/SEALED_REPLAY.md)
+records their codecs and ordered installation. Shared never infers checkpoints
+from capacity, reads private headers or constructs into original frozen bodies.
+
+Certified restart preserves the logical root, set and incarnation. It installs
+verified suffix files while the old current gate is unavailable, then replaces
+the physical control file last. The return provider pins that actual staged
+control before naming, so later writes and independent opens share the same
+physical publication. Full logical rebuild keeps its separate successor protocol.
+
+Engine persists each adopted child's exact definition and birth view in its
+parent metadata. Checkpoint replay obtains a pre-cut child's authority lazily
+from that metadata instead of rescanning old parent frames or opening unrelated
+child files. Existing metadata remains readable; old child entries without a
+saved definition do not acquire an invented proof. See
+[child adoption metadata](../../gyldan-engine/dev-docs/CHILD_ADOPTION_METADATA.md).
+
+Known staging-failure recovery also finalizes abandoned native record assemblies
+before drawing the next Core attempt UUID. Otherwise an orphan's earlier resume
+position can leak into a later committed native boundary. Journal appends native
+abort frames only for recovered unfinished assemblies, preserving acknowledged
+commits and intervening writers; it creates no model change or extra normal
+commit barrier. The following two commits must remain fully replayable.
 
 ## Validation and current native limit
 
@@ -188,6 +208,16 @@ Files currently documents unsupported durable recursive directory creation on
 Windows. Shared must preserve that named failure; a test using a precreated
 folder does not claim SHR-19's complete native creation guarantee. This limit
 must remain explicit until the Files owner supplies the required behavior.
+
+The Mac SSH environment starts with an open-file soft limit of 256. The long
+native history test can exceed it: Engine retains published storage views in
+the current session, each with its mapped root/segment context. Diagnostic
+sampling shows those descriptors being released on reopen, rather than old
+sessions accumulating. GCI's private Python launcher uses a process-only soft
+limit of 4096, inherited by its build and test children; no system-wide limit
+changes. Applications must likewise budget descriptors for loaded segments and
+retained views. Sharing more read backing between publications is a future
+resource optimization, not a reason to weaken history or the 1,000-step test.
 
 The first GCI component snapshot (`83191d6b58dc`) passed Debug and Release on
 both macOS architectures, both WSL compilers, and all three Pi filesystem

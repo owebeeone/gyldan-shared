@@ -284,10 +284,38 @@ void catalog_selection_assembles_only_chosen_ready_unit() {
     });
 }
 }
+void physical_retirement_preserves_logical_selection() {
+    g::GenerationStore<> base(g::SegmentSize::smallest());
+    auto transaction = base.begin();
+    const auto checkpoint = base.publish(std::move(transaction)).snapshot().checkpoint();
+    const m::RootHead published{m::HeadSequence::first(), checkpoint.address(), checkpoint.generation(), {}};
+    m::RootLineage lineage;
+    lineage.phase = m::RootPhase::active; lineage.intent = published;
+    const m::PhysicalRecoveryRecord marker{m::PhysicalRecoveryRevision::first(), m::PhysicalRecoveryPhase::retiring,
+        uuid(80), file(81), checkpoint, published};
+    const m::RootSnapshot retired{common(10, 40), lineage, published, m::Availability::rebuilding,
+        m::Standing::replaced, boot(), m::Tier::of(1), m::SegmentSize::smallest(), marker};
+    const auto observed = s::observation(retired, s::WorkingMembers::complete, boot(), s::MappedEvidence::validated_durable);
+    const auto decision = decide({observed});
+    require(observed.phase == s::WorkingPhase::active && !observed.successor && !observed.predecessor &&
+            decision.action == s::WorkingAction::rebuild && decision.root == retired.identity().file &&
+            decision.set == retired.identity().set, "physical retirement invented another logical working set");
+    refused(s::Refusal::rebuilding, [&] {
+        const std::array observations{observed};
+        static_cast<void>(s::select_working_set(std::span<const s::NativeWorkingSetObservation>(observations),
+            database(), unit(), s::Access::read_only));
+    });
+    const m::RootSnapshot unsupported{retired.common(), lineage, published, m::Availability::rebuilding,
+        m::Standing::replaced, boot(), retired.tier(), retired.capacity()};
+    refused(s::Refusal::lineage_mismatch, [&] {
+        static_cast<void>(s::observation(unsupported, s::WorkingMembers::complete, boot()));
+    });
+}
 int main() {
     try {
         opaque_conversion_and_durable_activation_evidence();
         checkpoint_generation_precedes_journal_fast_path();
         catalog_selection_assembles_only_chosen_ready_unit();
+        physical_retirement_preserves_logical_selection();
     } catch (const std::exception& failure) { std::cerr << failure.what() << '\n'; return 1; }
 }

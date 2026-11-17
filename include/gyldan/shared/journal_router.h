@@ -137,6 +137,27 @@ public:
     // hook, and calls it before drawing a new attempt UUID. A stopped writer is
     // replaced through Journal's owner-issued definite-noncommit proof.
     void recover_after_staging_failure(core::Uuid unit, core::Uuid transaction) const {
+        try { recover_staging(unit, transaction); }
+        catch (const files::IoError&) {
+            const auto error = std::current_exception();
+            const engine::JournalResult result{engine::Durability::refused, engine::JournalFailure::io, error};
+            state_->failure({JournalPhase::preparing, unit, transaction, result,
+                error, error, {}, journal::Cleanup::not_attempted, {}, false});
+            throw engine::JournalError(engine::JournalPhase::staging, result);
+        }
+    }
+    Attempt begin(core::Uuid nominated_unit, core::Uuid transaction) const {
+        try { return begin_opened(nominated_unit, transaction); }
+        catch (const files::IoError&) {
+            const auto error = std::current_exception();
+            const engine::JournalResult result{engine::Durability::refused, engine::JournalFailure::io, error};
+            state_->failure({JournalPhase::preparing, nominated_unit, transaction, result,
+                error, error, {}, journal::Cleanup::not_attempted, {}, false});
+            throw engine::JournalError(engine::JournalPhase::staging, result);
+        }
+    }
+private:
+    void recover_staging(core::Uuid unit, core::Uuid transaction) const {
         std::shared_ptr<RecoverySlot> recovery;
         {
             std::lock_guard held(state_->recovery_mutex);
@@ -153,17 +174,6 @@ public:
         std::lock_guard held(state_->recovery_mutex);
         recovery->failed.reset();
     }
-    Attempt begin(core::Uuid nominated_unit, core::Uuid transaction) const {
-        try { return begin_opened(nominated_unit, transaction); }
-        catch (const files::IoError&) {
-            const auto error = std::current_exception();
-            const engine::JournalResult result{engine::Durability::refused, engine::JournalFailure::io, error};
-            state_->failure({JournalPhase::preparing, nominated_unit, transaction, result,
-                error, error, {}, journal::Cleanup::not_attempted, {}, false});
-            throw engine::JournalError(engine::JournalPhase::staging, result);
-        }
-    }
-private:
     static void check_binding(const Binding& binding, core::Uuid nominated_unit) {
         if (!binding.proof || !binding.process) { throw core::StateError(core::StateFault::no_provider); }
         binding.proof->check_exclusive();

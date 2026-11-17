@@ -220,6 +220,40 @@ void publication_tickets_are_per_candidate_and_complete_after_cleanup() {
     auto again = root.begin();
     again->abort();
 }
+struct MutableProcess {
+    std::shared_ptr<f::FixedProcess> source = std::make_shared<f::FixedProcess>(
+        f::FixedProcess::identified_by(fixture_root));
+    auto current() const noexcept { return source->current(); }
+};
+void inherited_recovery_borrowing_does_not_clear_parent_authority() {
+    fixture_phase = "inherited recovery borrowing cleanup";
+    Fixture fixture;
+    using ProcessFactory = s::NativeFactory<gyldan::mapped::MappedTraits<>, MutableProcess>;
+    auto process = std::make_shared<const MutableProcess>();
+    const auto parent = process->current();
+    ProcessFactory::Context context{fixture.folder, c::DatabaseId::from_uuid(fixture_database),
+        c::DatabaseStem::from_text("borrowed"), process, {}, {},
+        std::make_shared<s::SessionControl<MutableProcess>>(s::Access::read_write, process),
+        {gyldan::generations::SegmentSize::smallest().bytes()}, {}, {}, {}, {}, {}};
+    ProcessFactory factory(std::move(context));
+    auto storage = factory.prepare({fixture_database, {}, core::HandleMode::overlay, "main", {}});
+    auto writer = storage.begin();
+    auto proof = writer->proof_handle();
+    std::optional<ProcessFactory::Borrowing> borrowed(factory.borrow_writing(fixture_database, proof));
+    process->source->simulate_fork();
+    bool rejected = false;
+    try { static_cast<void>(factory.root_uuid()); }
+    catch (const core::StateError& error) { rejected = error.reason() == core::StateFault::forked_session; }
+    borrowed.reset();
+    require(rejected, "inherited factory touched its registry instead of refusing");
+    process->source->set(parent);
+    bool still_borrowed = false;
+    try { static_cast<void>(factory.borrow_writing(fixture_database, proof)); }
+    catch (const core::StateError& error) { still_borrowed = error.reason() == core::StateFault::transaction_open; }
+    require(still_borrowed && proof->status() == f::LockStatus::held,
+            "inherited borrowing destruction changed the parent's recovery authority");
+    writer->abort();
+}
 }
 int main() {
     try {
@@ -227,5 +261,6 @@ int main() {
         prepared_unadopted_candidate_is_not_openable();
         catch_up_borrows_one_lease_and_retirement_preserves_read_pins();
         publication_tickets_are_per_candidate_and_complete_after_cleanup();
+        inherited_recovery_borrowing_does_not_clear_parent_authority();
     } catch (const std::exception& error) { std::cerr << fixture_phase << ": " << error.what() << '\n'; return 1; }
 }

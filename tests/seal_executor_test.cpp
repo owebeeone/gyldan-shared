@@ -97,8 +97,26 @@ void exclusion_replacement_and_faults_are_background_only() {
     catch (const f::IoError& error) { exact = error.fault() == f::IoFault::sync_file; }
     require(exact, "background retry replaced the original Files failure");
 }
+void every_idle_handoff_makes_progress_without_another_publication() {
+    Fixture fixture;
+    Executor executor(fixture.folder, fixture_database_id, fixture.process);
+    // Complete each job across a fresh empty-queue handoff. No later
+    // publication is allowed to rescue a lost completion notification.
+    for (unsigned handoff = 0; handoff != 128; ++handoff) {
+        Space job;
+        auto ticket = executor.admit(first, job);
+        std::thread completion([ticket] { ticket->finished(); ticket->finished(); });
+        completion.join();
+        eventually([&] { return job.job->completed == 1; }, "idle worker lost its only completion notification");
+        require(job.job->completed == 1, "duplicate completion ran a seal job twice");
+    }
+}
 }
 int main() {
-    try { tickets_gate_independent_publications(); exclusion_replacement_and_faults_are_background_only(); }
+    try {
+        tickets_gate_independent_publications();
+        exclusion_replacement_and_faults_are_background_only();
+        every_idle_handoff_makes_progress_without_another_publication();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

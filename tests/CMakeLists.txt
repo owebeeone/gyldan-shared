@@ -1,5 +1,5 @@
 find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-foreach(check journal_adapter journal_router discovery authority recovery heap_space session storage database public_api native_store unit_files outcome working_set working_set_mapped native_factory native_replay native_replay_plan engine_recovery unit_catalog native_open native_fault native_process seal_executor)
+foreach(check journal_adapter journal_router discovery authority recovery heap_space session storage database public_api native_store native_capture_race unit_files outcome working_set working_set_mapped working_set_binding native_factory native_replay native_replay_plan engine_recovery unit_catalog native_open native_fault native_process seal_executor checkpoint_storage)
     add_executable(shared_${check}_test ${check}_test.cpp)
     target_link_libraries(shared_${check}_test PRIVATE gyldan::shared gyldan::files_native)
     set_target_properties(shared_${check}_test PROPERTIES CXX_EXTENSIONS OFF)
@@ -27,6 +27,10 @@ set_target_properties(shared_headers_test PROPERTIES CXX_EXTENSIONS OFF)
 gyldan_check_headers(shared_headers_test ${PROJECT_SOURCE_DIR})
 gyldan_check_sources(SourceRules ${PROJECT_SOURCE_DIR})
 gyldan_check_consumers(${PROJECT_SOURCE_DIR} ${PROJECT_BINARY_DIR})
+# These compile the complete public native factory in a separate build,
+# including installed dependencies. Small ARM machines need the same check
+# with a larger wall-clock budget.
+set_tests_properties(Consumer.subdirectory Consumer.package PROPERTIES TIMEOUT 900)
 set(GYLDAN_TESTING_FETCH_GOOGLETEST ON CACHE BOOL "Download pinned GoogleTest if not installed")
 shared_dependency(gyldan-testing gyldan::testing GYLDAN_TESTING)
 add_subdirectory(conformance)

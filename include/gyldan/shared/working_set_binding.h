@@ -6,11 +6,11 @@
 #include <gyldan/shared/types.h>
 
 namespace gyldan::shared {
-template<files::Folder Folder, files::BootSource Boot> class UnitCatalog;
+template<files::Folder Folder, files::BootSource Boot, class Mapping> class UnitCatalog;
 
 template<class MappedTraits> struct NativeWorkingSetBinding {
     using Space = mapped::SegmentFiles<MappedTraits>;
-    template<class Boot> using Catalog = UnitCatalog<typename MappedTraits::folder, Boot>;
+    template<class Boot> using Catalog = UnitCatalog<typename MappedTraits::folder, Boot, typename MappedTraits::mapping>;
 
     // These dependent calls deliberately leave the public observation adapter
     // with UnitCatalog. There is no dependency from the indexed store back to

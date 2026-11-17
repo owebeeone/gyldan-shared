@@ -16,7 +16,7 @@ namespace core = gyldan::core;
 void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
 }
-inline const auto unit = b::Uuid::parse("00000000-0000-4000-8000-000000000001");
+inline const auto fixture_unit = b::Uuid::parse("00000000-0000-4000-8000-000000000001");
 inline const auto first_id = b::Uuid::parse("00000000-0000-4000-8000-000000000002");
 inline const auto second_id = b::Uuid::parse("00000000-0000-4000-8000-000000000003");
 inline const auto file_id = b::Uuid::parse("00000000-0000-4000-8000-000000000004");
@@ -52,19 +52,19 @@ struct Fixture {
     f::FileName filename = f::FileName::from_native("bridge.jrnl");
     f::FixedProcess process = f::FixedProcess::identified_by(process_id);
     Lock held{typename Lock::name_type{folder, f::FileName::from_native(
-        std::string(c::lock_file_of(c::DatabaseId::from_uuid(unit), c::UnitId::from_uuid(unit)).text()))}};
+        std::string(c::lock_file_of(c::DatabaseId::from_uuid(fixture_unit), c::UnitId::from_uuid(fixture_unit)).text()))}};
     Sink sink;
     Fixture() {
         c::Catalog<c::CatalogTraits<Folder>> catalog(folder, j::kind_readers());
         c::CommonHeader common{c::FileKind::journal(),
             {c::MajorVersion::of(1), c::MinorVersion::of(0)}, c::CommonVersion::current(),
-            c::DatabaseId::from_uuid(unit), c::FileId::from_uuid(file_id),
-            c::UnitId::from_uuid(unit), c::FileRole::root_journal, c::Coordinates::none(), {}, {}};
+            c::DatabaseId::from_uuid(fixture_unit), c::FileId::from_uuid(file_id),
+            c::UnitId::from_uuid(fixture_unit), c::FileRole::root_journal, c::Coordinates::none(), {}, {}};
         const c::NamingContext naming{c::DatabaseStem::from_text("bridge"), {common.database, common.unit, {}}};
         require(j::create_journal(catalog, naming, common).outcome == f::Creation::created, "journal was not created");
     }
     Adapter adapter() {
-        return Adapter::open(folder.open(filename), held, process, Reopen{&folder, filename}, unit,
+        return Adapter::open(folder.open(filename), held, process, Reopen{&folder, filename}, fixture_unit,
                              {b::ByteCount::bytes(1)}, sink);
     }
     auto reader() { return j::JournalReader<File>::open(folder.open(filename, {f::FileAccess::read_only})); }
@@ -75,7 +75,7 @@ struct Fixture {
 void round_trip_and_saved_boundary() {
     Fixture fixture;
     auto adapter = fixture.adapter();
-    auto attempt = adapter.begin(unit, first_id);
+    auto attempt = adapter.begin(fixture_unit, first_id);
     const auto before = attempt.before();
     const auto published = s::JournalPublication::decode(attempt.publication_bytes());
     require(published.before == before && !published.previous, "opaque publication mark changed native beginning");
@@ -84,7 +84,7 @@ void round_trip_and_saved_boundary() {
     original_reader.verify_position(before, std::nullopt);
     require(before == original_reader.beginning_position(), "initial native mark was fabricated");
     const auto length = fixture.read_file().length();
-    const auto root = core::Records::root(unit, "main");
+    const auto root = core::Records::root(fixture_unit, "main");
     attempt.add(root);
     require(fixture.read_file().length() > length, "record was retained in an adapter buffer instead of streamed");
     require(attempt.make_durable(fixture.body()).durability == e::Durability::confirmed, "commit did not confirm");
@@ -104,10 +104,10 @@ void round_trip_and_saved_boundary() {
             "native round-trip was not clean");
     require(committed.size() == 1 && committed.front().records.size() == 1 && committed.front().records.front() == root.encoded(),
             "Core owning record bytes changed across native adapter");
-    auto next = adapter.begin(unit, second_id);
+    auto next = adapter.begin(fixture_unit, second_id);
     require(next.before() == adapter.position() && next.previous_transaction() == j::TransactionId::from_uuid(first_id),
             "next attempt did not retain the true native before mark and previous identity");
-    next.add(core::Records::close(unit));
+    next.add(core::Records::close(fixture_unit));
     next.rollback();
     auto aborted = fixture.reader();
     aborted.for_each_committed([](const auto&) {});
@@ -123,13 +123,13 @@ void round_trip_and_saved_boundary() {
 void staging_failure_is_known_noncommit_and_retains_cause() {
     Fixture fixture;
     auto adapter = fixture.adapter();
-    auto attempt = adapter.begin(unit, first_id);
+    auto attempt = adapter.begin(fixture_unit, first_id);
     auto file = fixture.folder.open(fixture.filename);
     const auto acknowledged = file.durable_bytes();
     file.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(1), b::ByteCount::bytes(3),
                                   std::make_error_code(std::errc::no_space_on_device));
     bool rejected = false;
-    try { attempt.add(core::Records::root(unit, "main")); }
+    try { attempt.add(core::Records::root(fixture_unit, "main")); }
     catch (const e::JournalError& failure) {
         rejected = true;
         require(failure.phase() == e::JournalPhase::staging && failure.result().failure == e::JournalFailure::io,
@@ -152,8 +152,8 @@ void staging_failure_is_known_noncommit_and_retains_cause() {
     require(ended.end == j::JournalEnd::torn, "partial append was not diagnosed as torn");
     auto resumed = adapter.recover_after_staging_failure(first_id, fixture.held, fixture.process,
         Fixture::Reopen{&fixture.folder, fixture.filename}, {b::ByteCount::bytes(1)});
-    auto next = resumed.begin(unit, second_id);
-    next.add(core::Records::root(unit, "main"));
+    auto next = resumed.begin(fixture_unit, second_id);
+    next.add(core::Records::root(fixture_unit, "main"));
     require(next.make_durable(fixture.body()).durability == e::Durability::confirmed
         && adapter.health() == j::WriterHealth::stopped && !fixture.sink.observed->stale,
         "same-session recovery reused a stopped writer or failed to commit the next attempt");
@@ -166,7 +166,7 @@ void prepare_failure_is_typed_before_engine_attempt_exists() {
     auto adapter = fixture.adapter();
     file.faults().fail_on(f::IoFault::length, f::FailureOrdinal::at(1), std::make_error_code(std::errc::io_error));
     bool rejected = false;
-    try { adapter.begin(unit, first_id); }
+    try { adapter.begin(fixture_unit, first_id); }
     catch (const e::JournalError& error) {
         require(error.phase() == e::JournalPhase::staging
             && error.result().durability == e::Durability::refused,
@@ -181,12 +181,12 @@ void prepare_failure_is_typed_before_engine_attempt_exists() {
 void uncertain_commit_keeps_native_stage_and_cleanup() {
     Fixture fixture;
     auto adapter = fixture.adapter();
-    auto seed = adapter.begin(unit, first_id);
-    seed.add(core::Records::root(unit, "main"));
+    auto seed = adapter.begin(fixture_unit, first_id);
+    seed.add(core::Records::root(fixture_unit, "main"));
     seed.make_durable(fixture.body());
     const auto acknowledged = adapter.position();
-    auto attempt = adapter.begin(unit, second_id);
-    attempt.add(core::Records::close(unit));
+    auto attempt = adapter.begin(fixture_unit, second_id);
+    attempt.add(core::Records::close(fixture_unit));
     auto file = fixture.folder.open(fixture.filename);
     file.faults().fail_on(f::IoFault::sync_file, f::FailureOrdinal::at(1), std::make_error_code(std::errc::io_error));
     const auto result = attempt.make_durable(fixture.body());
@@ -214,11 +214,11 @@ void uncertain_commit_keeps_native_stage_and_cleanup() {
 void partial_streamed_batch_can_never_commit() {
     Fixture fixture;
     auto adapter = fixture.adapter();
-    auto attempt = adapter.begin(unit, first_id);
+    auto attempt = adapter.begin(fixture_unit, first_id);
     auto file = fixture.folder.open(fixture.filename);
     file.faults().fail_after_bytes(f::IoFault::append, f::FailureOrdinal::at(2), b::ByteCount::bytes(3),
                                   std::make_error_code(std::errc::io_error));
-    const std::array<core::Record, 2> records{core::Records::root(unit, "main"), core::Records::close(unit)};
+    const std::array<core::Record, 2> records{core::Records::root(fixture_unit, "main"), core::Records::close(fixture_unit)};
     bool failed = false;
     try { attempt.add_batch(records); }
     catch (const e::JournalError& error) {

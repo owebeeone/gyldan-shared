@@ -34,6 +34,7 @@ struct DiskTraits {
 template<class Traits>
 concept DatabaseTraits = requires {
     typename Traits::folders;
+    typename Traits::mapped_traits;
     typename Traits::space;
     typename Traits::boot;
     typename Traits::process;

@@ -25,13 +25,17 @@ inline void validate_identity(const mapped::RootSnapshot& snapshot) {
             other.file != identity.file && other.set != identity.set;
     };
     const auto& lineage = snapshot.lineage();
+    const auto physical_retiring = snapshot.physical_recovery() &&
+        snapshot.physical_recovery()->phase == mapped::PhysicalRecoveryPhase::retiring;
     if ((lineage.incarnation == mapped::Incarnation::first()) != !lineage.predecessor ||
         (lineage.predecessor && !same_owner(*lineage.predecessor)) ||
         (lineage.successor && (!same_owner(lineage.successor->identity) ||
             lineage.successor->incarnation != lineage.incarnation.next())) ||
         (lineage.phase == mapped::RootPhase::replaced) != lineage.successor.has_value() ||
         (lineage.phase != mapped::RootPhase::prepared && !lineage.intent) ||
-        (lineage.phase == mapped::RootPhase::replaced) != (snapshot.standing() == mapped::Standing::replaced) ||
+        ((lineage.phase == mapped::RootPhase::replaced) != (snapshot.standing() == mapped::Standing::replaced) &&
+            !(physical_retiring && lineage.phase == mapped::RootPhase::active &&
+              snapshot.standing() == mapped::Standing::replaced && snapshot.availability() == mapped::Availability::rebuilding)) ||
         (lineage.phase != mapped::RootPhase::active && snapshot.availability() != mapped::Availability::rebuilding)) {
         throw DatabaseRefused(Refusal::lineage_mismatch, identity.unit, identity.file);
     }
@@ -62,7 +66,8 @@ inline NativeWorkingSetObservation observation(const mapped::RootSnapshot& snaps
     // head beyond this intent and remains an unavailable current incarnation.
     if (lineage.phase == mapped::RootPhase::active && lineage.predecessor &&
         snapshot.availability() == mapped::Availability::rebuilding &&
-        lineage.intent == snapshot.head()) {
+        lineage.intent == snapshot.head() && !(snapshot.physical_recovery() &&
+            snapshot.physical_recovery()->phase == mapped::PhysicalRecoveryPhase::retiring)) {
         result.phase = WorkingPhase::prepared;
     }
     result.availability = snapshot.availability();

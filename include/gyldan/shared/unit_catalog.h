@@ -10,7 +10,7 @@
 #include <gyldan/shared/working_set_mapped.h>
 
 namespace gyldan::shared {
-template<files::Folder Folder, files::BootSource Boot = SystemBoot>
+template<files::Folder Folder, files::BootSource Boot = SystemBoot, class Mapping = files::Mapping>
 class UnitCatalog {
     Folder folder_;
     DatabaseId database_;
@@ -67,7 +67,7 @@ public:
             if (lookup.state == catalog::LookupState::missing) { observation.control = WorkingRoot::missing; }
             if (lookup.state == catalog::LookupState::found && lookup.metadata->metadata.check == catalog::KindCheck::good) {
                 try {
-                    auto snapshot = mapped::inspect_root(lookup.opened->file, *lookup.metadata);
+                    auto snapshot = mapped::inspect_root<Mapping>(lookup.opened->file, *lookup.metadata);
                     auto members = WorkingMembers::complete;
                     for (const auto& segment : database.segments(unit)) {
                         if (segment.header.coordinates.working_set() == set && segment.metadata.check != catalog::KindCheck::good) {

@@ -61,10 +61,12 @@ be staggered to avoid exhausting its compiler resources.
 
 The native Core conformance suite and composed public API have passed local
 MSVC tests. Provider integration and final all-platform qualification continue.
-Required sealed-prefix restart and exact individual-segment repair need the
-new checkpoint/overlay/replacement interfaces being implemented with Mapped,
-Generations, Files and Catalog. Whole replay alone does not satisfy those
-requirements. No GitHub Actions are run or checked for this work.
+The native controller now uses the coordinated checkpoint, private-overlay and
+physical-replacement interfaces for certified sealed restart and individual
+segment repair. Composed local tests cover roots and children, damaged and
+truncated bodies, retained healthy members and later canonical writes. Final
+cross-platform and recovery-boundary qualification remains in progress.
+No GitHub Actions are run or checked for this work.
 
 See [API](dev-docs/API.md), [requirements](dev-docs/REQUIREMENTS.md),
 [decisions](dev-docs/IMPLEMENTATION_DECISIONS.md), and

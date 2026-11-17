@@ -56,6 +56,13 @@ public:
     using Row = typename Backend::Row;
     using Record = typename Backend::Record;
     using View = typename Backend::View;
+    // Recovery-only injection. These spaces have no public namespace entry;
+    // the owner validates their checkpoint provenance before constructing us.
+    struct PrivateSpaces {
+        std::function<Space()> latest;
+        std::function<Space()> begin;
+        std::function<std::optional<generations::Checkpoint>(const Space&)> checkpoint;
+    };
 private:
     struct WriterPresence { std::shared_ptr<Proof> proof; };
     struct Context {
@@ -65,8 +72,9 @@ private:
         files::ProcessIdentity born;
         typename MappedTraits::boot boot;
         typename MappedTraits::uuids uuids;
-        mapped::Access access;
+        std::atomic<mapped::Access> access;
         AuthorityType authority;
+        std::optional<PrivateSpaces> private_spaces;
         Space reader_space;
         std::shared_ptr<BorrowedProof> reader_proof;
         std::shared_ptr<Base> reader_base;
@@ -75,10 +83,11 @@ private:
         std::weak_ptr<WriterPresence> active_writer;
         Context(Folder owner, mapped::UnitSpec selected, Process probe,
                 typename MappedTraits::boot boot_source, typename MappedTraits::uuids uuid_source,
-                mapped::Access use)
+                mapped::Access use, std::optional<PrivateSpaces> overrides)
             : folder(std::move(owner)), spec(std::move(selected)), process(std::move(probe)),
               born(process.current()), boot(std::move(boot_source)), uuids(std::move(uuid_source)), access(use),
-              authority(folder, process), reader_space(Space::open(folder, spec, access, boot, uuids)),
+              authority(folder, process), private_spaces(std::move(overrides)),
+              reader_space(private_spaces ? private_spaces->latest() : Space::open(folder, spec, use, boot, uuids)),
               reader_proof(std::make_shared<BorrowedProof>()),
               reader_base(make_base(reader_space, reader_proof)), reader(reader_base) {}
         void check_process() const {
@@ -86,7 +95,7 @@ private:
         }
         void check_current() const {
             check_process();
-            if (access == mapped::Access::rebuilding) { return; }
+            if (access.load(std::memory_order_acquire) == mapped::Access::rebuilding) { return; }
             if (reader_space.standing() == mapped::Standing::replaced) {
                 throw mapped::DatabaseRefused(mapped::Refusal::replaced);
             }
@@ -172,10 +181,14 @@ public:
             for (;;) {
                 context_->check_process();
                 proof_->check();
-                const auto use = context_->access == mapped::Access::rebuilding
+                const auto use = context_->access.load(std::memory_order_acquire) == mapped::Access::rebuilding
                     ? mapped::Access::rebuilding : mapped::Access::writer;
-                space_.emplace(Space::open(context_->folder, context_->spec, use, context_->boot, context_->uuids));
-                const auto snapshot = generations::Snapshot<Space>::latest(*space_);
+                space_.emplace(context_->private_spaces ? context_->private_spaces->begin()
+                    : Space::open(context_->folder, context_->spec, use, context_->boot, context_->uuids));
+                const auto checkpoint = context_->private_spaces ? context_->private_spaces->checkpoint(*space_)
+                    : std::optional<generations::Checkpoint>{};
+                const auto snapshot = checkpoint ? generations::Snapshot<Space>::from_checkpoint(*space_, *checkpoint)
+                    : generations::Snapshot<Space>::latest(*space_);
                 if (start_ && snapshot.allocation_mark() != *start_) {
                     throw generations::InvalidUse(generations::UsageFault::publication_moved);
                 }
@@ -189,7 +202,7 @@ public:
                 base_ = Context::make_base(*space_, proof_);
                 backend_.emplace(base_);
                 try {
-                    writer_ = backend_->begin();
+                    writer_ = checkpoint ? backend_->begin_from_checkpoint(*checkpoint) : backend_->begin();
                     if (pending_anchor_) { space_->stage_replay_anchor(*pending_anchor_); }
                     return;
                 } catch (const mapped::DatabaseRefused& error) {
@@ -361,18 +374,37 @@ public:
 
     NativeUnitStorage(Folder folder, mapped::UnitSpec selected, Process process = {},
                       typename MappedTraits::boot boot = {}, typename MappedTraits::uuids uuids = {},
-                      mapped::Access access = mapped::Access::reader)
+                      mapped::Access access = mapped::Access::reader, std::optional<PrivateSpaces> overrides = {})
         : context_(std::make_shared<Context>(std::move(folder), std::move(selected), std::move(process),
-                                             std::move(boot), std::move(uuids), access)) {}
+                                             std::move(boot), std::move(uuids), access, std::move(overrides))) {}
     View latest() const {
         context_->check_current();
-        auto view = context_->reader.latest();
-        context_->check_current();
-        return view;
+        if (context_->private_spaces) {
+            auto space = context_->private_spaces->latest();
+            const auto checkpoint = context_->private_spaces->checkpoint(space);
+            Backend reader(Context::make_base(std::move(space), context_->reader_proof));
+            auto view = checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest();
+            context_->check_current();
+            return view;
+        }
+        for (;;) {
+            context_->check_current();
+            const auto before = Space::publication(context_->reader_space.context_handle()).load(std::memory_order_acquire);
+            auto view = context_->reader.latest();
+            context_->check_current();
+            const auto after = Space::publication(context_->reader_space.context_handle()).load(std::memory_order_acquire);
+            // An unavailable replay interval may begin and end during one
+            // capture. Its intermediate roots must not escape after ready is
+            // restored; retry against the final stable publication instead.
+            if (before == after) { return view; }
+        }
     }
     // The controller calls this only at its final no-throw activation boundary.
     // Existing captured views retain their original provider context and roots.
-    void make_current() noexcept { context_->access = mapped::Access::reader; }
+    void make_current() noexcept {
+        if (context_->private_spaces) { context_->private_spaces.reset(); }
+        context_->access.store(mapped::Access::reader, std::memory_order_release);
+    }
     const mapped::UnitSpec& spec() const noexcept { return context_->spec; }
     std::shared_ptr<Proof> active_proof() const {
         context_->check_process();

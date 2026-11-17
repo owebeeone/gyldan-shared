@@ -1,8 +1,11 @@
+#include <chrono>
 #include <filesystem>
+#include <thread>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <gyldan/shared/native_open.h>
+#include "support/native_read_fence.h"
 
 namespace {
 namespace s = gyldan::shared;
@@ -25,8 +28,8 @@ struct OpenWatch {
     std::shared_ptr<OpenProbe> probe;
     void reached(s::Point point, s::UnitId) const {
         if (!probe) { return; }
-        if (point == s::Point::state_visible && probe->require_unavailable) {
-            ++probe->publications;
+        if ((point == s::Point::state_visible || point == s::Point::applying_change) && probe->require_unavailable) {
+            if (point == s::Point::state_visible) { ++probe->publications; }
             require(probe->observed && probe->observed->availability() == gyldan::mapped::Availability::rebuilding,
                 "catch-up exposed an intermediate model publication");
         }
@@ -59,12 +62,15 @@ struct Fixture {
     }
     ~Fixture() {
         try {
+            const auto resolved = std::filesystem::weakly_canonical(path);
+            const auto temporary = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+            if (resolved.parent_path() != temporary || !resolved.filename().string().starts_with("shared-native-open-")) { return; }
             for (const auto& name : folder.entries()) { folder.remove(name); }
-            std::filesystem::remove_all(path);
+            std::filesystem::remove_all(resolved);
         } catch (...) { /* Preserve the test result. */ }
     }
 };
-auto router(const Open::Factory& factory) {
+template<class Factory> auto router(const Factory& factory) {
     return s::JournalRouter([factory](core::Uuid unit) { return factory.journal_binding(unit); },
         s::SessionJournalSink{factory.control()});
 }
@@ -130,7 +136,7 @@ void journals_alone_rebuild_without_changing_logical_history() {
 }
 
 auto journal_info(Fixture& fixture) { return s::Discovery(fixture.folder).select().root_journal(); }
-void append_unpublished(Fixture& fixture, const core::Version& base, bool invalid = false) {
+void append_unpublished(Fixture& fixture, const core::Version& base, bool invalid = false, bool torn_suffix = true) {
     namespace j = gyldan::journal;
     using Reopen = j::FileReopener<f::DiskFolders::folder>;
     using Writer = j::JournalWriter<j::JournalTraits<f::DiskFolders::folder::file,
@@ -152,7 +158,7 @@ void append_unpublished(Fixture& fixture, const core::Version& base, bool invali
     const auto body = core::Commits::make(prior.next(), prior,
         {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {});
     tx.commit(body.encoded());
-    if (invalid) {
+    if (invalid && torn_suffix) {
         auto file = fixture.folder.open(info.name);
         file.append(b::view_of("torn suffix")); file.sync();
     }
@@ -195,6 +201,93 @@ void durable_unpublished_tail_catches_up_and_preflight_precedes_repair() {
         "invalid future source spoiled trusted published read-only state");
 }
 
+// Corrupt the first byte of the provider's body using Catalog's public
+// boundary. This deliberately knows neither Journal's slot size nor its codec.
+void tear_checkpoint(Fixture& fixture) {
+    const auto info = journal_info(fixture);
+    auto file = fixture.folder.open(info.name);
+    auto byte = file.read(info.layout.body, b::ByteCount::bytes(1));
+    require(byte.size() == 1, "checkpoint fault target was missing");
+    byte.front() ^= 1;
+    file.write_at(info.layout.body, byte);
+    file.sync();
+}
+auto committed_source(Fixture& fixture) {
+    using File = f::DiskFolders::folder::file;
+    auto reader = gyldan::journal::JournalReader<File>::open(
+        fixture.folder.open(journal_info(fixture).name, {f::FileAccess::read_only}));
+    std::vector<gyldan::journal::CommittedTransaction> result;
+    const auto ended = reader.for_each_committed([&](const auto& transaction) { result.push_back(transaction); });
+    require(ended.end == gyldan::journal::JournalEnd::clean, "fixture source was not a complete native stream");
+    return result;
+}
+void checkpoint_repair_requires_clean_complete_logical_preflight() {
+    Fixture fixture;
+    auto original = Open::open(fixture.context());
+    auto session = original.engine.open(b::CountingUuidSource{}, router(original.factory));
+    auto root = session->get_handle("main");
+    root.start_transaction(); root.set_store("payload", core::Key::none(), core::Value::string("checkpoint old")); root.commit();
+    append_unpublished(fixture, root.version());
+    const auto expected = committed_source(fixture);
+    tear_checkpoint(fixture);
+    fixture_phase = "repair clean torn checkpoint";
+    auto repaired = Open::open(fixture.context());
+    require(repaired.opened == s::Opened::brought_up_to_date, "clean checkpoint repair did not catch up its logical tail");
+    auto current = repaired.engine.open(b::CountingUuidSource{}, router(repaired.factory));
+    auto current_root = current->get_handle("main");
+    require(current_root.try_get_store("payload") == core::Value::string("journal tail"), "checkpoint repair lost committed model facts");
+    const auto actual = committed_source(fixture);
+    require(actual.size() == expected.size(), "checkpoint repair changed committed transaction count");
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        require(actual[index].id == expected[index].id && actual[index].end == expected[index].end &&
+            actual[index].records == expected[index].records && actual[index].commit_body == expected[index].commit_body,
+            "checkpoint repair rewrote native coordinates or logical payloads");
+    }
+    using File = f::DiskFolders::folder::file;
+    auto trusted = gyldan::journal::JournalReader<File>::open(
+        fixture.folder.open(journal_info(fixture).name, {f::FileAccess::read_only}));
+    require(trusted.protection() == gyldan::journal::Protection::trusted, "checkpoint owner did not restore trusted publication slots");
+
+    fixture_phase = "refuse invalid logical record before checkpoint repair";
+    append_unpublished(fixture, current_root.version(), true, false);
+    tear_checkpoint(fixture);
+    const auto info = journal_info(fixture);
+    auto damaged = fixture.folder.open(info.name, {f::FileAccess::read_only});
+    const auto before = damaged.read(b::ByteOffset::zero(), damaged.length());
+    const auto names = fixture.folder.entries();
+    bool refused = false;
+    try { static_cast<void>(Open::open(fixture.context())); }
+    catch (const s::DatabaseRefused& error) { refused = error.reason() == s::Refusal::journal_invalid; }
+    require(refused, "invalid logical source was repaired before refusal");
+    auto after = fixture.folder.open(info.name, {f::FileAccess::read_only});
+    require(after.read(b::ByteOffset::zero(), after.length()) == before && fixture.folder.entries() == names,
+        "logical checkpoint-repair refusal changed folder contents");
+}
+void torn_data_with_untrusted_checkpoint_is_not_destructively_repaired() {
+    Fixture fixture;
+    auto original = Open::open(fixture.context());
+    auto session = original.engine.open(b::CountingUuidSource{}, router(original.factory));
+    auto root = session->get_handle("main");
+    root.start_transaction(); root.set_store("payload", core::Key::none(), core::Value::string("survives torn source")); root.commit();
+    const auto info = journal_info(fixture);
+    auto file = fixture.folder.open(info.name);
+    file.append(b::view_of("interrupted native frame")); file.sync();
+    tear_checkpoint(fixture);
+    const auto before = file.read(b::ByteOffset::zero(), file.length());
+    const auto names = fixture.folder.entries();
+    fixture_phase = "refuse torn native data under untrusted checkpoint";
+    bool refused = false;
+    try { static_cast<void>(Open::open(fixture.context())); }
+    catch (const gyldan::journal::JournalDamaged&) { refused = true; }
+    require(refused, "untrusted checkpoint admitted destructive torn-data repair");
+    require(file.read(b::ByteOffset::zero(), file.length()) == before && fixture.folder.entries() == names,
+        "torn native source refusal changed its bytes or names");
+    auto readonly = Open::open(fixture.context(s::Access::read_only));
+    auto published = readonly.engine.open(b::CountingUuidSource{});
+    require(published->get_handle("main").try_get_store("payload") == core::Value::string("survives torn source"),
+        "torn journal checkpoint spoiled a trusted read-only working copy");
+}
+
 void selected_child_rebuild_preserves_parent_and_unrelated_units() {
     Fixture fixture;
     fixture_phase = "create child source";
@@ -223,6 +316,156 @@ void selected_child_rebuild_preserves_parent_and_unrelated_units() {
         repaired.try_get_store("child-value") == core::Value::string("child replay"),
         "selected child did not recover its own journal over its recorded birth view");
     require(current->get_handle("main").version() == parent_version, "child rebuild republished parent logical state");
+}
+
+struct NativeSealedSeed {
+    core::Version expected;
+    core::Version parent;
+    gyldan::mapped::RootIdentity root;
+    f::PhysicalFile physical;
+    f::PhysicalFile journal;
+    b::ByteOffset first;
+    b::ByteOffset last;
+    std::vector<gyldan::mapped::SegmentCertificate> certificates;
+    std::vector<std::pair<f::PhysicalFile, b::Bytes>> retained;
+};
+void changed_boot_retains_sealed_files_and_installs_live_physical_control(bool damage = false, bool truncated = false, bool child = false, bool bounded = false, unsigned damaged_members = 1, bool interrupted = false) {
+    Fixture fixture;
+    const auto seed = [&] {
+        fixture_phase = "seed native sealed-prefix journal";
+        auto original = Open::open(fixture.context());
+        auto session = original.engine.open(b::CountingUuidSource{}, router(original.factory));
+        auto journal = fixture.folder.open(journal_info(fixture).name, {f::FileAccess::read_only});
+        const auto first = b::ByteOffset::at(b::NumberAccess::raw(journal.length()));
+        auto parent = session->get_handle("main");
+        const auto last = b::ByteOffset::at(b::NumberAccess::raw(journal.length()));
+        auto root = child ? parent.create_handle(core::HandleMode::overlay) : parent;
+        for (unsigned round = 0; round != 4; ++round) {
+            root.start_transaction();
+            root.set_store("payload", core::Key::none(), core::Value::string(std::string(20000, static_cast<char>('a' + round))));
+            root.commit();
+        }
+        auto native = original.factory.open(root.uuid()).native();
+        auto space = Open::Space::open(fixture.folder, native.spec(), gyldan::mapped::Access::reader);
+        const auto expected = root.version();
+        const auto end = gyldan::generations::Snapshot<Open::Space>::latest(space).allocation_mark().segment();
+        std::vector<gyldan::mapped::SegmentCertificate> certificates;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            certificates = space.certificates();
+            if (certificates.size() + 1 >= b::NumberAccess::raw(end)) { break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        require(!certificates.empty() && certificates.size() + 1 >= b::NumberAccess::raw(end), "native sealing did not finish before simulated restart");
+        auto selection = s::Discovery(fixture.folder).select();
+        const auto old_root = selection.lookup(space.root_identity().file);
+        require(old_root.state == c::LookupState::found, "native source root was missing");
+        std::vector<std::pair<f::PhysicalFile, b::Bytes>> retained;
+        for (const auto& certificate : certificates) {
+            const auto known = selection.lookup(certificate.common.file);
+            require(known.state == c::LookupState::found, "sealed source member was missing");
+            auto file = fixture.folder.open(known.metadata->name, {f::FileAccess::read_only});
+            retained.emplace_back(file.physical(), file.read(b::ByteOffset::zero(), file.length()));
+        }
+        original.resources->retire();
+        return NativeSealedSeed{expected, parent.version(), space.root_identity(), old_root.metadata->physical,
+            journal.physical(), first, last, std::move(certificates), std::move(retained)};
+    }();
+    if (damage) {
+        require(seed.certificates.size() >= damaged_members, "repair fixture has too few sealed targets");
+        for (unsigned index = 0; index < damaged_members; ++index) {
+            const auto selected = s::Discovery(fixture.folder).select().lookup(seed.certificates[index].common.file);
+            require(selected.state == c::LookupState::found, "sealed repair target was missing");
+            std::filesystem::permissions(fixture.path / selected.metadata->name.native(),
+                std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+            auto file = fixture.folder.open(selected.metadata->name);
+            if (truncated) { file.truncate(b::ByteCount::bytes(b::NumberAccess::raw(selected.metadata->layout.body) + 8)); }
+            else { file.write_at(b::ByteOffset::at(8192), b::view_of("corrupted persistent contents")); }
+            file.sync(); file.make_read_only();
+        }
+    }
+    const auto plain = fixture.context();
+    const f::FixedBoot changed(f::BootIdentity::from_bytes(b::view_of("another native recovery boot")));
+    const auto exercise = [&]<class Driver>(typename Driver::Context context) {
+    fixture_phase = "restart at newest sealed publication";
+    auto recovered = Driver::open(context);
+    require(recovered.opened == s::Opened::rebuilt, "changed boot did not report sealed-prefix reconstruction");
+    auto current = recovered.engine.open(b::CountingUuidSource{}, router(recovered.factory));
+    auto current_parent = current->get_handle("main");
+    auto current_root = child ? current_parent.children().front() : current_parent;
+    require(!child || current_parent.version() == seed.parent, "child reconstruction republished its parent");
+    require(current_root.version() == seed.expected && current_root.try_get_store("payload") == core::Value::string(std::string(20000, 'd')),
+        "sealed-prefix reconstruction changed logical state");
+    auto after = s::Discovery(fixture.folder).select();
+    const auto new_root = after.lookup(seed.root.file);
+    require(new_root.state == c::LookupState::found && new_root.metadata->physical != seed.physical,
+        "sealed-prefix recovery did not replace its physical control at the same logical identity");
+    for (std::size_t index = 0; index < seed.certificates.size(); ++index) {
+        const auto found = after.lookup(seed.certificates[index].common.file);
+        require(found.state == c::LookupState::found, "retained seal changed logical file identity");
+        auto file = fixture.folder.open(found.metadata->name, {f::FileAccess::read_only});
+        const bool same_physical = file.physical() == seed.retained[index].first;
+        require(same_physical == !(damage && index < damaged_members) &&
+            file.read(b::ByteOffset::zero(), file.length()) == seed.retained[index].second,
+            "repair changed healthy sealed members or failed to recreate the exact target bytes");
+    }
+    fixture_phase = "fresh live writes after recovered control installation";
+    auto following = Driver::open(context);
+    auto reader = following.engine.open(b::CountingUuidSource{}, router(following.factory));
+    current_root.start_transaction(); current_root.set_store("after-recovery", core::Key::none(), core::Value::string("canonical")); current_root.commit();
+    auto reading_parent = reader->get_handle("main");
+    auto reading_root = child ? reading_parent.children().front() : reading_parent;
+    require(reading_root.try_get_store("after-recovery") == core::Value::string("canonical"),
+        "post-recovery writer remained attached to an unlinked private control");
+    if (child) {
+        current_parent.start_transaction(); current_parent.set_store("parent-after-child", core::Key::none(), core::Value::string("parent still current")); current_parent.commit();
+        require(reading_parent.try_get_store("parent-after-child") == core::Value::string("parent still current"),
+            "child replacement made an unrelated root capture stale");
+    }
+    };
+    if (bounded) {
+        require(!child && !damage, "bounded checkpoint fixture must start from healthy sealed root");
+        tear_checkpoint(fixture);
+        auto fence = std::make_shared<native_fence::State>();
+        fence->journal = seed.journal; fence->first = seed.first; fence->last = seed.last;
+        using Traits = gyldan::mapped::MappedTraits<native_fence::Folder, native_fence::Mapping, f::Reservation, f::FixedBoot>;
+        using Driver = s::NativeOpen<Traits>;
+        typename Driver::Context context{native_fence::Folder(plain.folder, fence), plain.database, plain.stem, plain.root,
+            plain.process, changed, {}, plain.access, plain.options, {}, {}};
+        exercise.template operator()<Driver>(context);
+        require(fence->blocked.load(std::memory_order_relaxed) == 0, "sealed restart or slot repair read a pre-cut record frame");
+    } else {
+        using Traits = gyldan::mapped::MappedTraits<f::DiskFolders::folder, f::Mapping, f::Reservation, f::FixedBoot>;
+        using Driver = s::NativeOpen<Traits>;
+        typename Driver::Context context{plain.folder, plain.database, plain.stem, plain.root, plain.process,
+            changed, {}, plain.access, plain.options, {}, {}};
+        if (interrupted) {
+            auto probe = std::make_shared<OpenProbe>(); probe->fail_old_marked = true;
+            const auto prior = s::Discovery(fixture.folder).select().lookup(seed.root.file);
+            require(prior.state == c::LookupState::found, "sealed recovery control was missing");
+            auto prior_file = fixture.folder.open(prior.metadata->name, {f::FileAccess::read_only});
+            const auto prior_snapshot = gyldan::mapped::inspect_root(prior_file, *prior.metadata);
+            const auto spec = prior_snapshot.unit_spec({plain.stem, {plain.database, plain.root, prior_snapshot.common().parents}});
+            probe->observed = Open::Space::open(fixture.folder, spec, gyldan::mapped::Access::reader);
+            probe->require_unavailable = true;
+            using Interrupted = s::NativeOpen<Traits, f::SystemProcess, OpenWatch>;
+            typename Interrupted::Context watched{plain.folder, plain.database, plain.stem, plain.root, plain.process,
+                changed, {}, plain.access, plain.options, OpenWatch{probe}, {}};
+            fixture_phase = "interrupt sealed physical-control installation";
+            bool stopped = false;
+            try { static_cast<void>(Interrupted::open(watched)); }
+            catch (const std::runtime_error& error) { stopped = std::string_view(error.what()) == "interrupted before activation"; }
+            require(stopped && probe->publications != 0, "sealed recovery did not reach the durable retirement boundary");
+            const auto selected = s::Discovery(fixture.folder).select().lookup(seed.root.file);
+            require(selected.state == c::LookupState::found, "interrupted recovery lost its logical root");
+            auto file = fixture.folder.open(selected.metadata->name, {f::FileAccess::read_only});
+            const auto snapshot = gyldan::mapped::inspect_root(file, *selected.metadata);
+            require(snapshot.physical_recovery() && snapshot.physical_recovery()->phase == gyldan::mapped::PhysicalRecoveryPhase::retiring &&
+                snapshot.availability() == gyldan::mapped::Availability::rebuilding,
+                "interrupted recovery did not retain typed unavailable retirement evidence");
+        }
+        exercise.template operator()<Driver>(context);
+    }
 }
 
 void catchup_visibility_and_durable_activation_restart() {
@@ -257,6 +500,9 @@ void catchup_visibility_and_durable_activation_restart() {
     catch (const std::runtime_error& error) { interrupted = std::string_view(error.what()) == "interrupted before activation"; }
     require(interrupted, "rebuild did not reach the injected durable activation boundary");
     const auto names = fixture.folder.entries();
+    const auto predecessor = s::Discovery(fixture.folder).select().lookup(initial_space.root_identity().file);
+    require(predecessor.state == c::LookupState::found,
+        "interrupted replacement deleted its validated predecessor before activation");
     fixture_phase = "resume durable activation";
     auto resumed = Open::open(fixture.context());
     require(resumed.opened == s::Opened::rebuilt, "durable candidate activation was not resumed");
@@ -271,7 +517,18 @@ int main() {
         empty_bootstrap_reopen_readonly_and_busy_publication();
         journals_alone_rebuild_without_changing_logical_history();
         durable_unpublished_tail_catches_up_and_preflight_precedes_repair();
+        checkpoint_repair_requires_clean_complete_logical_preflight();
+        torn_data_with_untrusted_checkpoint_is_not_destructively_repaired();
         selected_child_rebuild_preserves_parent_and_unrelated_units();
+        changed_boot_retains_sealed_files_and_installs_live_physical_control();
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(true);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(true, true);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(false, false, true);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(true, false, true);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(true, true, true);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(true, false, false, false, 2);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(false, false, false, true);
+        changed_boot_retains_sealed_files_and_installs_live_physical_control(false, false, false, false, 1, true);
         catchup_visibility_and_durable_activation_restart();
     } catch (const std::exception& error) {
         std::cerr << fixture_phase << ": " << error.what() << '\n';

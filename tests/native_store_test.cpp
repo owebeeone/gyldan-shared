@@ -72,8 +72,11 @@ struct Fixture {
     }
     ~Fixture() {
         try {
+            const auto resolved = std::filesystem::weakly_canonical(path);
+            const auto temporary = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+            if (resolved.parent_path() != temporary || !resolved.filename().string().starts_with("shared-native-")) { return; }
             for (const auto& name : folder.entries()) { folder.remove(name); }
-            std::filesystem::remove_all(path);
+            std::filesystem::remove_all(resolved);
         } catch (...) { /* A cleanup failure cannot replace the test result. */ }
     }
 };

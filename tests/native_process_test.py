@@ -32,14 +32,14 @@ def kill(proc):
             proc.kill()
 
 
-def finish(proc, command=None):
+def finish(proc, command=None, expected=0):
     try:
         out, err = proc.communicate(command, timeout=45)
     except subprocess.TimeoutExpired:
         kill(proc)
         out, err = proc.communicate(timeout=10)
         raise AssertionError(("native Shared process timed out", out, err))
-    assert proc.returncode == 0, (proc.args, proc.returncode, out, err)
+    assert proc.returncode == expected, (proc.args, proc.returncode, out, err)
     return out
 
 
@@ -81,6 +81,12 @@ try:
         run("fork", at)
     else:
         print("POSIX fork case is not available; Windows process cases completed")
+    for boundary in ("built", "durable", "visible"):
+        case = at / ("crash-" + boundary)
+        (case / ".gyldan").mkdir(parents=True)
+        run("seed", case)
+        finish(spawn("crash-" + boundary, case), expected=91)
+        run("verify-crash-" + boundary, case)
 finally:
     if holder is not None:
         kill(holder)
@@ -90,4 +96,4 @@ finally:
     assert target.name.startswith("gyldan-shared-process-")
     shutil.rmtree(target, onerror=remove_readonly)
 
-print("Native Shared process writer exclusion, independent units, read-only views and process lifetime passed")
+print("Native Shared process exclusion, independent units, inherited lifetime and abrupt commit recovery passed")

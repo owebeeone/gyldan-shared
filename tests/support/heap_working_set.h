@@ -17,19 +17,24 @@ public:
     enum class Activation { ready, replaced, consumed, not_durable, changed, missing_predecessor };
 private:
     struct State {
+        // PhysicalFile identities remain meaningful while their folder/domain
+        // is pinned. Keeping only the identity lets a later MemoryFolders world
+        // reuse its allocator address and alias an unrelated incarnation.
+        files::MemoryFolder folder;
         HeapSpace heap;
         mapped::UnitSpec spec;
         catalog::CommonHeader common;
         files::BootIdentity boot;
+        files::BootIdentity current_boot;
         mapped::RootLineage lineage;
         std::optional<mapped::RootHead> head;
         std::optional<mapped::RootHead> pending_head;
         std::optional<mapped::ReplayAnchor> staged_anchor;
         bool private_use;
         std::mutex mutex;
-        State(mapped::UnitSpec selected, catalog::CommonHeader header, files::BootIdentity current)
-            : heap(HeapSpace::database(selected.capacity)), spec(std::move(selected)), common(std::move(header)),
-              boot(current), private_use(spec.initial_availability == mapped::Availability::rebuilding) {
+        State(files::MemoryFolder owner, mapped::UnitSpec selected, catalog::CommonHeader header, files::BootIdentity current)
+            : folder(std::move(owner)), heap(HeapSpace::database(selected.capacity)), spec(std::move(selected)), common(std::move(header)),
+              boot(current), current_boot(current), private_use(spec.initial_availability == mapped::Availability::rebuilding) {
             heap.set_boot(current); heap.record_boot();
             lineage.incarnation = spec.incarnation;
             lineage.predecessor = spec.predecessor;
@@ -60,6 +65,11 @@ private:
     static mapped::RootIdentity identity(const State& value) {
         return {value.common.database, value.common.unit, value.spec.set, value.common.file};
     }
+    static std::uint64_t word(generations::PublicationAddress address) noexcept {
+        std::uint64_t result = 0;
+        for (const auto byte : address.bytes()) { result = (result << 8) | byte; }
+        return result;
+    }
 public:
     static constexpr bool sealing_supported = true;
     template<class Boot, class Uuids>
@@ -68,8 +78,8 @@ public:
         catalog::CommonHeader common{catalog::FileKind::root(),
             {catalog::MajorVersion::of(1), catalog::MinorVersion::of(0)}, catalog::CommonVersion::current(),
             spec.naming.handle.database, FileId::from_uuid(uuids.next()), spec.naming.handle.unit,
-            catalog::FileRole::unit_root, catalog::Coordinates::working_set(spec.set), spec.naming.handle.parents, {}};
-        auto owned = std::make_shared<State>(std::move(spec), std::move(common), boot.current());
+            catalog::FileRole::unit_root, catalog::Coordinates::root(spec.set), spec.naming.handle.parents, {}};
+        auto owned = std::make_shared<State>(std::move(folder), std::move(spec), std::move(common), boot.current());
         {
             auto& table = registry(); std::lock_guard held(table.mutex);
             const auto key = std::pair{journal, owned->spec.set};
@@ -78,7 +88,7 @@ public:
             table.incarnations.emplace(key, owned);
         }
         HeapWorkingSpace result(owned);
-        const auto initial = generations::Snapshot<HeapWorkingSpace>::latest(result);
+        const auto initial = generations::Snapshot<HeapSpace>::candidate(owned->heap);
         owned->head = mapped::RootHead{mapped::HeadSequence::first(), initial.address(), initial.generation(), {}};
         if (!owned->private_use) { owned->lineage.intent = owned->head; }
         return result;
@@ -94,7 +104,9 @@ public:
         if (owned->spec.capacity != spec.capacity || owned->common.unit != spec.naming.handle.unit) {
             throw mapped::DatabaseRefused(mapped::Refusal::damaged);
         }
-        owned->heap.set_boot(boot.current());
+        std::lock_guard lifecycle(owned->mutex);
+        owned->current_boot = boot.current();
+        owned->heap.set_boot(owned->current_boot);
         if (access != mapped::Access::rebuilding && owned->heap.availability() != mapped::Availability::ready) {
             throw mapped::DatabaseRefused(mapped::Refusal::rebuilding);
         }
@@ -143,6 +155,7 @@ public:
         HeapSpace::register_allocation(pointer, number, offset, count, header);
     }
     static auto allocation_at(context* pointer, generations::SegmentNumber number, base::ByteOffset offset) {
+        auto owned = state(pointer); std::lock_guard held(owned->mutex);
         return HeapSpace::allocation_at(pointer, number, offset);
     }
     static void check_current(context* pointer) {
@@ -174,10 +187,10 @@ public:
         const auto owned = state(pointer); std::lock_guard held(owned->mutex);
         HeapSpace::abandon_publication(pointer); owned->pending_head.reset(); owned->staged_anchor.reset();
     }
-    mapped::Trust trust() const { return state_->heap.trust(); }
+    mapped::Trust trust() const { std::lock_guard held(state_->mutex); return state_->heap.trust(); }
     mapped::Standing standing() const noexcept { return state_->heap.standing(); }
     mapped::Availability availability() const noexcept { return state_->heap.availability(); }
-    void record_boot() { std::lock_guard held(state_->mutex); state_->heap.record_boot(); }
+    void record_boot() { std::lock_guard held(state_->mutex); state_->boot = state_->current_boot; state_->heap.record_boot(); }
     void mark_rebuilding() { std::lock_guard held(state_->mutex); state_->private_use = true; state_->heap.mark_rebuilding(); }
     void publish_ready() { std::lock_guard held(state_->mutex); state_->private_use = false; state_->heap.publish_ready(); }
     void mark_replaced() { std::lock_guard held(state_->mutex); state_->heap.mark_replaced(); }
@@ -195,7 +208,13 @@ public:
     mapped::RootIdentity root_identity() const { return identity(*state_); }
     mapped::RootSnapshot snapshot() const {
         std::lock_guard held(state_->mutex);
-        return {state_->common, state_->lineage, *state_->head, state_->heap.availability(), state_->heap.standing(),
+        // The actual publication release-store precedes the no-throw provider
+        // notification. A concurrent observer must see that exact head even in
+        // the small interval before the notification retires pending metadata.
+        const auto published = publication(context_handle()).load(std::memory_order_acquire);
+        const auto& head = state_->pending_head && word(state_->pending_head->address) == published
+            ? *state_->pending_head : *state_->head;
+        return {state_->common, state_->lineage, head, state_->heap.availability(), state_->heap.standing(),
             state_->boot, state_->spec.tier, state_->spec.capacity};
     }
     class ActivationToken {

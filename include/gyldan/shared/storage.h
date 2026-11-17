@@ -7,16 +7,25 @@
 #include <utility>
 #include <vector>
 #include <gyldan/core/storage.h>
+#include <gyldan/engine/journal.h>
 #include <gyldan/shared/sealing_failure.h>
 #include <gyldan/shared/types.h>
 
 namespace gyldan::shared {
 using Handle = core::Handle;
 using KeyError = core::KeyError;
+using KeyFault = core::KeyFault;
 using ValueError = core::ValueError;
+using ValueFault = core::ValueFault;
 using StateError = core::StateError;
+using StateFault = core::StateFault;
 using WriterBusy = core::WriterBusy;
 using CommitOutcomeUnknown = core::CommitOutcomeUnknown;
+using JournalError = engine::JournalError;
+using JournalErrorPhase = engine::JournalPhase;
+using JournalResult = engine::JournalResult;
+using Durability = engine::Durability;
+using JournalFailure = engine::JournalFailure;
 
 class Storage {
 public:
@@ -50,6 +59,10 @@ private:
     void require_owner() const {
         if (!core_) { throw StateError(core::StateFault::closed_handle); }
     }
+    void check_access() const {
+        require_owner();
+        if (services_->check) { services_->check(); }
+    }
 public:
     Storage(std::unique_ptr<core::Storage> engine, Services services)
         : services_(std::make_shared<const Services>(std::move(services))),
@@ -72,9 +85,9 @@ public:
         if (services_->check) { services_->check(); }
         return services_->sealing_failures ? services_->sealing_failures() : std::vector<SealingFailure>{};
     }
-    core::Storage& as_core() { require_owner(); return *core_; }
-    const core::Storage& as_core() const { require_owner(); return *core_; }
-    std::unique_ptr<core::Storage> into_core() && { require_owner(); return std::move(core_); }
+    core::Storage& as_core() { check_access(); return *core_; }
+    const core::Storage& as_core() const { check_access(); return *core_; }
+    std::unique_ptr<core::Storage> into_core() && { check_access(); return std::move(core_); }
 };
 
 struct OpenedDatabase {

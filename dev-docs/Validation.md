@@ -4,6 +4,17 @@ Evidence recorded on 17 November 2026 during initial implementation. Full
 cross-platform GCI and complete public-provider qualification remain pending.
 No GitHub Actions were run or checked for this work.
 
+The first full working-source attempt, snapshot `211d36d1a6c4`, exposed a
+portable fixture assumption about moved-from `std::function` ownership and the
+Mac SSH process's 256-descriptor limit during retained native history. The
+fixture now explicitly releases its own callbacks. Mac qualification uses a
+private process-only 4096-descriptor launcher after measuring descriptor drops
+at reopen; this does not alter global OS limits or remove history checks.
+Standalone provider checks also exposed Files' missing sibling dependency-root
+default and MSVC 19.33's need for `/bigobj` on the large Journal test. Both CMake
+issues are corrected. Failed initial results are retained separately from the
+final source qualification.
+
 ## Integrated native evidence
 
 The public `Database` factory and `NativeOpen` controller now compose the
@@ -15,17 +26,33 @@ below; they are not a final all-platform pass.
 | --- | --- |
 | Exported Core conformance | All 16 cases passed on MSVC Debug with actual native storage, including the 1,000-step independent-map oracle and fresh Engine owners on reopen. |
 | Public Shared API | Passed native read-only model/query/history and journal outcome lookup; independently opened writer exclusion; busy-open published snapshots; live refresh with fixed snapshots; read-only physical aliases; renamed mapped members; missing unrelated child journal; copied-location isolation; original mapping-I/O propagation. |
-| Ordinary-heap binding | Passed Engine storage and full private replacement replay on heap segments, exact retained seal extents/checksums, changed boot trust, failed-candidate isolation and retained old snapshots. Actual Catalog/Journal MemoryFolder crash-image replay preserves model version/value; injected journal-sync failure prevents any heap model publication. This uses no OS mapping and is not a claim that every public native controller path has an ordinary-heap equivalent. |
+| Ordinary-heap binding | MSVC Debug and WSL GCC 14 Debug passed the actual public `Database<HeapTraits>` through the same NativeOpen/Factory/Engine: numbered bootstrap and user changes, same-boot open, read-only no effects, changed-boot refusal/rebuild, journal-only reconstruction, failed private candidate isolation and later retry. Real MemoryFolder Catalog, Journal and authority remain in use; no mapped working-copy files are fabricated. Separate heap checks cover exact seals/checksums, old snapshots and durable crash-image replay with source-sync failure before model publication. |
 | Real native processes | MSVC Debug on Windows and GCC 14.3 Debug on WSL passed same-root writer exclusion, published read-only/busy opens, independent child commit while another process holds the root writer, and writer reacquisition after process exit. The WSL run also executed real POSIX fork: inherited read/rollback refuse, destroying inherited objects preserves the parent's lock, a fresh child session still observes WriterBusy, and the parent can roll back afterward. |
 | Composed durable failure | MSVC Debug passed a real confirmed-Journal observer failure through the public Shared facade: precise phase/durability/cause, retained uncached root/child pending reads and fixed views, permanent old-session write/new-handle refusal, all native authority released with old handles alive, fresh recovery and later write without reviving the stale session. |
-| Asynchronous sealing | MSVC Debug passed per-candidate completion gating across independent units, seal-job exclusion, retired-context discard, retained I/O retry and exact background diagnostics. Composed native rollover/restart qualification remains required. |
+| Definite native staging failure | MSVC Debug and WSL GCC 14 Debug passed actual partial native append plus `no_space_on_device`: immediate exact failure, pinned-base reads and pending-only instance removal, sticky explicit-end acknowledgement, independent child writing, then a new successful transaction through the same open session. Adapter/router tests also cover failed recovery sync and later retry without global staling. |
+| Native recovery controller | MSVC Debug and Release passed selected-child reconstruction, captured tail catch-up, interrupted durable activation resume, exact clean torn-checkpoint repair, invalid logical-record refusal before slot writes and torn-native/untrusted-checkpoint refusal with unchanged bytes/names. |
+| Asynchronous sealing | MSVC Debug passed per-candidate completion gating across independent units, seal-job exclusion, retired-context discard, retained I/O retry and exact background diagnostics. A repeated idle-worker handoff verifies progress without another publication. The public native rollover test completed real durable seals without adding a seal barrier to commit. |
+| Certified restart and repair | MSVC Debug passed composed root/child sealed restart, damaged/truncated target-only repair, multiple damaged members, original healthy physical IDs/bytes, same logical root/set/incarnation and later canonical writes/live refresh. A native read fence rejects earlier Root/bootstrap record reads while torn checkpoint slots are repaired from the certified suffix. Final interruption gates and the platform matrix remain separate qualification. |
+| Abrupt native commit exits | MSVC Debug passed real process exit without destructors at state-built, record-durable and state-visible hooks. Fresh processes recover the journal-authoritative value and successfully commit afterward. |
+| Checkpoint storage entry | MSVC Debug passed Generations' cached checkpoint-to-published view in both checking modes, and Engine index/table historic view plus validated writer entry, without changing ordinary latest/begin behavior. |
 | Isolated headers and source rules | Passed on the integrated MSVC Debug tree. Required component test sources are registered explicitly so a missing source cannot silently remove its check. |
 
-Native controller checks cover healthy read/write and read-only opens, busy
-writer behavior, journal-only full reconstruction and native saved-boundary
-replay. Additional selected-child, interrupted-activation, historical-prefix,
-multi-process and fault cases are being integrated; their final results belong
-to the completion evidence once run.
+The extended Mapped suite passed **81/81** with MSVC Release and WSL GCC Debug,
+including certificate corruption/semantic bounds, v1/v2 metadata, exact frozen
+byte/extent verification, read-only original rebind, private retries, suffix
+seals, damaged/truncated target-only repair, physical retirement/retry,
+processes and both consumers. These remain local provider results.
+
+Files passed **67/67** on MSVC Release and WSL GCC Debug, including explicit
+physical pins, temporary images, staged replacement and fork/process checks.
+Catalog passed **53/53** on MSVC Debug/Release and WSL GCC Debug. Journal passed
+**68/68** on MSVC Debug/Release, including bounded certified-suffix checkpoint
+repair with an enforced earlier-frame read fence and stopped-writer orphan
+finalization. Their final filesystem/OS matrix remains separate work.
+
+The immutable `gyldan-alpha-0.0.0` tag captured unfinished work during a source
+freeze. The later passing fixes and integration changes are not retroactive
+qualification of that tag, and the tag is not moved by this implementation.
 
 The first GCI component snapshot was `83191d6b58dc6eae8e9b3ea443bd97dc0341f30e4ad4a4cef5d578eaad86a7be`,
 report `20261117-145742-kn_hhep9`. Debug and Release passed on `rpi`, `rpi-xfs`,
@@ -70,6 +97,21 @@ the full Engine Recovery executable (**1/1**, about 17 seconds).
 The historical-prefix extension then passed its focused MSVC Native Replay
 Plan run (**1/1**), including the public Journal historical-prefix API and
 normal full-tail refusal for an explicitly selected damaged source.
+
+Seeded Native Replay Plan and SourceRules passed together on MSVC Debug,
+**2/2** (about 0.3 seconds). A Files wrapper rejects reads of every earlier
+native Root transaction frame while allowing header and bounded saved-position
+proofs; seeded scans and repeated scheduling succeed through that fence.
+Tests also preserve fixed EOF, refuse incorrect checkpoint counters and native
+preceding identities, classify torn suffixes without repair, reject damaged
+required suffixes, distinguish deterministic genesis from an existing root
+zero state, and use lazy checkpoint UnitDefinition authority for pre-cut child
+births and child-zero states without unrelated child journals. A selected
+child starts at its own seed while required parent ancestry remains a bounded
+historical input. Dependency closure growth cannot adopt frames appended after
+its capture. The same seeded/unseeded executable and SourceRules then passed
+on local WSL GCC 14 Debug, **2/2** (about 0.3 seconds). These focused results do
+not replace the final platform/filesystem GCI matrix.
 
 After the normal checks were wired, `shared_headers_test` compiled every
 standalone public header successfully under the same MSVC Debug toolchain,

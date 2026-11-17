@@ -8,6 +8,7 @@
 #include <gyldan/catalog/inventory.h>
 #include <gyldan/core/identities.h>
 #include <gyldan/journal/types.h>
+#include <gyldan/mapped/types.h>
 
 namespace gyldan::shared {
 using DatabaseId = catalog::DatabaseId;
@@ -19,11 +20,19 @@ using WorkingSetId = catalog::WorkingSetId;
 using JournalPosition = journal::JournalPosition;
 using ByteCount = base::ByteCount;
 using IoError = files::IoError;
+using IoFault = files::IoFault;
+using IoSubject = files::IoSubject;
+using IoFailure = files::IoFailure;
+using SubjectKind = files::SubjectKind;
+using SystemResource = files::SystemResource;
+using WorkingCopyError = mapped::DatabaseRefused;
+using WorkingCopyFault = mapped::Refusal;
 using Uuid = base::Uuid;
 using ChangeNumber = core::ChangeNumber;
 using TransactionOutcome = core::TransactionOutcome;
 using TransactionStatus = core::TransactionStatus;
 using FolderPath = files::FolderPath;
+using FileName = files::FileName;
 
 enum class Access { read_write, read_only };
 enum class Opened { as_found, brought_up_to_date, rebuilt, as_published };

@@ -1,6 +1,7 @@
 // Native process worker. Python owns launch/timeout/IPC scaffolding; the
 // operations being exercised use the public Shared provider and actual files.
 #include <filesystem>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -82,6 +83,45 @@ void verify(const std::filesystem::path& at) {
     root.start_transaction(); root.set_store("after-process", core::Key::none(), core::Value::string("reacquired")); root.commit();
     require(root.try_get_store("after-process") == core::Value::string("reacquired"), "finished process left writer authority occupied");
 }
+struct CrashWatch {
+    struct State { s::Point point = s::Point::state_built; bool armed = false; };
+    std::shared_ptr<State> state = std::make_shared<State>();
+    void reached(s::Point point, s::UnitId) const {
+        if (state->armed && point == state->point) { std::_Exit(91); }
+    }
+};
+struct CrashTraits : s::DiskTraits { using watch = CrashWatch; };
+void crash_commit(const std::filesystem::path& at, std::string_view boundary) {
+    native_process_stage = "abrupt commit boundary";
+    s::Sources<CrashTraits> sources{};
+    if (boundary == "built") { sources.watch.state->point = s::Point::state_built; }
+    else if (boundary == "durable") { sources.watch.state->point = s::Point::record_durable; }
+    else if (boundary == "visible") { sources.watch.state->point = s::Point::state_visible; }
+    else { throw std::runtime_error("unknown crash boundary"); }
+    auto armed = sources.watch.state;
+    f::DiskFolders folders;
+    auto opened = s::Database<CrashTraits>::open(folders, s::FolderPath::from_native(at),
+        s::Access::read_write, {}, std::move(sources));
+    auto root = opened.storage->get_handle("main");
+    root.start_transaction();
+    root.set_store("value", core::Key::none(), core::Value::string("committed after crash"));
+    armed->armed = true;
+    root.commit();
+    throw std::runtime_error("commit failed to reach its requested crash point");
+}
+void verify_crash(const std::filesystem::path& at, std::string_view boundary) {
+    native_process_stage = "fresh process after abrupt commit exit";
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    const auto expected = boundary == "built" ? "published" : "committed after crash";
+    require(root.try_get_store("value") == core::Value::string(expected),
+        "crash recovery disagreed with the journal-before-visible boundary");
+    root.start_transaction();
+    root.set_store("after-crash", core::Key::none(), core::Value::string("new writer"));
+    root.commit();
+    require(root.try_get_store("after-crash") == core::Value::string("new writer"),
+        "abrupt exit leaked writer authority or stopped future journal commits");
+}
 }
 int main(int argc, char** argv) {
     if (argc != 3) { std::cerr << "usage: native_process_test seed|hold|probe|verify|fork path\n"; return 2; }
@@ -93,6 +133,8 @@ int main(int argc, char** argv) {
         else if (action == "probe") { probe(at); }
         else if (action == "verify") { verify(at); }
         else if (action == "fork") { return shared_native_process_fork(at); }
+        else if (action.starts_with("crash-")) { crash_commit(at, std::string_view(action).substr(6)); }
+        else if (action.starts_with("verify-crash-")) { verify_crash(at, std::string_view(action).substr(13)); }
         else { throw std::runtime_error("unknown native process worker mode"); }
     } catch (const std::exception& error) { std::cerr << argv[1] << " at " << native_process_stage << ": " << error.what() << '\n'; return 1; }
 }

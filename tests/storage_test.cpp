@@ -35,6 +35,10 @@ void provider_ownership_and_diagnostics() {
     };
     auto storage = std::make_unique<s::Storage>(
         std::make_unique<core::Storage>(std::make_shared<Provider>(state)), std::move(services));
+    // A moved-from std::function may retain its target on some standard
+    // libraries. Remove this fixture's own callbacks before checking that
+    // the extracted Core value is the only remaining services owner.
+    services = {};
     lifetime.reset();
     require(storage->opened().size() == 1 && !weak.expired(), "public facade lost diagnostics lifetime");
     require(storage->transaction_outcome(id, id).change() == core::ChangeNumber::first(), "native outcome service was bypassed");
@@ -63,8 +67,33 @@ void refusal_precedes_engine_entry() {
     catch (const core::StateError& error) { refused = error.reason() == core::StateFault::closed_handle; }
     require(refused, "moved-from facade remained usable");
 }
+void core_conversions_check_process_before_transferring_ownership() {
+    auto state = std::make_shared<State>();
+    bool inherited = true;
+    s::Storage::Services services;
+    services.check = [&] { if (inherited) { throw s::StateError(s::StateFault::forked_session); } };
+    s::Storage storage(std::make_unique<core::Storage>(std::make_shared<Provider>(state)), std::move(services));
+    const auto refuses = [](auto&& call) {
+        try { call(); }
+        catch (const s::StateError& error) { return error.reason() == s::StateFault::forked_session; }
+        return false;
+    };
+    require(refuses([&] { static_cast<void>(storage.as_core()); })
+        && refuses([&] { static_cast<void>(std::as_const(storage).as_core()); })
+        && refuses([&] { static_cast<void>(std::move(storage).into_core()); }),
+        "inherited facade converted or transferred its Core storage");
+    require(!state->dead && state->lookups == 0, "refused conversion entered or destroyed Engine");
+    inherited = false;
+    auto* original = &storage.as_core();
+    auto retained = std::move(storage).into_core();
+    require(retained.get() == original, "refused ownership transfer lost the original Core value");
+}
 }
 int main() {
-    try { provider_ownership_and_diagnostics(); refusal_precedes_engine_entry(); }
+    try {
+        provider_ownership_and_diagnostics();
+        refusal_precedes_engine_entry();
+        core_conversions_check_process_before_transferring_ownership();
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

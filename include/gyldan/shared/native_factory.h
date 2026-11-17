@@ -60,6 +60,7 @@ public:
         // Admission and ownership happen before durability. Each actual
         // candidate has its own completion ticket, including capacity retries.
         std::function<std::shared_ptr<PublicationWork>(core::Uuid, Space)> publication_work{};
+        std::function<std::optional<typename Native::PrivateSpaces>(const mapped::UnitSpec&)> private_spaces{};
     };
 private:
     struct Entry {
@@ -133,8 +134,9 @@ private:
             return existing;
         }
         auto& supplied = state_->context;
+        auto private_spaces = supplied.private_spaces ? supplied.private_spaces(admitted.spec) : std::nullopt;
         auto entry = std::make_shared<Entry>(Native(supplied.folder, admitted.spec, *supplied.process,
-            supplied.boot, supplied.uuids, admitted.access), std::move(admitted.journal), admitted.opened);
+            supplied.boot, supplied.uuids, admitted.access, std::move(private_spaces)), std::move(admitted.journal), admitted.opened);
         std::lock_guard held(state_->mutex);
         auto [where, inserted] = state_->units.emplace(unit, entry);
         if (inserted && entry->native.spec().naming.handle.parents.empty()) {
@@ -342,10 +344,14 @@ public:
         Borrowing(Borrowing&&) noexcept = default;
         Borrowing& operator=(Borrowing&&) = delete;
         ~Borrowing() {
-            if (entry_) {
-                std::lock_guard held(entry_->mutex);
-                entry_->borrowed_writer.reset();
-            }
+            try {
+                // A recovery callback can fork while this scoped borrowing
+                // exists. Check the proof before touching a copied mutex.
+                if (entry_ && proof_ && proof_->status() != files::LockStatus::inherited) {
+                    std::lock_guard held(entry_->mutex);
+                    entry_->borrowed_writer.reset();
+                }
+            } catch (...) { /* Failed identity checks grant no cleanup authority. */ }
         }
     };
     Borrowing borrow_writing(core::Uuid unit, std::shared_ptr<Proof> proof) const {
@@ -363,6 +369,7 @@ public:
         return Borrowing(entry, std::move(proof));
     }
     core::Uuid root_uuid() const {
+        static_cast<void>(state_->context.session->phase());
         std::lock_guard held(state_->mutex);
         return state_->context.root_unit ? state_->context.root_unit->uuid() : state_->context.database.uuid();
     }
@@ -415,8 +422,9 @@ public:
             const auto* database = inventory.database(context.database);
             const auto journal = database && made.journal.file ? database->find(*made.journal.file) : std::nullopt;
             if (!journal) { throw DatabaseRefused(Refusal::journal_missing, naming.handle.unit); }
+            auto private_spaces = context.private_spaces ? context.private_spaces(made.spec) : std::nullopt;
             auto entry = std::make_shared<Entry>(Native(context.folder, made.spec, *context.process,
-                context.boot, context.uuids), *journal, Opened::as_found, definition,
+                context.boot, context.uuids, mapped::Access::reader, std::move(private_spaces)), *journal, Opened::as_found, definition,
                 std::optional<Lease>(std::move(lease)));
             std::lock_guard held(state_->mutex);
             auto [where, inserted] = state_->units.emplace(definition.id, entry);
@@ -459,6 +467,7 @@ public:
         return {state_->context.folder, entry->journal.name, std::move(proof), state_->context.process};
     }
     std::vector<UnitOpened> opened() const {
+        static_cast<void>(state_->context.session->phase());
         std::lock_guard held(state_->mutex);
         std::vector<UnitOpened> result;
         for (const auto& [id, entry] : state_->units) { result.push_back({catalog::UnitId::from_uuid(id), entry->opened}); }
