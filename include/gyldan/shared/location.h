@@ -27,17 +27,30 @@ template <files::Folders Folders, files::BootSource Boot> class Location {
     Folders folders_;
     Boot boot_;
 
+    FolderPath creation_path(const FolderPath &at, const Options &options) {
+        static_cast<void>(segment_size(options));
+        if (boot_.current().is_none()) {
+            throw DatabaseRefused(Refusal::boot_unknown);
+        }
+        return database_folder(at);
+    }
+
   public:
     using Folder = typename Folders::folder;
 
     Location(Folders folders, Boot boot) : folders_(std::move(folders)), boot_(std::move(boot)) {}
 
     Folder create(const FolderPath &at, const Options &options = {}) {
-        static_cast<void>(segment_size(options));
-        if (boot_.current().is_none()) {
-            throw DatabaseRefused(Refusal::boot_unknown);
+        return folders_.make(creation_path(at, options));
+    }
+
+    files::PreparedFolder<Folder> prepare(const FolderPath &at, const Options &options) {
+        const auto path = creation_path(at, options);
+        if constexpr (requires { folders_.prepare(path, options.directory_durability); }) {
+            return folders_.prepare(path, options.directory_durability);
+        } else {
+            return {folders_.make(path)};
         }
-        return folders_.make(database_folder(at));
     }
 
     std::optional<Folder> observe(const FolderPath &at) {

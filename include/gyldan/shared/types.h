@@ -3,6 +3,7 @@
 #include <concepts>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #include <gyldan/catalog/inventory.h>
@@ -33,12 +34,41 @@ using TransactionOutcome = core::TransactionOutcome;
 using TransactionStatus = core::TransactionStatus;
 using FolderPath = files::FolderPath;
 using FileName = files::FileName;
+using DirectoryCreationPolicy = files::DirectoryCreationPolicy;
 
 enum class Access { read_write, read_only };
 enum class Opened { as_found, brought_up_to_date, rebuilt, as_published };
 
 struct Options {
     std::optional<ByteCount> segment_size;
+    DirectoryCreationPolicy directory_durability = DirectoryCreationPolicy::required;
+};
+
+enum class CreationWarningCode { refs_directory_durability_unconfirmed };
+
+struct CreationWarning {
+    CreationWarningCode code;
+    FolderPath path;
+};
+
+class CreationSyncError : public IoError {
+    DatabaseId database_;
+    std::string message_;
+
+  public:
+    CreationSyncError(const IoError &cause, DatabaseId database)
+        : IoError(cause), database_(database),
+          message_(std::string(cause.what()) +
+                   ". Database files were published before the final directory flush. "
+                   "Check the catalog before retrying.") {}
+
+    DatabaseId database() const noexcept {
+        return database_;
+    }
+
+    const char *what() const noexcept override {
+        return message_.c_str();
+    }
 };
 
 struct UnitOpened {

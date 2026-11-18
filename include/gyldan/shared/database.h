@@ -125,7 +125,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                                  Options options = {}, Sources<Traits> sources = {}) {
         // Capacity and boot refusal precede even durable directory creation.
         Location location(folders, sources.boot);
-        auto folder = location.create(at, options);
+        auto prepared = location.prepare(at, options);
+        auto folder = std::move(prepared.folder);
         auto process = std::make_shared<const Process>(std::move(sources.process));
         auto control = std::make_shared<Control>(Access::read_write, process);
         const auto database = DatabaseId::from_uuid(sources.uuids.next());
@@ -136,6 +137,22 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         UnitFiles<Space, Folder, Boot, Uuids, Observer> files(folder, sources.boot, sources.uuids,
                                                               sources.watch);
         auto made = files.create({stem, {database, root, {}}}, creation.proof(), options);
+        std::vector<CreationWarning> warnings;
+        if (prepared.finish_best_effort) {
+            try {
+                prepared.finish_best_effort();
+            } catch (const files::NotFound &error) {
+                throw CreationSyncError(
+                    IoError(IoFault::sync_folder,
+                            std::make_error_code(std::errc::no_such_file_or_directory),
+                            error.subject()),
+                    database);
+            } catch (const IoError &error) {
+                throw CreationSyncError(error, database);
+            }
+            warnings.push_back(
+                {CreationWarningCode::refs_directory_durability_unconfirmed, database_folder(at)});
+        }
         creation.release();
         static_cast<void>(made);
         opened->retire();
@@ -181,11 +198,13 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         GYLDAN_LOG_INFO(logging->logger("shared"), "database.open_completed", "disposition",
                         native.opened);
         const auto diagnostics = native.resources;
-        return assemble(
+        auto result = assemble(
             std::move(native.factory), std::move(sources.uuids), std::move(sources.watch),
             std::move(folder), database, native.opened, std::move(native.resources),
             std::move(process), std::move(native.engine),
             [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging));
+        result.creation_warnings = std::move(warnings);
+        return result;
     }
 
     static OpenedDatabase open(Folders &folders, const FolderPath &at, DatabaseSelector selector,

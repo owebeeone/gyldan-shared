@@ -30,8 +30,35 @@ struct Watch {
     }
 };
 
+struct CreationFlush {
+    bool fail = false;
+    int calls = 0;
+};
+
+struct TestFolders : f::MemoryFolders {
+    std::shared_ptr<CreationFlush> flush = std::make_shared<CreationFlush>();
+
+    f::PreparedFolder<f::MemoryFolder> prepare(const f::FolderPath &path,
+                                               f::DirectoryCreationPolicy policy) {
+        auto prepared = f::MemoryFolders::prepare(path, policy);
+        if (policy == f::DirectoryCreationPolicy::allow_best_effort) {
+            prepared.finish_best_effort = [folder = prepared.folder, path, state = flush] {
+                ++state->calls;
+                require(s::Discovery(folder).list().size() == 1,
+                        "second flush must run after publishing the database");
+                if (state->fail) {
+                    throw f::IoError(f::IoFault::sync_folder,
+                                     std::make_error_code(std::errc::io_error),
+                                     f::IoSubject::folder(path.native()));
+                }
+            };
+        }
+        return prepared;
+    }
+};
+
 struct HeapTraits {
-    using folders = f::MemoryFolders;
+    using folders = TestFolders;
     using boot = f::FixedBoot;
     using process = f::FixedProcess;
     using uuid_source = s::SharedUuidSource<b::CountingUuidSource>;
@@ -55,7 +82,7 @@ f::BootIdentity boot(std::string_view value) {
 }
 
 struct Fixture {
-    f::MemoryFolders folders;
+    TestFolders folders;
     f::FolderPath at = f::FolderPath::from_native("public-heap");
     HeapTraits::uuid_source uuids;
     Watch watch;
@@ -85,6 +112,34 @@ struct Fixture {
         return folders.open(s::database_folder(at));
     }
 };
+
+void best_effort_creation_flush_reports_success_and_late_error() {
+    for (bool fail : {false, true}) {
+        Fixture fixture;
+        fixture.folders.flush->fail = fail;
+        const s::Options options{gyldan::generations::SegmentSize::smallest().bytes(),
+                                 s::DirectoryCreationPolicy::allow_best_effort};
+        bool failed = false;
+        try {
+            auto made =
+                Database::create(fixture.folders, fixture.at, s::DatabaseStem::from_text("heap"),
+                                 options, fixture.sources());
+            require(made.creation_warnings.size() == 1 &&
+                        made.creation_warnings.front().code ==
+                            s::CreationWarningCode::refs_directory_durability_unconfirmed,
+                    "successful best effort did not report the warning");
+        } catch (const s::CreationSyncError &error) {
+            const auto entries = Database::list(fixture.folders, fixture.at, fixture.sources());
+            require(error.fault() == f::IoFault::sync_folder &&
+                        error.code() == std::errc::io_error && entries.size() == 1 &&
+                        entries.front().database == error.database(),
+                    "late sync failure lost its published database or I/O context");
+            failed = true;
+        }
+        require(failed == fail && fixture.folders.flush->calls == 1,
+                "second flush did not run exactly once or failed unexpectedly");
+    }
+}
 
 using Image = std::map<std::filesystem::path, b::Bytes>;
 
@@ -241,6 +296,7 @@ void failed_candidate_preserves_old_payload_and_generation() {
 int main() {
     try {
         create_open_and_readonly_policy();
+        best_effort_creation_flush_reports_success_and_late_error();
         missing_and_changed_boot_rebuild_with_retained_views();
         failed_candidate_preserves_old_payload_and_generation();
     } catch (const s::DatabaseRefused &error) {

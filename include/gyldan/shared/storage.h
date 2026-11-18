@@ -188,6 +188,7 @@ struct OpenedDatabase {
     std::unique_ptr<Storage> storage;
     Opened opened;
     DatabaseId database;
+    std::vector<CreationWarning> creation_warnings{};
 };
 
 inline std::filesystem::path enable_logging(Storage &database,
