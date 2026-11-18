@@ -173,7 +173,6 @@ struct JournalFixture {
     Lock lock{typename Lock::name_type{folder, f::FileName::from_native("writer.lock")}};
     f::FileName name = f::FileName::from_native("bridge.jrnl");
     std::unique_ptr<j::JournalWriter<Traits>> writer;
-    std::optional<j::JournalPosition> beginning;
 
     JournalFixture() {
         c::Catalog<c::CatalogTraits<Folder>> catalog(folder, s::discovery_kind_readers());
@@ -193,14 +192,16 @@ struct JournalFixture {
         name = made.name;
         writer = std::make_unique<j::JournalWriter<Traits>>(j::JournalWriter<Traits>::open(
             folder.open(name), lock, process, j::FileReopener<Folder>{&folder, name}));
-        beginning = writer->position();
     }
 
-    auto commit() {
-        auto tx = writer->begin(j::TransactionId::from_uuid(uuid(20)));
+    auto commit(unsigned number = 20) {
+        const auto previous = writer->last_commit();
+        const auto before = writer->position();
+        const auto id = j::TransactionId::from_uuid(uuid(number));
+        auto tx = writer->begin(id);
         tx.add(b::view_of("record"));
         tx.commit(b::view_of("commit"));
-        return s::RecoveryAnchor{*beginning, {}, j::TransactionId::from_uuid(uuid(20))};
+        return s::RecoveryAnchor{before, previous, id};
     }
 };
 
@@ -221,9 +222,17 @@ struct JournalSource {
         ++tails;
         return fixture.writer->last_commit();
     }
+
+    bool latest_commit_follows(const j::JournalPosition &before,
+                               std::optional<j::TransactionId> previous, j::TransactionId own) {
+        ++boundaries;
+        const auto reader = j::JournalReader<JournalFixture::Folder::file>::open(
+            fixture.folder.open(fixture.name, {f::FileAccess::read_only}));
+        return reader.latest_commit_follows(before, previous, own, fixture.writer->position());
+    }
 };
 
-void checkpoint_generation_precedes_journal_fast_path() {
+void journal_fast_path_validates_mapped_checkpoint_and_adjacency() {
     JournalFixture fixture;
     const auto anchor = fixture.commit();
     require(s::recovery_anchor(s::mapped_replay_anchor(anchor)) == anchor,
@@ -255,6 +264,23 @@ void checkpoint_generation_precedes_journal_fast_path() {
     });
     require(source.boundaries == 1 && source.tails == 1,
             "wrong represented attempt reached journal fast path");
+
+    const auto intervening = fixture.commit(21);
+    const auto latest = fixture.commit(22);
+    auto skipped = intervening;
+    skipped.own = latest.own;
+    native_head.anchor = s::mapped_replay_anchor(skipped);
+    lineage.intent = native_head;
+    const m::RootSnapshot mismatched{old.common(),   lineage, native_head, old.availability(),
+                                     old.standing(), boot(),  old.tier(),  old.capacity()};
+    bool rejected = false;
+    try {
+        static_cast<void>(s::mapped_journal_state(source, mismatched, generation, skipped));
+    } catch (const s::RecoveryRefused &error) {
+        rejected = error.fault() == s::RecoveryFault::journal_mismatch &&
+                   error.position() == skipped.before;
+    }
+    require(rejected, "matching Mapped anchor and tail hid an intervening commit");
 }
 
 void catalog_selection_assembles_only_chosen_ready_unit() {
@@ -436,7 +462,7 @@ void physical_retirement_preserves_logical_selection() {
 int main() {
     try {
         opaque_conversion_and_durable_activation_evidence();
-        checkpoint_generation_precedes_journal_fast_path();
+        journal_fast_path_validates_mapped_checkpoint_and_adjacency();
         catalog_selection_assembles_only_chosen_ready_unit();
         physical_retirement_preserves_logical_selection();
     } catch (const std::exception &failure) {

@@ -170,8 +170,8 @@ inline void verify_mapped_checkpoint(const mapped::RootSnapshot &snapshot,
 }
 enum class MappedJournalState { current, needs_catch_up };
 
-// Source has already been prepared under authority. Boundary verification is
-// Journal's public proof; this helper reads no journal records. Initial-child
+// Source has already been prepared under authority. Journal proves the saved
+// boundary and its adjacency to the latest commit. Initial-child
 // adoption still needs the receiver's ordinary verify_initial policy.
 template <class Source>
 MappedJournalState mapped_journal_state(Source &source, const mapped::RootSnapshot &snapshot,
@@ -179,9 +179,12 @@ MappedJournalState mapped_journal_state(Source &source, const mapped::RootSnapsh
                                         const std::optional<RecoveryAnchor> &represented) {
     verify_mapped_checkpoint(snapshot, captured_generation, represented);
     if (represented) {
+        if (source.latest_transaction() == represented->own) {
+            recovery_detail::verify_latest_successor(source, *represented);
+            return MappedJournalState::current;
+        }
         source.verify_boundary(represented->before, represented->previous);
-        return source.latest_transaction() == represented->own ? MappedJournalState::current
-                                                               : MappedJournalState::needs_catch_up;
+        return MappedJournalState::needs_catch_up;
     }
     return source.latest_transaction() ? MappedJournalState::needs_catch_up
                                        : MappedJournalState::current;

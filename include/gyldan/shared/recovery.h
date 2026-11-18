@@ -92,6 +92,12 @@ class PublishedRecoveryFailure : public std::runtime_error {
 };
 
 namespace recovery_detail {
+template <class Source> void verify_latest_successor(Source &source, const RecoveryAnchor &anchor) {
+    if (!source.latest_commit_follows(anchor.before, anchor.previous, anchor.own)) {
+        throw RecoveryRefused(RecoveryFault::journal_mismatch, anchor.before);
+    }
+}
+
 inline void require_clean(const journal::JournalEnded &ended) {
     if (ended.end == journal::JournalEnd::damaged) {
         throw journal::JournalDamaged(ended.found, ended.good_end);
@@ -106,6 +112,8 @@ inline void require_clean(const journal::JournalEnded &ended) {
 //   prepare()                         validate/repair the journal under authority
 //   verify_boundary(position, id?)    Journal-owned verification of the saved
 //                                    preceding commit, or its initial boundary
+//   latest_commit_follows(position, id?, id) -> bool; verify boundary and
+//                                    prove its next commit is the durable tail
 //   latest_transaction() -> optional<journal::TransactionId>
 //   beginning_position() -> journal::JournalPosition
 //   capture(optional<position>) -> an owned JournalReader-like fixed-end value
@@ -132,11 +140,12 @@ RecoveryResult catch_up(Source &source, const std::optional<RecoveryAnchor> &rep
                         Receiver &receiver) {
     source.prepare();
     if (represented) {
-        source.verify_boundary(represented->before, represented->previous);
         if (source.latest_transaction() == represented->own) {
+            recovery_detail::verify_latest_successor(source, *represented);
             receiver.verify_current(*represented);
             return {RecoveryDisposition::as_found, AppliedChanges::none(), represented};
         }
+        source.verify_boundary(represented->before, represented->previous);
     } else {
         receiver.verify_initial();
         if (!source.latest_transaction()) {

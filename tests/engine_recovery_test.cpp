@@ -146,6 +146,11 @@ template <class Source> struct ObservedSource {
         return source.latest_transaction();
     }
 
+    bool latest_commit_follows(const j::JournalPosition &before,
+                               std::optional<j::TransactionId> previous, j::TransactionId own) {
+        return source.latest_commit_follows(before, previous, own);
+    }
+
     auto beginning_position() {
         return source.beginning_position();
     }
