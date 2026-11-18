@@ -181,6 +181,12 @@ always be made again from them.
   (FILES-25 and FILES-26 there), before any file is made in it. Opening and
   listing never make a folder: a place with no `.gyldan` folder holds no
   database (SHR-16).
+  An explicit creation option permits Files' local ReFS best effort route.
+  Shared completes the second directory flush after the initial database files
+  are published and before acknowledging creation. The result carries the
+  directory durability warning only when that route was used. If the second
+  flush fails, return the underlying I/O failure and the published database
+  ID so the caller can inspect the catalog before retrying.
 - **SHR-97.** A configured segment size that no segment may have, given to
   a create or to an open to read and write, is refused with gyldan-core's
   value error before anything is made or changed. Leaving the size out
