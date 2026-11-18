@@ -100,6 +100,14 @@ struct Source {
         return fixture.writer->last_commit();
     }
 
+    bool latest_commit_follows(const j::JournalPosition &before,
+                               std::optional<j::TransactionId> previous,
+                               j::TransactionId own) const {
+        const auto reader = j::JournalReader<Fixture::File>::open(
+            fixture.folder.open(fixture.filename, {f::FileAccess::read_only}));
+        return reader.latest_commit_follows(before, previous, own, fixture.writer->position());
+    }
+
     auto beginning_position() const {
         return *fixture.beginning;
     }
@@ -238,6 +246,11 @@ template <class Native> struct TrackedReplaySource {
         return native.latest_transaction();
     }
 
+    bool latest_commit_follows(const j::JournalPosition &before,
+                               std::optional<j::TransactionId> previous, j::TransactionId own) {
+        return native.latest_commit_follows(before, previous, own);
+    }
+
     auto beginning_position() {
         return native.beginning_position();
     }
@@ -357,6 +370,28 @@ void mismatch_is_not_repaired_by_applying_some_other_history() {
         refused = true;
     }
     require(refused && source.barriers == 0, "prior identity mismatch was ignored");
+}
+
+void latest_identity_does_not_hide_an_intervening_commit() {
+    Fixture fixture;
+    fixture.commit(1, "one");
+    fixture.commit(2, "two");
+    fixture.commit(3, "three");
+    Source source{fixture};
+    auto skipped = fixture.anchor(1);
+    skipped.own = transaction(3);
+    Receiver receiver{source, {"one", "three"}, skipped};
+    bool refused = false;
+    try {
+        static_cast<void>(s::catch_up(source, receiver.latest, receiver));
+    } catch (const s::RecoveryRefused &failure) {
+        refused = failure.fault() == s::RecoveryFault::journal_mismatch &&
+                  failure.position() == skipped.before;
+    }
+    require(refused && receiver.latest == skipped &&
+                receiver.values == std::vector<std::string>{"one", "three"} &&
+                source.barriers == 0 && receiver.preflighted == 0 && receiver.aborts == 0,
+            "matching tail identity hid an intervening commit or touched the working copy");
 }
 
 void failed_candidate_keeps_good_prefix_and_retries_idempotently() {
@@ -562,6 +597,7 @@ int main() {
         complete_and_incremental_recovery_use_native_positions();
         all_dependencies_and_input_sync_precede_mutation();
         mismatch_is_not_repaired_by_applying_some_other_history();
+        latest_identity_does_not_hide_an_intervening_commit();
         failed_candidate_keeps_good_prefix_and_retries_idempotently();
         visible_publication_failure_never_rolls_back_its_candidate();
         captured_reader_never_chases_a_later_append();

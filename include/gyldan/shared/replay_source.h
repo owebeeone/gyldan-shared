@@ -46,6 +46,12 @@ template <class Adapter, class ReaderFactory> class ReplaySource {
         capture().verify_position(position, preceding);
     }
 
+    bool latest_commit_follows(const journal::JournalPosition &before,
+                               std::optional<journal::TransactionId> preceding,
+                               journal::TransactionId latest) {
+        return capture().latest_commit_follows(before, preceding, latest, position());
+    }
+
     std::optional<journal::TransactionId> latest_transaction() {
         return adapter_.last_commit();
     }
