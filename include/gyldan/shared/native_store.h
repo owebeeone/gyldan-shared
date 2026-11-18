@@ -91,8 +91,14 @@ class NativeUnitStorage {
         std::optional<PrivateSpaces> private_spaces;
         Space reader_space;
         std::shared_ptr<BorrowedProof> reader_proof;
-        std::shared_ptr<Base> reader_base;
-        Backend reader;
+        struct Reader {
+            std::shared_ptr<Base> base;
+            Backend backend;
+
+            Reader(Space space, std::shared_ptr<BorrowedProof> proof)
+                : base(make_base(std::move(space), std::move(proof))), backend(base) {}
+        };
+        std::shared_ptr<Reader> reader;
         std::mutex active_mutex;
         std::weak_ptr<WriterPresence> active_writer;
 
@@ -105,7 +111,36 @@ class NativeUnitStorage {
               reader_space(private_spaces ? private_spaces->latest()
                                           : Space::open(folder, spec, use, boot, uuids)),
               reader_proof(std::make_shared<BorrowedProof>()),
-              reader_base(make_base(reader_space, reader_proof)), reader(reader_base) {}
+              reader(std::make_shared<Reader>(reader_space, reader_proof)) {}
+
+        std::shared_ptr<Reader> capture_reader() {
+            auto selected = std::atomic_load_explicit(&reader, std::memory_order_acquire);
+            if (selected) {
+                return selected;
+            }
+            auto fresh = std::make_shared<Reader>(
+                Space::open(folder, spec, access.load(std::memory_order_acquire), boot, uuids),
+                reader_proof);
+            if (std::atomic_compare_exchange_strong_explicit(
+                    &reader, &selected, fresh, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return fresh;
+            }
+            return selected;
+        }
+
+        void retire_reader(std::shared_ptr<Reader> selected) noexcept {
+            // A failed candidate may have populated holder indexes beyond the
+            // published frontier. Those bytes can be reused with another layout.
+            // Older captures only access the immutable prefix and remain valid.
+            std::atomic_compare_exchange_strong_explicit(
+                &reader, &selected, std::shared_ptr<Reader>{}, std::memory_order_acq_rel,
+                std::memory_order_acquire);
+        }
+
+        bool current_reader(const std::shared_ptr<Reader> &selected) const noexcept {
+            return std::atomic_load_explicit(&reader, std::memory_order_acquire) == selected;
+        }
 
         void check_process() const {
             if (process.current() != born) {
@@ -447,12 +482,25 @@ class NativeUnitStorage {
         View commit_with_space(Hook &&before_visible, ObserveSpace &&observe_space) {
             require_open();
             for (;;) {
+                std::shared_ptr<typename Context::Reader> retained_reader;
                 try {
                     // Retention/queue allocation belongs before the journal
                     // durability hook, and repeats if capacity replaces this
                     // mapped context. The observer never runs after visibility.
                     std::invoke(observe_space, *space_);
-                    auto result = writer_->commit([&] {
+                    std::optional<View> retained;
+                    auto result = writer_->commit([&](const typename Base::published &candidate) {
+                        if (!context_->private_spaces) {
+                            // History needs immutable roots, not a fresh set of
+                            // segment indexes and mappings for every commit.
+                            // Prepare against the same incarnation while writer
+                            // authority is held, before making the journal durable.
+                            context_->check_current();
+                            retained_reader = context_->capture_reader();
+                            retained.emplace(retained_reader->backend.latest_from_checkpoint(
+                                candidate.snapshot().checkpoint()));
+                            context_->check_current();
+                        }
                         hook_started_ = true;
                         proof_->check();
                         std::invoke(before_visible);
@@ -462,8 +510,11 @@ class NativeUnitStorage {
                     writer_.reset();
                     lease_.reset();
                     presence_.reset();
-                    return result;
+                    return retained ? std::move(*retained) : std::move(result);
                 } catch (const mapped::DatabaseRefused &error) {
+                    if (retained_reader) {
+                        context_->retire_reader(retained_reader);
+                    }
                     if (changed_publication()) {
                         published_ = true;
                         closed_ = true;
@@ -480,6 +531,9 @@ class NativeUnitStorage {
                     close_failed_hook();
                     throw;
                 } catch (...) {
+                    if (retained_reader) {
+                        context_->retire_reader(retained_reader);
+                    }
                     if (changed_publication()) {
                         published_ = true;
                         closed_ = true;
@@ -526,15 +580,23 @@ class NativeUnitStorage {
             context_->check_current();
             const auto before = Space::publication(context_->reader_space.context_handle())
                                     .load(std::memory_order_acquire);
-            auto view = context_->reader.latest();
-            context_->check_current();
-            const auto after = Space::publication(context_->reader_space.context_handle())
-                                   .load(std::memory_order_acquire);
-            // An unavailable replay interval may begin and end during one
-            // capture. Its intermediate roots must not escape after ready is
-            // restored; retry against the final stable publication instead.
-            if (before == after) {
-                return view;
+            const auto reader = context_->capture_reader();
+            try {
+                auto view = reader->backend.latest();
+                context_->check_current();
+                const auto after = Space::publication(context_->reader_space.context_handle())
+                                       .load(std::memory_order_acquire);
+                // Replay or candidate retirement may span this capture. Only
+                // a current reader with a stable publication may escape.
+                if (before == after && context_->current_reader(reader)) {
+                    return view;
+                }
+            } catch (...) {
+                if (context_->current_reader(reader)) {
+                    throw;
+                }
+                // A retired candidate's cache may cover bytes already reused
+                // by another writer. Retry through the fresh reader instead.
             }
         }
     }

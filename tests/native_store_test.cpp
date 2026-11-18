@@ -3,6 +3,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <gyldan/shared/native_store.h>
 #include <gyldan/shared/working_set_mapped.h>
 
@@ -157,6 +158,100 @@ void snapshots_and_transaction_scoped_locks() {
     const auto previous = newer.previous();
     require(previous && text(*previous->get(bytes("book"))) == "first",
             "publication chain lost prior state");
+}
+
+void retained_publications_release_writer_mappings() {
+    Fixture fixture;
+    std::vector<Native::View> views;
+    {
+        Native storage(fixture.folder, specification());
+        for (unsigned index = 0; index < 24; ++index) {
+            std::weak_ptr<Space::context> writer_context;
+            {
+                auto tx = storage.begin();
+                tx->put(bytes("value"), bytes(std::to_string(index)));
+                writer_context = tx->space().pin();
+                views.push_back(tx->commit());
+            }
+            require(writer_context.expired(),
+                    "retained publication pinned a private writer mapping context");
+            for (unsigned prior = 0; prior <= index; ++prior) {
+                require(text(*views[prior].get(bytes("value"))) == std::to_string(prior),
+                        "shared reader changed a retained publication");
+            }
+        }
+    }
+    // Captures must own the shared reader even after Native itself is gone.
+    for (unsigned index = 0; index < views.size(); ++index) {
+        require(text(*views[index].get(bytes("value"))) == std::to_string(index),
+                "publication outlived neither its writer nor its storage owner");
+        const auto previous = views[index].previous();
+        require(index == 0 ? !previous
+                           : previous && text(*previous->get(bytes("value"))) ==
+                                             std::to_string(index - 1),
+                "shared reader lost immutable publication history");
+    }
+}
+
+void retained_view_preparation_failure_precedes_durability() {
+    Fixture fixture;
+    using Observed = s::NativeUnitStorage<m::MappedTraits<f::DiskFolders::folder, ObservedMapping>>;
+    Observed storage(fixture.folder, specification());
+    const auto before = storage.latest();
+    auto tx = storage.begin();
+    tx->put(bytes("value"), bytes("not durable"));
+    ObservedMapping::fail_next = true;
+    unsigned durable_hooks = 0;
+    bool failed = false;
+    try {
+        static_cast<void>(tx->commit([&] { ++durable_hooks; }));
+    } catch (const f::IoError &) {
+        failed = true;
+    }
+    require(failed && !ObservedMapping::fail_next,
+            "reader preparation mapping failure was not exercised");
+    require(durable_hooks == 0, "reader preparation failed after the durability hook");
+    require(storage.latest().generation() == before.generation(),
+            "reader preparation failure published a private generation");
+    tx->abort();
+    auto retry = storage.begin();
+    retry->put(bytes("value"), bytes("committed"));
+    const auto committed = retry->commit([&] { ++durable_hooks; });
+    require(durable_hooks == 1 && text(*committed.get(bytes("value"))) == "committed",
+            "reader preparation failure prevented a fresh commit");
+    require(before.empty(), "failed candidate changed a retained empty view");
+}
+
+void abandoned_candidates_do_not_poison_shared_reader_indexes() {
+    Fixture fixture;
+    Native storage(fixture.folder, specification());
+    std::vector<Native::View> views;
+    for (unsigned index = 0; index < 12; ++index) {
+        auto failed = storage.begin();
+        // Vary reused allocation boundaries, including segment rollover.
+        const std::string abandoned(8000 + index * 3701, 'x');
+        failed->put(bytes("abandoned-" + std::to_string(index)), bytes(abandoned));
+        bool refused = false;
+        try {
+            static_cast<void>(failed->commit([] { throw std::runtime_error("durability refused"); }));
+        } catch (const std::runtime_error &) {
+            refused = true;
+        }
+        require(refused, "durability refusal was not exercised");
+        auto retry = storage.begin();
+        const std::string kept(101 + index * 19, static_cast<char>('a' + index));
+        retry->put(bytes("kept"), bytes(kept));
+        views.push_back(retry->commit());
+        require(text(*views.back().get(bytes("kept"))) == kept,
+                "abandoned candidate poisoned a later reader holder index");
+        require(!views.back().get(bytes("abandoned-" + std::to_string(index))),
+                "abandoned candidate became visible");
+        for (unsigned prior = 0; prior < index; ++prior) {
+            require(text(*views[prior].get(bytes("kept"))) ==
+                        std::string(101 + prior * 19, static_cast<char>('a' + prior)),
+                    "retiring a candidate reader invalidated an older snapshot");
+        }
+    }
 }
 
 void rollback_reuses_allocations_without_stale_bytes() {
@@ -414,6 +509,9 @@ void native_head_keeps_journal_anchor_across_capacity_retries() {
 int main() {
     try {
         snapshots_and_transaction_scoped_locks();
+        retained_publications_release_writer_mappings();
+        retained_view_preparation_failure_precedes_durability();
+        abandoned_candidates_do_not_poison_shared_reader_indexes();
         rollback_reuses_allocations_without_stale_bytes();
         independent_unit_authority_and_capacity_retry();
         admission_failure_and_throwing_hook_do_not_publish();

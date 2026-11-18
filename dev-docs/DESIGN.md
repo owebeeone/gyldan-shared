@@ -883,6 +883,22 @@ already returned by value remain ordinary caller-owned values. A fixed view's
 logical historical guarantee permits its original state or a named replacement
 refusal under SHR-58; it never reads the replacement's bytes as its own state.
 
+Normal native commit views share the unit's stable reader context. While the
+writer still holds exclusion, Generations supplies the prepared candidate to
+its pre-publication hook. Shared binds that candidate's checkpoint to the
+same-incarnation reader and prepares the immutable Engine view before invoking
+the journal durability hook. It exposes that view only after successful
+publication. Retained history therefore pins its captured roots and the shared
+reader, rather than a separate set of mapping tables and segment allocation
+indexes for every committed writer. Reader preparation failure precedes
+durability and visibility. Recovery-only private spaces retain their existing
+checkpoint/provenance-specific view ownership.
+If candidate preparation or its durability hook fails, retire that reader from
+future live captures: its holder indexes may include unpublished allocations
+whose bytes a later writer reuses differently. Already captured older views
+retain their reader and immutable published prefix. The next live capture
+opens a fresh reader; successful commits continue sharing the current reader.
+
 A query started inside a transaction additionally retains the engine's immutable
 copy of pending logical edits, schema and creations at that transaction revision.
 Its cursor preserves matching state and supplies complete instance/concept and
