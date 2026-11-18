@@ -555,6 +555,31 @@ always be made again from them.
 - **SHR-66.** A child made by one process is listed, read and written by
   every other process that has the database open, without that process
   opening the database again.
+
+  A live child lookup refreshes the parent's published child list. The
+  opening inventory can help locate the child's files. If the lookup misses
+  or a required file disappears between discovery and attachment, Shared
+  obtains one fresh Catalog scan and refreshes the parent's published state
+  before retrying. Catalog treats a file that disappears during its scan as
+  absent (CAT-38). The retry uses the same admission checks as the first
+  attempt.
+
+  If the refreshed parent does not list the child, an explicit lookup
+  returns the normal unknown-handle error. If the parent still lists it
+  and the required files are missing, Shared returns the applicable
+  missing-file refusal. Damage and other I/O failures keep their existing
+  reporting. This discovery is on demand. It requires no file watcher or
+  background polling and adds no guarantee for external edits to database
+  files.
+
+  When a rescan covers files an existing live session is using, a required
+  published journal or segment that remains missing is a storage error.
+  A different physical file claiming the same file UUID is refused as
+  `files_replaced`. For an unexpected loss or replacement, refuse the
+  operation and make the session stale under the lifecycle rules of SHR-100.
+  Do not switch the session to a replacement file or write an abort record
+  to it. If an in-progress commit's outcome cannot be established, apply
+  SHR-32. Coordinated rebuilds retain their existing rules (SHR-53, SHR-58).
 - **SHR-67.** A child's journal exists and is durable, under a durable name,
   before the record of its making is written in the parent's journal. A
   prepared journal whose child has no committed creation record is not an
@@ -1076,6 +1101,15 @@ the tests use it.
   - two processes committing in different units at the same time (SHR-62);
   - a child made by one process, then listed and written by another that was
     open before the child was made (SHR-66);
+  - a child lookup missing from the opening inventory, and a required file
+    disappearing between discovery and attachment. Verify a single rescan,
+    successful attachment when the published child is available, and the
+    appropriate refusal when the child or its required file remains absent
+    (SHR-66);
+  - a rescan finding a required file of a live session missing or finding
+    the same file UUID on a different physical file. Verify the storage
+    refusal, stale-session transition and no writes to a replacement
+    (SHR-66, SHR-100);
   - readers in other processes following a writer, each read whole;
   - readers reading as fast as they can while a writer commits: each lock can
     still be taken, the writer and a rebuild are not made to wait, and
