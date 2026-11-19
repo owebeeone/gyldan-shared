@@ -262,6 +262,64 @@ void confirmed_commit_failure_retires_writing_and_keeps_retained_reads() {
             "fresh open revived or retargeted the old session's retained views");
 }
 
+void journal_replacement_retires_writing_and_keeps_retained_reads() {
+    Fixture fixture;
+    fixture_phase = "native admission before journal replacement";
+    auto opened = s::open(fixture.place.path);
+    auto root = opened.storage->get_handle("main");
+    auto child = root.children().front();
+    auto fixed = child.fixed();
+    const auto database = c::DatabaseId::from_uuid(fixture.database);
+    const auto child_id = c::UnitId::from_uuid(fixture.child);
+    const auto inventory =
+        s::Discovery(fixture.folder).select(s::DatabaseSelector::by_id(database));
+    const auto journals = inventory.database().journals(child_id);
+    require(journals.size() == 1, "expected exactly one child journal");
+    const auto &journal = journals.front();
+    const auto original = fixture.place.path / ".gyldan" / journal.name.native();
+    const auto saved = fixture.place.path / "original-journal";
+
+    root.start_transaction();
+    root.set(fixture.item, "payload", core::Key::none(), core::Value::string("pending root value"));
+    fixture_phase = "replace the admitted child journal with a distinct physical copy";
+    std::filesystem::rename(original, saved);
+    std::filesystem::copy_file(saved, original);
+    const auto replacement = fixture.folder.open(journal.name, {f::FileAccess::read_only});
+    require(replacement.physical() != journal.physical, "journal copy reused physical identity");
+    const auto bytes = replacement.read(b::ByteOffset::zero(), replacement.length());
+
+    fixture_phase = "write admission detects the replacement";
+    bool refused = false;
+    try {
+        child.start_transaction();
+    } catch (const s::DatabaseRefused &error) {
+        refused = error.reason() == s::Refusal::files_replaced && error.unit() == child_id;
+    }
+    require(refused, "write admission did not preserve the replacement refusal");
+    stale([&] { root.commit(); });
+    stale([&] { child.start_transaction(); });
+    stale([&] { static_cast<void>(opened.storage->get_handle("main")); });
+    stale([&] { static_cast<void>(child.fixed()); });
+    require(root.in_transaction() == core::InTransaction::none &&
+                root.get(fixture.item, "payload") == core::Value::string("pending root value") &&
+                child.get(fixture.item, "payload") == core::Value::string("base") &&
+                fixed.get(fixture.item, "untouched") ==
+                    core::Value::string("uncached base property"),
+            "retirement lost retained reads or left another unit's writer active");
+    require(replacement.read(b::ByteOffset::zero(), replacement.length()) == bytes,
+            "the refused session wrote to the replacement journal");
+
+    fixture_phase = "replaced session releases open and both writer locks";
+    s::Authority authority(fixture.folder);
+    auto exclusive = authority.open(database, f::LockHold::alone);
+    auto writing = authority.unit(database, c::UnitId::from_uuid(root.uuid()));
+    auto child_writing = authority.unit(database, child_id);
+    require(exclusive.proof().hold() == f::LockHold::alone &&
+                writing.proof().hold() == f::LockHold::alone &&
+                child_writing.proof().hold() == f::LockHold::alone,
+            "the refused session retained native write authority");
+}
+
 void definite_native_staging_failure_rolls_back_locally_and_retries_same_session() {
     Fixture fixture;
     {
@@ -364,6 +422,7 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
 
 int main() {
     try {
+        journal_replacement_retires_writing_and_keeps_retained_reads();
         confirmed_commit_failure_retires_writing_and_keeps_retained_reads();
         definite_native_staging_failure_rolls_back_locally_and_retries_same_session();
     } catch (const std::exception &error) {

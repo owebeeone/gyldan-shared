@@ -152,10 +152,13 @@ class NativeFactory {
         validate(admitted);
         const auto unit = admitted.spec.naming.handle.unit.uuid();
         if (auto existing = find(unit)) {
-            if (existing->native.spec().set != admitted.spec.set ||
-                existing->journal.physical != admitted.journal.physical ||
-                existing->journal.header.file != admitted.journal.header.file) {
+            if (existing->native.spec().set != admitted.spec.set) {
                 throw DatabaseRefused(Refusal::files_replaced, admitted.spec.naming.handle.unit);
+            }
+            if (existing->journal.physical != admitted.journal.physical ||
+                existing->journal.header.file != admitted.journal.header.file) {
+                throw detail::StorageReplaced(admitted.spec.naming.handle.unit,
+                                              admitted.journal.header.file);
             }
             return existing;
         }

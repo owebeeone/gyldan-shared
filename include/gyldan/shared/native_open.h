@@ -119,6 +119,11 @@ class NativeOpen {
     };
 
     struct State : std::enable_shared_from_this<State> {
+        class LostAdmission : public DatabaseRefused, public engine::StorageAdmissionLost {
+          public:
+            explicit LostAdmission(const DatabaseRefused &error) : DatabaseRefused(error) {}
+        };
+
         Context context;
         log::Channel logger;
         std::weak_ptr<Resources> resources;
@@ -370,8 +375,7 @@ class NativeOpen {
             }
             auto writable = context.folder.open(known.name, {files::FileAccess::read_write});
             if (writable.physical() != known.physical) {
-                throw DatabaseRefused(Refusal::files_replaced, known.header.unit,
-                                      known.header.file);
+                throw detail::StorageReplaced(known.header.unit, known.header.file);
             }
             auto adapter =
                 Adapter::recover_open(std::move(writable), *proof, *context.process, reopen,
@@ -670,6 +674,11 @@ class NativeOpen {
                                                                   std::shared_ptr<Proof> held) {
             try {
                 return open_unit_checked(unit, std::move(held));
+            } catch (const detail::StorageReplaced &error) {
+                if (exposed && error.unit() && admitted.contains(*error.unit())) {
+                    throw LostAdmission(error);
+                }
+                throw;
             } catch (const DerivedRepair &) {
                 if ((!exposed || !admitted.contains(unit)) &&
                     context.access == Access::read_write) {
@@ -713,8 +722,8 @@ class NativeOpen {
                 inspected.selection, inspected.selected(), inspected.choice, context.boot.current(),
                 context.access == Access::read_only ? Opened::as_published : Opened::as_found);
             if (context.access == Access::read_only) {
-                admitted.insert_or_assign(unit, admission);
                 static_cast<void>(factory->admit(admission));
+                admitted.insert_or_assign(unit, admission);
                 return {std::move(admission), {}};
             }
             std::optional<Lease> local;
@@ -724,8 +733,8 @@ class NativeOpen {
                     held = local->proof_handle();
                 } catch (const core::WriterBusy &) {
                     admission.opened = Opened::as_published;
-                    admitted.insert_or_assign(unit, admission);
                     static_cast<void>(factory->admit(admission));
+                    admitted.insert_or_assign(unit, admission);
                     return {std::move(admission), {}};
                 }
                 inspected = catalog.inspect(unit);

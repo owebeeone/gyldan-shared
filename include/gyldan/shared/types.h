@@ -180,6 +180,15 @@ class DatabaseRefused : public std::runtime_error {
     }
 };
 
+namespace detail {
+// Physical identity changed after observation, independent of working-set lineage.
+class StorageReplaced : public DatabaseRefused {
+  public:
+    explicit StorageReplaced(UnitId unit, std::optional<FileId> file = {})
+        : DatabaseRefused(Refusal::files_replaced, unit, file) {}
+};
+} // namespace detail
+
 enum class Point {
     state_built,
     record_durable,

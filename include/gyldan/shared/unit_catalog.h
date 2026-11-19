@@ -82,7 +82,7 @@ class UnitCatalog {
                                                     .successor = {}};
             auto lookup = selection.lookup(item.header.file);
             if (lookup.state == catalog::LookupState::changed) {
-                throw DatabaseRefused(Refusal::files_replaced, unit, item.header.file);
+                throw detail::StorageReplaced(unit, item.header.file);
             }
             if (lookup.state == catalog::LookupState::missing) {
                 observation.control = WorkingRoot::missing;
