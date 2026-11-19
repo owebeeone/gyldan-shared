@@ -260,6 +260,15 @@ template <files::Folder Folder> class Discovery {
     std::shared_ptr<Folder> folder_;
     std::shared_ptr<Catalog> catalog_;
 
+    void refuse_missing_journal(const catalog::KnownFile &journal) const {
+        try {
+            static_cast<void>(folder_->open(journal.name, {files::FileAccess::read_only}));
+        } catch (const files::NotFound &) {
+            throw DatabaseRefused(Refusal::journal_missing, journal.header.unit,
+                                  journal.header.file);
+        }
+    }
+
   public:
     explicit Discovery(Folder folder, catalog::KindReaders readers = discovery_kind_readers())
         : folder_(std::make_shared<Folder>(std::move(folder))),
@@ -283,7 +292,8 @@ template <files::Folder Folder> class Discovery {
 
     DiscoverySelection<Folder>
     select(const DatabaseSelector &selector = DatabaseSelector::only_database(),
-           Access access = Access::read_write) const {
+           Access access = Access::read_write,
+           const catalog::KnownFile *admitted_root = nullptr) const {
         auto inventory = scan();
         const catalog::DatabaseFiles *selected = nullptr;
         bool named_other_kind = false;
@@ -326,6 +336,10 @@ template <files::Folder Folder> class Discovery {
             throw DatabaseRefused(Refusal::journal_invalid);
         }
         if (!selected) {
+            if (admitted_root && selector.kind() == SelectorKind::database_id &&
+                admitted_root->header.database == selector.database()) {
+                refuse_missing_journal(*admitted_root);
+            }
             if (selector.kind() == SelectorKind::root_journal) {
                 for (const auto &problem : inventory.unassigned()) {
                     named_other_kind = named_other_kind ||
@@ -383,6 +397,13 @@ template <files::Folder Folder> class Discovery {
                 if (touches_root) {
                     throw DatabaseRefused(Refusal::second_name);
                 }
+            }
+            if (admitted_root && admitted_root->header.database == id &&
+                std::ranges::none_of(selected->files(), [&](const auto &entry) {
+                    return entry.header.role == catalog::FileRole::root_journal ||
+                           entry.header.file == admitted_root->header.file;
+                })) {
+                refuse_missing_journal(*admitted_root);
             }
             throw DatabaseRefused(Refusal::role_conflict);
         }

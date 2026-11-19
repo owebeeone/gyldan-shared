@@ -84,11 +84,24 @@ struct FaultTraits : s::DiskTraits {
     using watch = Watch;
 };
 
-// The ordinary native binding still performs the actual file write. This
-// provider shim injects a three-byte append followed by the exact I/O error;
-// no operating-system calls or private Journal format are implemented here.
-struct StagingOperations : f::detail::NativeOperations {
+struct FaultOperations : f::detail::NativeOperations {
+    struct Replacement {
+        std::filesystem::path name;
+        folder_handle folder;
+    };
+
     inline static bool fail_append = false;
+    inline static thread_local const Replacement *replace_on_write = nullptr;
+
+    static file_handle open_file(const folder_handle &folder, const std::filesystem::path &name,
+                                 f::OpenOptions options) {
+        if (replace_on_write && replace_on_write->name == name &&
+            options.access == f::FileAccess::read_write) {
+            const auto *replacement = std::exchange(replace_on_write, nullptr);
+            return f::detail::NativeOperations::open_file(replacement->folder, name, options);
+        }
+        return f::detail::NativeOperations::open_file(folder, name, options);
+    }
 
     static b::ByteCount write(const file_handle &file, b::ByteOffset at, b::ByteView bytes,
                               f::IoFault fault) {
@@ -103,10 +116,10 @@ struct StagingOperations : f::detail::NativeOperations {
     }
 };
 
-struct StagingTraits : s::DiskTraits {
-    using folders = f::BasicFolders<StagingOperations>;
+struct FaultIoTraits : s::DiskTraits {
+    using folders = f::BasicFolders<FaultOperations>;
     using mapped_traits =
-        gyldan::mapped::MappedTraits<folders::folder, f::BasicMapping<StagingOperations>,
+        gyldan::mapped::MappedTraits<folders::folder, f::BasicMapping<FaultOperations>,
                                      f::Reservation, boot, uuid_source>;
     using space = gyldan::mapped::SegmentFiles<mapped_traits>;
 };
@@ -262,70 +275,203 @@ void confirmed_commit_failure_retires_writing_and_keeps_retained_reads() {
             "fresh open revived or retargeted the old session's retained views");
 }
 
-void journal_replacement_retires_writing_and_keeps_retained_reads() {
+enum class JournalOwner { root, child };
+
+void admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner owner,
+                                                                    s::Refusal expected) {
     Fixture fixture;
-    fixture_phase = "native admission before journal replacement";
+    fixture_phase = "native admission before journal loss";
     auto opened = s::open(fixture.place.path);
     auto root = opened.storage->get_handle("main");
     auto child = root.children().front();
-    auto fixed = child.fixed();
+    auto &target = owner == JournalOwner::root ? root : child;
+    auto &writer = owner == JournalOwner::root ? child : root;
+    auto fixed = target.fixed();
     const auto database = c::DatabaseId::from_uuid(fixture.database);
-    const auto child_id = c::UnitId::from_uuid(fixture.child);
+    const auto journal_unit = c::UnitId::from_uuid(target.uuid());
     const auto inventory =
         s::Discovery(fixture.folder).select(s::DatabaseSelector::by_id(database));
-    const auto journals = inventory.database().journals(child_id);
-    require(journals.size() == 1, "expected exactly one child journal");
-    const auto &journal = journals.front();
+    const auto journal = inventory.journal_chain(journal_unit).front().journal;
     const auto original = fixture.place.path / ".gyldan" / journal.name.native();
     const auto saved = fixture.place.path / "original-journal";
 
-    root.start_transaction();
-    root.set(fixture.item, "payload", core::Key::none(), core::Value::string("pending root value"));
-    fixture_phase = "replace the admitted child journal with a distinct physical copy";
+    writer.start_transaction();
+    writer.set(fixture.item, "payload", core::Key::none(), core::Value::string("pending value"));
+    fixture_phase = "remove the admitted journal from the database directory";
     std::filesystem::rename(original, saved);
-    std::filesystem::copy_file(saved, original);
-    const auto replacement = fixture.folder.open(journal.name, {f::FileAccess::read_only});
-    require(replacement.physical() != journal.physical, "journal copy reused physical identity");
-    const auto bytes = replacement.read(b::ByteOffset::zero(), replacement.length());
+    std::optional<f::DiskFile> replacement;
+    b::Bytes bytes;
+    if (expected == s::Refusal::files_replaced) {
+        std::filesystem::copy_file(saved, original);
+        replacement.emplace(fixture.folder.open(journal.name, {f::FileAccess::read_only}));
+        require(replacement->physical() != journal.physical, "journal copy reused file identity");
+        bytes = replacement->read(b::ByteOffset::zero(), replacement->length());
+    }
 
-    fixture_phase = "write admission detects the replacement";
+    fixture_phase = "write admission detects the journal loss";
     bool refused = false;
     try {
-        child.start_transaction();
+        target.start_transaction();
     } catch (const s::DatabaseRefused &error) {
-        refused = error.reason() == s::Refusal::files_replaced && error.unit() == child_id;
+        refused = error.reason() == expected && error.unit() == journal_unit;
     }
-    require(refused, "write admission did not preserve the replacement refusal");
-    stale([&] { root.commit(); });
-    stale([&] { child.start_transaction(); });
+    require(refused, "write admission did not preserve the journal loss refusal");
+    stale([&] { writer.commit(); });
+    stale([&] { target.start_transaction(); });
     stale([&] { static_cast<void>(opened.storage->get_handle("main")); });
-    stale([&] { static_cast<void>(child.fixed()); });
-    require(root.in_transaction() == core::InTransaction::none &&
-                root.get(fixture.item, "payload") == core::Value::string("pending root value") &&
-                child.get(fixture.item, "payload") == core::Value::string("base") &&
+    stale([&] { static_cast<void>(target.fixed()); });
+    require(writer.in_transaction() == core::InTransaction::none &&
+                writer.get(fixture.item, "payload") == core::Value::string("pending value") &&
+                target.get(fixture.item, "payload") == core::Value::string("base") &&
                 fixed.get(fixture.item, "untouched") ==
                     core::Value::string("uncached base property"),
             "retirement lost retained reads or left another unit's writer active");
-    require(replacement.read(b::ByteOffset::zero(), replacement.length()) == bytes,
-            "the refused session wrote to the replacement journal");
+    if (replacement) {
+        require(replacement->read(b::ByteOffset::zero(), replacement->length()) == bytes,
+                "the refused session wrote to the replacement journal");
+    }
 
-    fixture_phase = "replaced session releases open and both writer locks";
+    fixture_phase = "session releases open and both writer locks after journal loss";
     s::Authority authority(fixture.folder);
     auto exclusive = authority.open(database, f::LockHold::alone);
     auto writing = authority.unit(database, c::UnitId::from_uuid(root.uuid()));
-    auto child_writing = authority.unit(database, child_id);
+    auto child_writing = authority.unit(database, c::UnitId::from_uuid(child.uuid()));
     require(exclusive.proof().hold() == f::LockHold::alone &&
                 writing.proof().hold() == f::LockHold::alone &&
                 child_writing.proof().hold() == f::LockHold::alone,
             "the refused session retained native write authority");
 }
 
+void missing_unadmitted_journal_leaves_session_writable() {
+    Fixture fixture;
+    fixture_phase = "open root without admitting its child";
+    auto opened = s::open(fixture.place.path);
+    auto root = opened.storage->get_handle("main");
+    const auto database = c::DatabaseId::from_uuid(fixture.database);
+    const auto child_id = c::UnitId::from_uuid(fixture.child);
+    const auto inventory =
+        s::Discovery(fixture.folder).select(s::DatabaseSelector::by_id(database));
+    const auto journals = inventory.database().journals(child_id);
+    require(journals.size() == 1, "expected exactly one unadmitted child journal");
+    std::filesystem::rename(fixture.place.path / ".gyldan" / journals.front().name.native(),
+                            fixture.place.path / "unadmitted-journal");
+
+    fixture_phase = "missing child before admission leaves the root writable";
+    bool refused = false;
+    try {
+        static_cast<void>(root.children());
+    } catch (const s::DatabaseRefused &error) {
+        refused = error.reason() == s::Refusal::journal_missing && error.unit() == child_id;
+    }
+    require(refused, "missing unadmitted journal did not give the expected refusal");
+    root.start_transaction();
+    root.set_store("still-writable", core::Key::none(), core::Value::boolean(true));
+    root.commit();
+    require(root.try_get_store("still-writable") == core::Value::boolean(true),
+            "failure admitting a new handle retired an established session");
+}
+
+enum class ReplacementTiming { before_inventory, writable_reopen };
+
+void replaced_catchup_dependency_retires_session(ReplacementTiming timing) {
+    namespace j = gyldan::journal;
+    using Reopen = j::FileReopener<f::DiskFolder>;
+    using Writer =
+        j::JournalWriter<j::JournalTraits<f::DiskFile, Factory::Proof, f::SystemProcess, Reopen>>;
+    Fixture fixture;
+    FaultIoTraits::folders folders;
+    fixture_phase = "native admission before a journal-only child commit";
+    auto opened =
+        s::Database<FaultIoTraits>::open(folders, f::FolderPath::from_native(fixture.place.path));
+    auto root = opened.storage->get_handle("main");
+    auto child = root.children().front();
+    child.start_transaction();
+    child.set_store("child", core::Key::none(), core::Value::string("published"));
+    child.commit();
+    auto fixed = child.fixed();
+
+    const auto database = c::DatabaseId::from_uuid(fixture.database);
+    const auto root_id = c::UnitId::from_uuid(root.uuid());
+    const auto child_id = c::UnitId::from_uuid(child.uuid());
+    const auto inventory =
+        s::Discovery(fixture.folder).select(s::DatabaseSelector::by_id(database));
+    const auto child_journal = inventory.journal_chain(child_id).front().journal;
+    const auto root_journal = inventory.root_journal();
+    s::Authority authority(fixture.folder);
+    fixture_phase = "append an unpublished child change under its writer lease";
+    {
+        f::SystemProcess process;
+        auto lease = authority.unit(database, child_id);
+        auto writer = Writer::open(fixture.folder.open(child_journal.name), lease.proof(), process,
+                                   Reopen{&fixture.folder, child_journal.name});
+        const auto base = child.version();
+        const auto prior = base.layers().front().change;
+        auto edit = writer.begin(j::TransactionId::from_uuid(s::SystemUuidSource{}.next()));
+        edit.add(core::encode(core::Records::begin(child.uuid(), base)));
+        edit.add(core::encode(core::Records::set_store("child", core::Key::none(),
+                                                       core::Value::string("unpublished"))));
+        const auto commit = core::Commits::make(
+            prior.next(), prior, {{core::OperationNumber::first(), core::ReplayEffect::effective}},
+            {});
+        edit.commit(commit.encoded());
+    }
+
+    const auto root_name = root_journal.name.native();
+    const auto directory = fixture.place.path / ".gyldan";
+    const auto original = directory / root_name;
+    const auto saved = fixture.place.path / root_name;
+    if (timing == ReplacementTiming::before_inventory) {
+        fixture_phase = "replace an admitted dependency before the catch-up scan";
+        std::filesystem::rename(original, saved);
+        std::filesystem::copy_file(saved, original);
+    } else {
+        fixture_phase = "substitute a distinct root journal on writable dependency reopen";
+        std::filesystem::copy_file(original, saved);
+    }
+    const auto &replacement_directory =
+        timing == ReplacementTiming::before_inventory ? directory : fixture.place.path;
+    auto replacement_folder =
+        fixture.folders.open(f::FolderPath::from_native(replacement_directory));
+    const auto replacement = replacement_folder.open(root_journal.name, {f::FileAccess::read_only});
+    const auto bytes = replacement.read(b::ByteOffset::zero(), replacement.length());
+    require(replacement.physical() != root_journal.physical,
+            "catch-up journal copy reused file identity");
+    const FaultOperations::Replacement fault{
+        root_name, f::detail::NativeOperations::open_folder({}, replacement_directory)};
+    if (timing == ReplacementTiming::writable_reopen) {
+        FaultOperations::replace_on_write = &fault;
+    }
+    bool refused = false;
+    try {
+        child.start_transaction();
+    } catch (const s::DatabaseRefused &error) {
+        refused = error.reason() == s::Refusal::files_replaced && error.unit() == root_id &&
+                  error.file() == root_journal.header.file;
+    }
+    const auto *unused_fault = std::exchange(FaultOperations::replace_on_write, nullptr);
+    require(refused && !unused_fault,
+            "catch-up did not preserve the dependency journal replacement refusal");
+    stale([&] { root.start_transaction(); });
+    stale([&] { child.start_transaction(); });
+    stale([&] { static_cast<void>(opened.storage->get_handle("main")); });
+    require(fixed.try_get_store("child") == core::Value::string("published") &&
+                replacement.read(b::ByteOffset::zero(), replacement.length()) == bytes,
+            "catch-up retirement changed a retained view or wrote to the replacement journal");
+    auto exclusive = authority.open(database, f::LockHold::alone);
+    auto root_writing = authority.unit(database, root_id);
+    auto child_writing = authority.unit(database, child_id);
+    require(exclusive.proof().hold() == f::LockHold::alone &&
+                root_writing.proof().hold() == f::LockHold::alone &&
+                child_writing.proof().hold() == f::LockHold::alone,
+            "catch-up rejection retained native write authority");
+}
+
 void definite_native_staging_failure_rolls_back_locally_and_retries_same_session() {
     Fixture fixture;
     {
-        StagingTraits::folders folders;
+        FaultIoTraits::folders folders;
         fixture_phase = "public staging-fault native open";
-        auto opened = s::Database<StagingTraits>::open(
+        auto opened = s::Database<FaultIoTraits>::open(
             folders, f::FolderPath::from_native(fixture.place.path));
         auto root = opened.storage->get_handle("main");
         auto child = root.children().front();
@@ -336,7 +482,7 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
         // bytes that never formed a frame.
         root.set(fixture.item, "payload", core::Key::none(),
                  core::Value::string(std::string(80U << 10, 'x')));
-        StagingOperations::fail_append = true;
+        FaultOperations::fail_append = true;
         bool exact = false;
         fixture_phase = "actual partial native record append";
         try {
@@ -354,7 +500,7 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
                         cause.code() == std::errc::no_space_on_device;
             }
         }
-        require(exact && !StagingOperations::fail_append &&
+        require(exact && !FaultOperations::fail_append &&
                     root.in_transaction() == core::InTransaction::open,
                 "partial native staging failure did not retain the explicit failed marker");
         require(root.get(fixture.item, "payload") == core::Value::string("base") &&
@@ -422,7 +568,15 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
 
 int main() {
     try {
-        journal_replacement_retires_writing_and_keeps_retained_reads();
+        admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner::child,
+                                                                       s::Refusal::files_replaced);
+        admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner::child,
+                                                                       s::Refusal::journal_missing);
+        admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner::root,
+                                                                       s::Refusal::journal_missing);
+        missing_unadmitted_journal_leaves_session_writable();
+        replaced_catchup_dependency_retires_session(ReplacementTiming::before_inventory);
+        replaced_catchup_dependency_retires_session(ReplacementTiming::writable_reopen);
         confirmed_commit_failure_retires_writing_and_keeps_retained_reads();
         definite_native_staging_failure_rolls_back_locally_and_retries_same_session();
     } catch (const std::exception &error) {

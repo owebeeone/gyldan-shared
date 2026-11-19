@@ -251,6 +251,32 @@ class NativeOpen {
             factory.emplace(std::move(supplied));
         }
 
+        const catalog::KnownFile *admitted_root_journal() const {
+            const auto previous = admitted.find(context.root);
+            return exposed && previous != admitted.end() ? &previous->second.journal : nullptr;
+        }
+
+        File reopen_observed_journal(const catalog::KnownFile &journal, files::FileAccess access) {
+            auto file = context.folder.open(journal.name, {access});
+            if (file.physical() != journal.physical) {
+                throw detail::StorageReplaced(journal.header.unit, journal.header.file);
+            }
+            return file;
+        }
+
+        NativeReplayInput<File> replay_input(const DiscoverySelection<Folder> &selection,
+                                             UnitId unit) {
+            auto known = selection.journal_chain(unit).front().journal;
+            const auto previous = admitted.find(unit);
+            if (previous != admitted.end() &&
+                (previous->second.journal.physical != known.physical ||
+                 previous->second.journal.header.file != known.header.file)) {
+                throw detail::StorageReplaced(unit, known.header.file);
+            }
+            auto file = reopen_observed_journal(known, files::FileAccess::read_only);
+            return {std::move(known), std::move(file)};
+        }
+
         auto source(const catalog::KnownFile &known, const std::shared_ptr<Proof> &proof,
                     const std::optional<RecoveryAnchor> &saved = {}, bool prevalidated = false,
                     const std::optional<JournalPublication> &repair_seed = {}) {
@@ -276,13 +302,11 @@ class NativeOpen {
             }
             std::vector<Lease> dependencies_held;
             if (!prevalidated) {
-                auto selection =
-                    Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
-                const auto lookup = [folder = context.folder, selection](UnitId unit) mutable {
-                    auto chain = selection.journal_chain(unit);
-                    auto journal = chain.front().journal;
-                    auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                    return NativeReplayInput<File>{std::move(journal), std::move(file)};
+                auto selection = Discovery(context.folder)
+                                     .select(DatabaseSelector::by_id(context.database),
+                                             context.access, admitted_root_journal());
+                const auto lookup = [this, selection = std::move(selection)](UnitId unit) {
+                    return replay_input(selection, unit);
                 };
                 Engine validation_owner(context.database.uuid(), *factory);
                 RawReceiver validation(validation_owner, NativeMarkEncoding{},
@@ -322,15 +346,10 @@ class NativeOpen {
                             throw RecoveryRefused(RecoveryFault::missing_dependencies);
                         }
                         auto reader = journal::JournalReader<File>::open(
-                            context.folder.open(dependency.name, {files::FileAccess::read_only}));
+                            reopen_observed_journal(dependency, files::FileAccess::read_only));
                         reader.verify_position(prefix->end, prefix->own);
                     }
-                    auto file =
-                        context.folder.open(dependency.name, {files::FileAccess::read_write});
-                    if (file.physical() != dependency.physical) {
-                        throw DatabaseRefused(Refusal::files_replaced, unit,
-                                              dependency.header.file);
-                    }
+                    auto file = reopen_observed_journal(dependency, files::FileAccess::read_write);
                     file.sync();
                 }
             }
@@ -679,6 +698,12 @@ class NativeOpen {
                     throw LostAdmission(error);
                 }
                 throw;
+            } catch (const DatabaseRefused &error) {
+                if (error.reason() == Refusal::journal_missing && exposed && error.unit() &&
+                    admitted.contains(*error.unit())) {
+                    throw LostAdmission(error);
+                }
+                throw;
             } catch (const DerivedRepair &) {
                 if ((!exposed || !admitted.contains(unit)) &&
                     context.access == Access::read_write) {
@@ -704,7 +729,7 @@ class NativeOpen {
         std::pair<UnitAdmission, std::optional<Engine>>
         open_unit_checked(UnitId unit, std::shared_ptr<Proof> held) {
             context.control->check_new_handle();
-            auto inspected = catalog.inspect(unit, context.access);
+            auto inspected = catalog.inspect(unit, context.access, admitted_root_journal());
             if (inspected.choice.action != WorkingAction::use_current) {
                 if (context.access == Access::read_only) {
                     throw DatabaseRefused(Refusal::not_trusted, unit);
@@ -737,7 +762,7 @@ class NativeOpen {
                     admitted.insert_or_assign(unit, admission);
                     return {std::move(admission), {}};
                 }
-                inspected = catalog.inspect(unit);
+                inspected = catalog.inspect(unit, context.access, admitted_root_journal());
                 if (inspected.choice.action != WorkingAction::use_current) {
                     local.reset();
                     if (exposed && admitted.contains(unit)) {
@@ -811,13 +836,11 @@ class NativeOpen {
                     return {std::move(admission), {}};
                 }
             }
-            auto source_selection =
-                Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
-            const auto lookup = [folder = context.folder, source_selection](UnitId wanted) mutable {
-                auto chain = source_selection.journal_chain(wanted);
-                auto journal = chain.front().journal;
-                auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                return NativeReplayInput<File>{std::move(journal), std::move(file)};
+            auto source_selection = Discovery(context.folder)
+                                        .select(DatabaseSelector::by_id(context.database),
+                                                context.access, admitted_root_journal());
+            const auto lookup = [this, selection = std::move(source_selection)](UnitId wanted) {
+                return replay_input(selection, wanted);
             };
             Engine validation_owner(context.database.uuid(), *factory);
             RawReceiver validation(validation_owner, NativeMarkEncoding{},
@@ -871,13 +894,10 @@ class NativeOpen {
                         throw RecoveryRefused(RecoveryFault::missing_dependencies);
                     }
                     auto proof_reader = journal::JournalReader<File>::open(
-                        context.folder.open(known.name, {files::FileAccess::read_only}));
+                        reopen_observed_journal(known, files::FileAccess::read_only));
                     proof_reader.verify_position(prefix->end, prefix->own);
                 }
-                auto durable = context.folder.open(known.name, {files::FileAccess::read_write});
-                if (durable.physical() != known.physical) {
-                    throw DatabaseRefused(Refusal::files_replaced, wanted, known.header.file);
-                }
+                auto durable = reopen_observed_journal(known, files::FileAccess::read_write);
                 durable.sync();
             }
             auto seal_exclusion =

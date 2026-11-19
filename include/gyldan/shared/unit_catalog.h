@@ -36,12 +36,14 @@ class UnitCatalog {
     UnitCatalog(Folder folder, DatabaseId database, Boot boot)
         : folder_(std::move(folder)), database_(database), boot_(std::move(boot)) {}
 
-    Inspection inspect(UnitId unit, Access access = Access::read_write) const {
+    Inspection inspect(UnitId unit, Access access = Access::read_write,
+                       const catalog::KnownFile *admitted_root = nullptr) const {
         const auto current_boot = boot_.current();
         if (current_boot.is_none()) {
             throw DatabaseRefused(Refusal::boot_unknown, unit);
         }
-        auto selection = Discovery(folder_).select(DatabaseSelector::by_id(database_), access);
+        auto selection =
+            Discovery(folder_).select(DatabaseSelector::by_id(database_), access, admitted_root);
         static_cast<void>(selection.journal_chain(unit));
         const auto &database = selection.database();
         std::vector<mapped::RootSnapshot> snapshots;
