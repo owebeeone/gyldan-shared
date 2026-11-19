@@ -98,6 +98,9 @@ class NativeUnitStorage {
             Reader(Space space, std::shared_ptr<BorrowedProof> proof)
                 : base(make_base(std::move(space), std::move(proof))), backend(base) {}
         };
+
+        // Protect only the cached pointer. Mapping work stays outside this lock.
+        mutable std::mutex reader_mutex;
         std::shared_ptr<Reader> reader;
         std::mutex active_mutex;
         std::weak_ptr<WriterPresence> active_writer;
@@ -114,32 +117,36 @@ class NativeUnitStorage {
               reader(std::make_shared<Reader>(reader_space, reader_proof)) {}
 
         std::shared_ptr<Reader> capture_reader() {
-            auto selected = std::atomic_load_explicit(&reader, std::memory_order_acquire);
-            if (selected) {
-                return selected;
+            {
+                std::lock_guard held(reader_mutex);
+                if (reader) {
+                    return reader;
+                }
             }
             auto fresh = std::make_shared<Reader>(
                 Space::open(folder, spec, access.load(std::memory_order_acquire), boot, uuids),
                 reader_proof);
-            if (std::atomic_compare_exchange_strong_explicit(
-                    &reader, &selected, fresh, std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                return fresh;
+            std::lock_guard held(reader_mutex);
+            if (!reader) {
+                reader = std::move(fresh);
             }
-            return selected;
+            return reader;
         }
 
         void retire_reader(std::shared_ptr<Reader> selected) noexcept {
             // A failed candidate may have populated holder indexes beyond the
             // published frontier. Those bytes can be reused with another layout.
             // Older captures only access the immutable prefix and remain valid.
-            std::atomic_compare_exchange_strong_explicit(
-                &reader, &selected, std::shared_ptr<Reader>{}, std::memory_order_acq_rel,
-                std::memory_order_acquire);
+            std::lock_guard held(reader_mutex);
+            if (reader == selected) {
+                // selected pins the reader until after the lock is released.
+                reader.reset();
+            }
         }
 
         bool current_reader(const std::shared_ptr<Reader> &selected) const noexcept {
-            return std::atomic_load_explicit(&reader, std::memory_order_acquire) == selected;
+            std::lock_guard held(reader_mutex);
+            return reader == selected;
         }
 
         void check_process() const {
