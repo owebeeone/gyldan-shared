@@ -322,6 +322,14 @@ journals.
    `as_published`, reads no journal records and exposes only trusted ready
    published state. This includes a healthy writable open while another
    writer holds that unit's lock.
+   Compare admitted journal identities along the requested unit's lineage
+   with the Catalog observations before accepting the working copy. The
+   comparison uses inventoried headers and physical identities. During
+   normal admission and catch-up, a missing observed name on reopen allows
+   one fresh Catalog scan per admission. The retry requires the same name
+   and physical file. Confirmed absence reports `journal_missing`, and an
+   observed replacement reports `files_replaced`. Either refusal retires
+   the session when the affected journal was already admitted (SHR-66).
    The directory/header scan has already completed. Established prefix trust
    may avoid rereading journal history, and the inventory does not require
    reading every segment body. Those separate trust rules do not exempt this

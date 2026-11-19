@@ -97,18 +97,58 @@ class NativeOpen {
     };
 
   private:
-    using Reopen = journal::FileReopener<Folder>;
-    using NativeTraits = journal::JournalTraits<File, Proof, Process, Reopen>;
-    using Adapter = JournalAdapter<NativeTraits, SessionJournalSink<Control>>;
+    enum class JournalRescan { available, performed };
 
-    struct ReadFile {
-        Folder folder;
-        files::FileName name;
+    struct ObservedJournalReopen {
+        Folder &folder;
+        const catalog::KnownFile &journal;
+        JournalRescan *rescan;
 
-        File operator()() {
-            return folder.open(name, {files::FileAccess::read_only});
+        File checked_open(files::FileAccess access) const {
+            auto file = folder.open(journal.name, {access});
+            if (file.physical() != journal.physical) {
+                throw detail::StorageReplaced(journal.header.unit, journal.header.file);
+            }
+            return file;
+        }
+
+        File open(files::FileAccess access) const {
+            try {
+                return checked_open(access);
+            } catch (const files::NotFound &) {
+                if (!rescan) {
+                    throw;
+                }
+            }
+            if (*rescan == JournalRescan::available) {
+                *rescan = JournalRescan::performed;
+                const auto fresh = Discovery(folder).scan();
+                if (const auto *database = fresh.database(journal.header.database)) {
+                    for (const auto &seen : database->journals(journal.header.unit)) {
+                        if (seen.header.file == journal.header.file &&
+                            seen.physical != journal.physical) {
+                            throw detail::StorageReplaced(journal.header.unit, journal.header.file);
+                        }
+                    }
+                }
+                // Retry the same observed name and identity. The fresh inventory
+                // can expose a replacement but cannot select one for this open.
+                try {
+                    return checked_open(access);
+                } catch (const files::NotFound &) {
+                }
+            }
+            throw DatabaseRefused(Refusal::journal_missing, journal.header.unit,
+                                  journal.header.file);
+        }
+
+        File operator()() const {
+            return open(files::FileAccess::read_write);
         }
     };
+
+    using NativeTraits = journal::JournalTraits<File, Proof, Process, ObservedJournalReopen>;
+    using Adapter = JournalAdapter<NativeTraits, SessionJournalSink<Control>>;
 
     struct CandidateSet {
         UnitAdmission admission;
@@ -256,37 +296,41 @@ class NativeOpen {
             return exposed && previous != admitted.end() ? &previous->second.journal : nullptr;
         }
 
-        File reopen_observed_journal(const catalog::KnownFile &journal, files::FileAccess access) {
-            auto file = context.folder.open(journal.name, {access});
-            if (file.physical() != journal.physical) {
-                throw detail::StorageReplaced(journal.header.unit, journal.header.file);
-            }
-            return file;
-        }
-
-        NativeReplayInput<File> replay_input(const DiscoverySelection<Folder> &selection,
-                                             UnitId unit) {
-            auto known = selection.journal_chain(unit).front().journal;
-            const auto previous = admitted.find(unit);
+        void require_admitted_journal(const catalog::KnownFile &known) const {
+            const auto previous = admitted.find(known.header.unit);
             if (previous != admitted.end() &&
                 (previous->second.journal.physical != known.physical ||
                  previous->second.journal.header.file != known.header.file)) {
-                throw detail::StorageReplaced(unit, known.header.file);
+                throw detail::StorageReplaced(known.header.unit, known.header.file);
             }
-            auto file = reopen_observed_journal(known, files::FileAccess::read_only);
+        }
+
+        void require_admitted_chain(const DiscoverySelection<Folder> &selection, UnitId unit) {
+            for (const auto &dependency : selection.journal_chain(unit)) {
+                require_admitted_journal(dependency.journal);
+            }
+        }
+
+        NativeReplayInput<File> replay_input(const DiscoverySelection<Folder> &selection,
+                                             UnitId unit, JournalRescan *rescan) {
+            auto known = selection.journal_chain(unit).front().journal;
+            require_admitted_journal(known);
+            auto file = ObservedJournalReopen{context.folder, known, rescan}.open(
+                files::FileAccess::read_only);
             return {std::move(known), std::move(file)};
         }
 
         auto source(const catalog::KnownFile &known, const std::shared_ptr<Proof> &proof,
-                    const std::optional<RecoveryAnchor> &saved = {}, bool prevalidated = false,
+                    const std::optional<RecoveryAnchor> &saved = {},
+                    JournalRescan *rescan = nullptr, bool prevalidated = false,
                     const std::optional<JournalPublication> &repair_seed = {}) {
-            const auto reopen = Reopen{&context.folder, known.name};
+            const auto reopen = ObservedJournalReopen{context.folder, known, rescan};
+            const auto read = [reopen] { return reopen.open(files::FileAccess::read_only); };
             const auto sink = SessionJournalSink<Control>{context.control};
             try {
-                auto adapter =
-                    Adapter::open(context.folder.open(known.name), *proof, *context.process, reopen,
-                                  known.header.unit.uuid(), {}, sink);
-                return ReplaySource(std::move(adapter), ReadFile{context.folder, known.name});
+                auto adapter = Adapter::open(reopen(), *proof, *context.process, reopen,
+                                             known.header.unit.uuid(), {}, sink);
+                return ReplaySource(std::move(adapter), read);
             } catch (const journal::JournalRecoveryRefused &error) {
                 if (error.fault() != journal::RecoveryFault::untrusted_commit_boundary) {
                     throw;
@@ -305,8 +349,8 @@ class NativeOpen {
                 auto selection = Discovery(context.folder)
                                      .select(DatabaseSelector::by_id(context.database),
                                              context.access, admitted_root_journal());
-                const auto lookup = [this, selection = std::move(selection)](UnitId unit) {
-                    return replay_input(selection, unit);
+                const auto lookup = [this, selection = std::move(selection), rescan](UnitId unit) {
+                    return replay_input(selection, unit, rescan);
                 };
                 Engine validation_owner(context.database.uuid(), *factory);
                 RawReceiver validation(validation_owner, NativeMarkEncoding{},
@@ -340,22 +384,22 @@ class NativeOpen {
                         continue;
                     }
                     const auto &dependency = plan.known_file(unit);
+                    const auto open = ObservedJournalReopen{context.folder, dependency, rescan};
                     if (plan.cut(unit) == NativeReplayCut::required_prefix) {
                         const auto &prefix = plan.prefix(unit);
                         if (!prefix) {
                             throw RecoveryRefused(RecoveryFault::missing_dependencies);
                         }
                         auto reader = journal::JournalReader<File>::open(
-                            reopen_observed_journal(dependency, files::FileAccess::read_only));
+                            open.open(files::FileAccess::read_only));
                         reader.verify_position(prefix->end, prefix->own);
                     }
-                    auto file = reopen_observed_journal(dependency, files::FileAccess::read_write);
+                    auto file = open();
                     file.sync();
                 }
             }
             proof->check_exclusive();
-            auto reader = journal::JournalReader<File>::open(
-                context.folder.open(known.name, {files::FileAccess::read_only}));
+            auto reader = journal::JournalReader<File>::open(read());
             if (repair_seed) {
                 reader.verify_position(repair_seed->before, repair_seed->previous);
             } else if (saved) {
@@ -392,14 +436,10 @@ class NativeOpen {
             if (!represented_found) {
                 throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before);
             }
-            auto writable = context.folder.open(known.name, {files::FileAccess::read_write});
-            if (writable.physical() != known.physical) {
-                throw detail::StorageReplaced(known.header.unit, known.header.file);
-            }
             auto adapter =
-                Adapter::recover_open(std::move(writable), *proof, *context.process, reopen,
+                Adapter::recover_open(reopen(), *proof, *context.process, reopen,
                                       known.header.unit.uuid(), std::move(input), {}, sink);
-            return ReplaySource(std::move(adapter), ReadFile{context.folder, known.name});
+            return ReplaySource(std::move(adapter), read);
         }
 
         static std::optional<RecoveryAnchor> represented(typename Storage::View view) {
@@ -730,6 +770,7 @@ class NativeOpen {
         open_unit_checked(UnitId unit, std::shared_ptr<Proof> held) {
             context.control->check_new_handle();
             auto inspected = catalog.inspect(unit, context.access, admitted_root_journal());
+            require_admitted_chain(inspected.selection, unit);
             if (inspected.choice.action != WorkingAction::use_current) {
                 if (context.access == Access::read_only) {
                     throw DatabaseRefused(Refusal::not_trusted, unit);
@@ -763,6 +804,7 @@ class NativeOpen {
                     return {std::move(admission), {}};
                 }
                 inspected = catalog.inspect(unit, context.access, admitted_root_journal());
+                require_admitted_chain(inspected.selection, unit);
                 if (inspected.choice.action != WorkingAction::use_current) {
                     local.reset();
                     if (exposed && admitted.contains(unit)) {
@@ -802,8 +844,10 @@ class NativeOpen {
             auto storage = std::move(*opened_storage);
             auto captured = std::move(*opened_view);
             WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(), saved);
-            auto input = source(admission.journal, held, saved);
-            auto file = context.folder.open(admission.journal.name, {files::FileAccess::read_only});
+            auto rescan = JournalRescan::available;
+            auto input = source(admission.journal, held, saved, &rescan);
+            auto file = ObservedJournalReopen{context.folder, admission.journal, &rescan}.open(
+                files::FileAccess::read_only);
             const auto beyond = journal::JournalReader<File>::beyond(file, input.position());
             // A fresh/empty root is intentionally not bootstrapped here. The
             // first Core get_handle owns ordinary journalled root creation.
@@ -839,8 +883,9 @@ class NativeOpen {
             auto source_selection = Discovery(context.folder)
                                         .select(DatabaseSelector::by_id(context.database),
                                                 context.access, admitted_root_journal());
-            const auto lookup = [this, selection = std::move(source_selection)](UnitId wanted) {
-                return replay_input(selection, wanted);
+            const auto lookup = [this, selection = std::move(source_selection),
+                                 &rescan](UnitId wanted) {
+                return replay_input(selection, wanted, &rescan);
             };
             Engine validation_owner(context.database.uuid(), *factory);
             RawReceiver validation(validation_owner, NativeMarkEncoding{},
@@ -888,16 +933,17 @@ class NativeOpen {
                     lease.proof().check_exclusive();
                 }
                 const auto &known = sources.known_file(wanted);
+                const auto open = ObservedJournalReopen{context.folder, known, &rescan};
                 if (sources.cut(wanted) == NativeReplayCut::required_prefix) {
                     const auto &prefix = sources.prefix(wanted);
                     if (!prefix) {
                         throw RecoveryRefused(RecoveryFault::missing_dependencies);
                     }
-                    auto proof_reader = journal::JournalReader<File>::open(
-                        reopen_observed_journal(known, files::FileAccess::read_only));
+                    auto proof_reader =
+                        journal::JournalReader<File>::open(open.open(files::FileAccess::read_only));
                     proof_reader.verify_position(prefix->end, prefix->own);
                 }
-                auto durable = reopen_observed_journal(known, files::FileAccess::read_write);
+                auto durable = open();
                 durable.sync();
             }
             auto seal_exclusion =
@@ -1350,7 +1396,8 @@ class NativeOpen {
                     }
                     durable.sync();
                 }
-                auto input = source(admission.journal, proof, represented_before, true, cut);
+                auto input =
+                    source(admission.journal, proof, represented_before, nullptr, true, cut);
                 input.prepare();
                 input.make_durable();
                 old.mark_rebuilding();
@@ -1530,7 +1577,7 @@ class NativeOpen {
                     }
                     durable.sync();
                 } else {
-                    auto input = source(known, proof, {}, true);
+                    auto input = source(known, proof, {}, nullptr, true);
                     input.prepare();
                     input.make_durable();
                 }
