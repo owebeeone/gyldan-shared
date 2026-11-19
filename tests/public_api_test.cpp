@@ -236,7 +236,9 @@ void independent_open_writers_live_refresh_and_fixed_snapshots() {
     fixture_phase = "two public native opens";
     auto first = s::open(fixture.place.path);
     auto second = s::open(fixture.place.path, c::DatabaseId::from_uuid(fixture.database));
+    auto third = s::open(fixture.place.path, c::DatabaseId::from_uuid(fixture.database));
     auto writer = first.storage->get_handle("main"), reader = second.storage->get_handle("main");
+    auto version_reader = third.storage->get_handle("main");
     auto fixed = reader.fixed();
     auto query = reader.find(fixture.kind, matching("second"));
     writer.start_transaction();
@@ -254,7 +256,13 @@ void independent_open_writers_live_refresh_and_fixed_snapshots() {
                 published.storage->get_handle("main").get(fixture.item, "payload") ==
                     core::Value::string("second"),
             "busy open did not return ready published snapshot");
-    writer.commit();
+    const auto change = writer.commit();
+    const auto version = writer.version();
+    fixture_phase = "public historical lookup before any scalar refresh";
+    require(reader.at(change).get(fixture.item, "payload") == core::Value::string("third") &&
+                version_reader.at(version).get(fixture.item, "payload") ==
+                    core::Value::string("third"),
+            "historical lookup missed an independent writer's published change");
     fixture_phase = "public live reader refresh";
     require(reader.get(fixture.item, "payload") == core::Value::string("third"),
             "independent live reader did not refresh native publication");

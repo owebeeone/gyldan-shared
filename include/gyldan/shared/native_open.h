@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -181,6 +182,7 @@ class NativeOpen {
         std::optional<UnitId> replay_unit;
         std::unique_ptr<SealExecutor<Space, Folder, Process>> executor;
         std::atomic<bool> replaying{false};
+        std::exception_ptr open_loss;
         bool rebuilding = false;
         bool exposed = false;
 
@@ -564,12 +566,22 @@ class NativeOpen {
             }
         };
 
+        void lose_open_authority(std::exception_ptr cause) noexcept {
+            if (!open_loss) {
+                open_loss = std::move(cause);
+            }
+            context.control->mark_stale();
+        }
+
         struct ExclusiveOpen {
             State &state;
             std::shared_ptr<Resources> retained;
             bool finished = false;
 
             explicit ExclusiveOpen(State &owner) : state(owner), retained(owner.resources.lock()) {
+                if (state.open_loss) {
+                    std::rethrow_exception(state.open_loss);
+                }
                 if (!retained) {
                     throw core::StateError(core::StateFault::no_provider);
                 }
@@ -583,7 +595,7 @@ class NativeOpen {
                     try {
                         retained->open_.emplace(state.authority.open(state.context.database));
                     } catch (...) {
-                        state.context.control->mark_stale();
+                        state.lose_open_authority(primary);
                         retained->open_.reset();
                     }
                     std::rethrow_exception(primary);
@@ -601,15 +613,12 @@ class NativeOpen {
                     if (!retained->open_) {
                         return;
                     }
-                    if (state.context.control->phase() != SessionPhase::healthy) {
-                        retained->open_.reset();
-                        return;
-                    }
+                    state.context.control->check_new_handle();
                     if (retained->open_->proof().hold() == files::LockHold::alone) {
                         static_cast<void>(retained->open_->make_shared());
                     }
                 } catch (...) {
-                    state.context.control->mark_stale();
+                    state.lose_open_authority(std::current_exception());
                     retained->retire();
                 }
             }
@@ -731,6 +740,26 @@ class NativeOpen {
 
         std::pair<UnitAdmission, std::optional<Engine>> open_unit(UnitId unit,
                                                                   std::shared_ptr<Proof> held) {
+            try {
+                auto result = open_unit_with_refusals(unit, std::move(held));
+                if (open_loss) {
+                    std::rethrow_exception(open_loss);
+                }
+                return result;
+            } catch (const engine::StorageAdmissionLost &) {
+                throw;
+            } catch (...) {
+                // Rebuild guards have unwound. Retire Engine's writers even if
+                // an earlier failure is the one the caller needs to receive.
+                if (exposed && open_loss) {
+                    throw engine::StorageAdmissionLost{std::current_exception()};
+                }
+                throw;
+            }
+        }
+
+        std::pair<UnitAdmission, std::optional<Engine>>
+        open_unit_with_refusals(UnitId unit, std::shared_ptr<Proof> held) {
             try {
                 return open_unit_checked(unit, std::move(held));
             } catch (const detail::StorageReplaced &error) {

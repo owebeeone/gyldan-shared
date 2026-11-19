@@ -532,6 +532,52 @@ void selected_child_rebuild_preserves_parent_and_unrelated_units() {
             "child rebuild republished parent logical state");
 }
 
+void overlay_name_collision_rebuilds_from_its_journal(bool rename) {
+    Fixture fixture;
+    fixture_phase = "commit overlay writes with colliding concept names";
+    auto source = Open::open(fixture.context());
+    auto session = source.engine.open(b::CountingUuidSource{}, router(source.factory));
+    auto root = session->get_handle("main");
+    auto child = root.create_handle(core::HandleMode::overlay);
+    child.start_transaction();
+    const auto child_concept = child.create_instance(core::builtins::concept_id, "Reused");
+    child.commit();
+    root.start_transaction();
+    const auto root_concept = root.create_instance(core::builtins::concept_id, "Reused");
+    root.commit();
+    child.start_transaction();
+    child.set_store("payload", core::Key::none(), core::Value::string("replayed"));
+    child.commit();
+    if (rename) {
+        child.start_transaction();
+        child.set(child_concept, "name", core::Key::none(), core::Value::string("Renamed"));
+        child.commit();
+    }
+
+    const auto child_id = child.uuid();
+    const auto version = child.version();
+    source.resources->retire();
+    const auto inventory = s::Discovery(fixture.folder).select();
+    for (const auto &file : inventory.database().files_of(c::UnitId::from_uuid(child_id))) {
+        if (file.header.role == c::FileRole::unit_root ||
+            file.header.role == c::FileRole::unit_segment) {
+            fixture.folder.remove(file.name);
+        }
+    }
+
+    fixture_phase = "rebuild overlay from its journal";
+    auto opened = Open::open(fixture.context());
+    auto current = opened.engine.open(b::CountingUuidSource{}, router(opened.factory));
+    const auto recovered = current->get_handle("main").children().front();
+    require(recovered.uuid() == child_id && recovered.version() == version &&
+                recovered.try_get_store("payload") == core::Value::string("replayed"),
+            "child rebuild lost its committed write or version");
+    require(recovered.find_concept("Reused") == (rename ? root_concept : child_concept) &&
+                recovered.try_find_concept("Renamed") ==
+                    (rename ? std::optional(child_concept) : std::nullopt),
+            "child rebuild changed concept name resolution");
+}
+
 struct NativeSealedSeed {
     core::Version expected;
     core::Version parent;
@@ -833,6 +879,8 @@ int main() {
         checkpoint_repair_requires_clean_complete_logical_preflight();
         torn_data_with_untrusted_checkpoint_is_not_destructively_repaired();
         selected_child_rebuild_preserves_parent_and_unrelated_units();
+        overlay_name_collision_rebuilds_from_its_journal(false);
+        overlay_name_collision_rebuilds_from_its_journal(true);
         changed_boot_retains_sealed_files_and_installs_live_physical_control();
         changed_boot_retains_sealed_files_and_installs_live_physical_control(true);
         changed_boot_retains_sealed_files_and_installs_live_physical_control(true, true);

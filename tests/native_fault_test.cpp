@@ -1,3 +1,4 @@
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -85,6 +86,8 @@ struct FaultTraits : s::DiskTraits {
     using watch = Watch;
 };
 
+enum class OpenLeaseFailure { upgrade, upgrade_and_reacquisition, downgrade };
+
 struct FaultOperations : f::detail::NativeOperations {
     struct ReopenFault {
         std::filesystem::path name;
@@ -97,8 +100,17 @@ struct FaultOperations : f::detail::NativeOperations {
         std::size_t scans = 0;
     };
 
+    struct OpenLeaseFault {
+        std::filesystem::path name;
+        OpenLeaseFailure failure;
+        bool rejected_upgrade = false;
+        bool rejected_reacquisition = false;
+        bool rejected_downgrade = false;
+    };
+
     inline static bool fail_append = false;
     inline static thread_local ReopenFault *reopen_fault = nullptr;
+    inline static thread_local OpenLeaseFault *open_lease_fault = nullptr;
 
     static file_handle open_file(const folder_handle &folder, const std::filesystem::path &name,
                                  f::OpenOptions options) {
@@ -127,6 +139,36 @@ struct FaultOperations : f::detail::NativeOperations {
                              f::IoSubject::system(f::SystemResource::address_space));
         }
         return f::detail::NativeOperations::write(file, at, bytes, fault);
+    }
+
+    static lock_handle lock(const folder_handle &folder, const std::filesystem::path &name,
+                            f::LockHold hold) {
+        auto *fault = open_lease_fault;
+        if (fault && name == fault->name && fault->failure != OpenLeaseFailure::downgrade) {
+            if (hold == f::LockHold::alone) {
+                fault->rejected_upgrade = true;
+                throw f::LockBusy(f::detail::NativeOperations::subject(folder, name));
+            }
+            if (fault->rejected_upgrade &&
+                fault->failure == OpenLeaseFailure::upgrade_and_reacquisition) {
+                fault->rejected_reacquisition = true;
+                throw f::IoError(f::IoFault::acquire_lock,
+                                 std::make_error_code(std::errc::io_error),
+                                 f::detail::NativeOperations::subject(folder, name));
+            }
+        }
+        return f::detail::NativeOperations::lock(folder, name, hold);
+    }
+
+    static f::DowngradeReport share(const lock_handle &owner) {
+        auto *fault = open_lease_fault;
+        if (fault && fault->failure == OpenLeaseFailure::downgrade) {
+            fault->rejected_downgrade = true;
+            throw f::IoError(f::IoFault::downgrade_lock,
+                             std::make_error_code(std::errc::resource_unavailable_try_again),
+                             f::IoSubject::file(fault->name));
+        }
+        return f::detail::NativeOperations::share(owner);
     }
 };
 
@@ -182,6 +224,91 @@ struct Fixture {
         child = root.create_handle(core::HandleMode::overlay).uuid();
     }
 };
+
+void rebuild_open_lease_failure_retires_only_after_authority_is_lost(OpenLeaseFailure failure) {
+    Fixture fixture;
+    FaultIoTraits::folders folders;
+    auto opened =
+        s::Database<FaultIoTraits>::open(folders, f::FolderPath::from_native(fixture.place.path));
+    auto root = opened.storage->get_handle("main");
+    auto writer = root.children().front();
+    const auto database = c::DatabaseId::from_uuid(fixture.database);
+    const auto missing = [&] {
+        auto seed = s::open(fixture.place.path);
+        auto child = seed.storage->get_handle("main").create_handle(core::HandleMode::overlay);
+        child.start_transaction();
+        child.set_store("replay", core::Key::none(), core::Value::boolean(true));
+        child.commit();
+        return c::UnitId::from_uuid(child.uuid());
+    }();
+    const auto inventory =
+        s::Discovery(fixture.folder).select(s::DatabaseSelector::by_id(database));
+    for (const auto &file : inventory.database().files_of(missing)) {
+        if (file.header.role == c::FileRole::unit_root ||
+            file.header.role == c::FileRole::unit_segment) {
+            fixture.folder.remove(file.name);
+        }
+    }
+
+    writer.start_transaction();
+    writer.set_store("pending", core::Key::none(), core::Value::boolean(true));
+    auto fixed = root.fixed();
+    fixture_phase = "lazy rebuild loses or restores its database open lease";
+    FaultOperations::OpenLeaseFault fault{c::open_lock_file_of(database).text(), failure};
+    FaultOperations::open_lease_fault = &fault;
+    std::exception_ptr refused;
+    try {
+        static_cast<void>(root.children());
+    } catch (...) {
+        refused = std::current_exception();
+    }
+    FaultOperations::open_lease_fault = nullptr;
+    require(static_cast<bool>(refused), "injected rebuild lease failure did not refuse");
+
+    bool primary_preserved = false;
+    try {
+        std::rethrow_exception(refused);
+    } catch (const s::DatabaseRefused &error) {
+        primary_preserved = failure != OpenLeaseFailure::downgrade &&
+                            error.reason() == s::Refusal::busy && !error.unit();
+    } catch (const s::NativePublicationFailure &error) {
+        try {
+            std::rethrow_exception(error.cause());
+        } catch (const f::IoError &cause) {
+            primary_preserved = failure == OpenLeaseFailure::downgrade &&
+                                cause.fault() == f::IoFault::downgrade_lock;
+        }
+    }
+    require(primary_preserved, "lease loss masked the original rebuild refusal");
+    require(fault.rejected_upgrade == (failure != OpenLeaseFailure::downgrade) &&
+                fault.rejected_reacquisition ==
+                    (failure == OpenLeaseFailure::upgrade_and_reacquisition) &&
+                fault.rejected_downgrade == (failure == OpenLeaseFailure::downgrade),
+            "rebuild did not reach the expected open lease transitions");
+
+    if (failure == OpenLeaseFailure::upgrade) {
+        require(writer.in_transaction() == core::InTransaction::open,
+                "an unsuccessful upgrade retired a restored session");
+        writer.commit();
+        return;
+    }
+
+    stale([&] { writer.commit(); });
+    stale([&] { static_cast<void>(opened.storage->get_handle("main")); });
+    require(writer.in_transaction() == core::InTransaction::none &&
+                writer.try_get_store("pending") == core::Value::boolean(true) &&
+                root.get(fixture.item, "payload") == core::Value::string("base") &&
+                fixed.get(fixture.item, "untouched") ==
+                    core::Value::string("uncached base property"),
+            "lost open authority left a writer active or discarded retained reads");
+
+    s::Authority authority(fixture.folder);
+    auto exclusive = authority.open(database, f::LockHold::alone);
+    auto writing = authority.unit(database, c::UnitId::from_uuid(writer.uuid()));
+    require(exclusive.proof().hold() == f::LockHold::alone &&
+                writing.proof().hold() == f::LockHold::alone,
+            "retirement retained database open or unrelated writer authority");
+}
 
 void confirmed_commit_failure_retires_writing_and_keeps_retained_reads() {
     Fixture fixture;
@@ -428,8 +555,8 @@ void journal_change_during_admission(JournalChange change) {
         fixture_phase = "append an unpublished child change under its writer lease";
         f::SystemProcess process;
         auto lease = authority.unit(database, child_id);
-        auto writer = Writer::open(fixture.folder.open(child_journal.name), lease.proof(), process,
-                                   Reopen{&fixture.folder, child_journal.name});
+        auto writer = Writer::open(fixture.folder.open(child_journal.name), lease.held_lock(),
+                                   process, Reopen{&fixture.folder, child_journal.name});
         const auto base = child.version();
         const auto prior = base.layers().front().change;
         auto edit = writer.begin(j::TransactionId::from_uuid(s::SystemUuidSource{}.next()));
@@ -649,6 +776,11 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
 
 int main() {
     try {
+        rebuild_open_lease_failure_retires_only_after_authority_is_lost(OpenLeaseFailure::upgrade);
+        rebuild_open_lease_failure_retires_only_after_authority_is_lost(
+            OpenLeaseFailure::upgrade_and_reacquisition);
+        rebuild_open_lease_failure_retires_only_after_authority_is_lost(
+            OpenLeaseFailure::downgrade);
         admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner::child,
                                                                        s::Refusal::files_replaced);
         admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner::child,
