@@ -2,6 +2,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <gyldan/core/conformance/graph_suite.h>
 #include <gyldan/core/conformance/suite.h>
 #include <gyldan/engine/database.h>
 #include <gyldan/shared/native_factory.h>
@@ -108,4 +109,5 @@ static_assert(core::conformance::ConformanceWorld<NativeWorld>);
 namespace gyldan::core::conformance {
 using NativeWorlds = ::testing::Types<::native_conformance::NativeWorld>;
 INSTANTIATE_TYPED_TEST_SUITE_P(SharedNative, CoreConformance, NativeWorlds);
+INSTANTIATE_TYPED_TEST_SUITE_P(SharedNative, GraphConformance, NativeWorlds);
 } // namespace gyldan::core::conformance
