@@ -1,6 +1,9 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -233,7 +236,14 @@ void abandoned_candidates_do_not_poison_shared_reader_indexes() {
         failed->put(bytes("abandoned-" + std::to_string(index)), bytes(abandoned));
         bool refused = false;
         try {
-            static_cast<void>(failed->commit([] { throw std::runtime_error("durability refused"); }));
+            // A runtime-controlled refusal stops MSVC Release from treating
+            // the hook as always throwing and reporting C4702 inside publish.
+            static_cast<void>(failed->commit([] {
+                const volatile bool refuse = true;
+                if (refuse) {
+                    throw std::runtime_error("durability refused");
+                }
+            }));
         } catch (const std::runtime_error &) {
             refused = true;
         }
@@ -324,6 +334,87 @@ void independent_unit_authority_and_capacity_retry() {
     }
     require(!view.get(bytes("other")), "unit storage crossed an object namespace");
     require(!other.get(bytes("entry-0")), "unrelated publication changed another unit snapshot");
+}
+
+void operation_log_replays_in_order_across_growth() {
+    Fixture fixture;
+    Native storage(fixture.folder, specification());
+    auto tx = storage.begin();
+    std::map<std::string, std::optional<std::string>> expected;
+    std::weak_ptr<Space::context> candidate = tx->space().pin();
+    unsigned logged = 0;
+    unsigned replays = 0;
+    unsigned replayed = 0;
+    // A replaced candidate context means the whole log was replayed before
+    // the operation that has just completed.
+    const auto observe = [&] {
+        if (candidate.expired()) {
+            ++replays;
+            replayed = logged;
+            candidate = tx->space().pin();
+        }
+        ++logged;
+    };
+    const auto put = [&](const std::string &key, const std::string &value) {
+        tx->put(bytes(key), bytes(value));
+        expected[key] = value;
+        observe();
+    };
+    const auto erase = [&](const std::string &key) {
+        const auto found = expected.find(key);
+        const bool present = found != expected.end() && found->second.has_value();
+        require(tx->erase(bytes(key)) == present, "erase reported the wrong prior state");
+        expected[key] = std::nullopt;
+        observe();
+    };
+    const auto small_key = [](unsigned index) { return "small-" + std::to_string(index); };
+    const auto first = tx->intern(bytes("log-intern"));
+    observe();
+    for (unsigned index = 1; index < 16; ++index) {
+        put(small_key(index), "value-" + std::to_string(index));
+    }
+    // The log is full at its first capacity: 1 intern plus 15 puts matches
+    // Writer::first_operation_capacity (16), so a change to the constant must
+    // update both. A refused operation still grows the log first, but must not
+    // be recorded: every later replay would refuse it.
+    bool too_large = false;
+    try {
+        const std::string oversized(
+            static_cast<std::size_t>(b::NumberAccess::raw(specification().capacity)), 'x');
+        tx->put(bytes("refused"), bytes(oversized));
+    } catch (const gyldan::engine::ValueTooLarge &) {
+        too_large = true;
+    }
+    require(too_large, "oversized operation was not refused");
+    // Each large value needs most of a smallest segment, so the log is
+    // replayed from the start at many sizes across several doublings. Later
+    // overwrites and erasures make a reordered or lost operation visible.
+    const std::string payload(48000, 'g');
+    std::optional<Native::InternId> late;
+    for (unsigned round = 0; round < 24; ++round) {
+        const auto suffix = std::to_string(round);
+        put("large-" + suffix, payload);
+        for (unsigned step = 0; step < 4; ++step) {
+            put(small_key((round * 4 + step) % 15 + 1),
+                "round-" + suffix + "-" + std::to_string(step));
+        }
+        erase(small_key((round * 7) % 15 + 1));
+        if (round == 12) {
+            late = tx->intern(bytes("late-intern"));
+            observe();
+        }
+    }
+    require(replays > 1 && replayed > 128, "large operations did not replay a grown log");
+    const auto view = tx->commit();
+    require(view.find_intern(bytes("log-intern")) == first, "log replay changed intern identity");
+    require(view.find_intern(bytes("late-intern")) == late,
+            "log replay changed a later intern identity");
+    require(!view.get(bytes("refused")), "refused operation was recorded in the log");
+    for (const auto &[key, value] : expected) {
+        const auto stored = view.get(bytes(key));
+        require(value ? stored && text(*stored) == *value : !stored,
+                "log replay lost or reordered an operation");
+    }
 }
 
 void admission_failure_and_throwing_hook_do_not_publish() {
@@ -514,6 +605,7 @@ int main() {
         abandoned_candidates_do_not_poison_shared_reader_indexes();
         rollback_reuses_allocations_without_stale_bytes();
         independent_unit_authority_and_capacity_retry();
+        operation_log_replays_in_order_across_growth();
         admission_failure_and_throwing_hook_do_not_publish();
         caller_authority_spans_multiple_replay_publications();
         native_head_keeps_journal_anchor_across_capacity_retries();
