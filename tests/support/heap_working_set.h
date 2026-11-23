@@ -538,8 +538,10 @@ template <class Boot> class HeapWorkingCatalog {
     HeapWorkingCatalog(files::MemoryFolder folder, DatabaseId database, Boot boot)
         : folder_(std::move(folder)), database_(database), boot_(std::move(boot)) {}
 
-    Inspection inspect(UnitId unit, Access access = Access::read_write) const {
-        auto selection = Discovery(folder_).select(DatabaseSelector::by_id(database_), access);
+    Inspection inspect(UnitId unit, Access access = Access::read_write,
+                       const catalog::KnownFile *admitted_root = nullptr) const {
+        auto selection =
+            Discovery(folder_).select(DatabaseSelector::by_id(database_), access, admitted_root);
         static_cast<void>(selection.journal_chain(unit));
         std::vector<mapped::RootSnapshot> snapshots;
         std::vector<NativeWorkingSetObservation> observations;

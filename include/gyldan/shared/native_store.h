@@ -1,7 +1,9 @@
 // Engine's real indexed storage over mapped segments and caller-owned native
 // writer authority. File formats and model operations stay with their owners.
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -199,6 +201,8 @@ class NativeUnitStorage {
         std::shared_ptr<Base> base_;
         std::optional<Backend> backend_;
         std::unique_ptr<typename Backend::Writer> writer_;
+        // Replay log capacity after its first growth; each later growth doubles it.
+        static constexpr std::size_t first_operation_capacity = 16;
         std::vector<Operation> operations_;
         // Outer optional distinguishes no explicit staging from an explicit
         // empty anchor (the adopted empty-child publication).
@@ -369,7 +373,16 @@ class NativeUnitStorage {
 
         std::optional<InternId> execute(Operation operation) {
             require_open();
-            operations_.reserve(operations_.size() + 1);
+            // Grow the replay log geometrically, so a long transaction moves each
+            // operation a bounded number of times. Reserving before invoke keeps the
+            // strong guarantee: push_back after a successful invoke cannot throw.
+            if (operations_.size() == operations_.capacity()) {
+                const auto capacity = operations_.capacity();
+                const auto grown = capacity > operations_.max_size() / 2
+                                       ? operations_.max_size()
+                                       : std::max(first_operation_capacity, capacity * 2);
+                operations_.reserve(std::max(capacity + 1, grown));
+            }
             for (;;) {
                 try {
                     const auto result = invoke(operation);
