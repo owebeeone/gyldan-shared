@@ -1,3 +1,4 @@
+gyldan_test_default_check()
 find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
 add_executable(shared_logging_test logging_test.cpp)
 target_link_libraries(shared_logging_test PRIVATE gyldan::shared)

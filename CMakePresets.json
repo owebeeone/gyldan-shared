@@ -29,6 +29,13 @@
       }
     },
     {
+      "name": "release-unchecked",
+      "inherits": "release",
+      "cacheVariables": {
+        "GYLDAN_TEST_UNCHECKED": "ON"
+      }
+    },
+    {
       "name": "sanitize",
       "inherits": "debug",
       "condition": {
@@ -68,6 +75,11 @@
       "configuration": "Release"
     },
     {
+      "name": "release-unchecked",
+      "configurePreset": "release-unchecked",
+      "configuration": "Release"
+    },
+    {
       "name": "sanitize",
       "configurePreset": "sanitize",
       "configuration": "Debug"
@@ -98,6 +110,17 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "release-unchecked",
+      "configurePreset": "release-unchecked",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true

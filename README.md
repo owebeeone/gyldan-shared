@@ -81,6 +81,10 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
+The `release-unchecked` preset runs the same tests with the test-only
+`GYLDAN_TEST_UNCHECKED` option, which selects unchecked default storage
+policies for faster routine runs; see the gyldan-store README.
+
 Debug, Release and Linux sanitizer presets use the same tests as GCI. Tests
 include exported Core conformance on real native storage, public factory and
 recovery integration, an ordinary-heap segment binding, source rules, isolated
