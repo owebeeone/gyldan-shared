@@ -494,6 +494,15 @@ affected unit. `SealingFailure` preserves its original cause and distinguishes
 body/seal work from additional filesystem protection. Successful later retry
 does not rewrite the recorded failure into a commit failure.
 
+`Storage::read_index()` returns the engine's process-private read index for
+the open database (ENG-48): its switch and its counters. The index is built in
+and on by default, and it never changes what a read returns. The accessor
+applies the session's read check, and refuses with `no_provider` for a
+`Storage` assembled without an engine index. A binding uses it to report the
+counters and to switch the index off and on for measurement. The index and its
+build flag are described in
+[the engine's design](../../gyldan-engine/dev-docs/READ_INDEX_DESIGN.md).
+
 ## Session health and uncertain outcomes
 
 `SessionControl<Process>` owns permanent `healthy`,

@@ -8,6 +8,7 @@
 #include <vector>
 #include <gyldan/core/storage.h>
 #include <gyldan/engine/journal.h>
+#include <gyldan/engine/read_index.h>
 #include <gyldan/shared/sealing_failure.h>
 #include <gyldan/shared/logging.h>
 #include <gyldan/shared/types.h>
@@ -50,6 +51,9 @@ class Storage {
         std::function<TransactionOutcome(const Uuid &, const Uuid &)> outcome;
         std::function<std::vector<SealingFailure>()> sealing_failures{};
         std::shared_ptr<DatabaseLogging> logging{};
+        // The engine's process-private read index for this open database
+        // (ENG-48): its switch and counters.
+        std::shared_ptr<engine::read_index::ReadIndex> read_index{};
     };
 
   private:
@@ -128,6 +132,14 @@ class Storage {
             throw StateError(core::StateFault::no_provider);
         }
         return *services_->logging;
+    }
+
+    engine::read_index::ReadIndex &read_index() const {
+        check_access();
+        if (!services_->read_index) {
+            throw StateError(core::StateFault::no_provider);
+        }
+        return *services_->read_index;
     }
 
     std::shared_ptr<DatabaseLogging> logging_owner() const {

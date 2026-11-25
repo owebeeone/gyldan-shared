@@ -72,7 +72,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                                       std::shared_ptr<void> authority,
                                       std::shared_ptr<const Process> process,
                                       std::function<std::vector<SealingFailure>()> sealing,
-                                      std::shared_ptr<DatabaseLogging> logging) {
+                                      std::shared_ptr<DatabaseLogging> logging,
+                                      std::shared_ptr<engine::read_index::ReadIndex> read_index) {
         auto control = factory.control();
         return {
             [control, authority] {
@@ -99,7 +100,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                 return resolver.transaction_outcome(unit, attempt);
             },
             std::move(sealing),
-            std::move(logging)};
+            std::move(logging),
+            std::move(read_index)};
     }
 
     static OpenedDatabase assemble(Factory factory, Uuids uuids, Observer observer, Folder folder,
@@ -112,11 +114,13 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto engine = admitted ? std::move(*admitted) : Engine(database.uuid(), factory);
         auto router = JournalRouter([factory](Uuid unit) { return factory.journal_binding(unit); },
                                     SessionJournalSink{factory.control()}, std::move(observer));
+        auto read_index = engine.read_index_owner();
         auto core = engine.open(std::move(uuids), std::move(router),
                                 factory.control()->guard(ViewUse::retained));
         auto storage = std::make_unique<Storage>(
-            std::move(core), services(factory, std::move(folder), database, std::move(authority),
-                                      std::move(process), std::move(sealing), std::move(logging)));
+            std::move(core),
+            services(factory, std::move(folder), database, std::move(authority), std::move(process),
+                     std::move(sealing), std::move(logging), std::move(read_index)));
         return {std::move(storage), disposition, database};
     }
 
