@@ -191,6 +191,12 @@ class NativeOpen {
 
         struct FrozenRepairMade {};
 
+        struct MigrationInspection {
+            UnitAdmission admission;
+            typename Factory::Native reader;
+            typename Storage::View snapshot;
+        };
+
         State(Context supplied, std::weak_ptr<Resources> retained)
             : context(std::move(supplied)),
               logger(files::diagnostic_channel(context.folder, "shared")),
@@ -251,7 +257,7 @@ class NativeOpen {
                     throw core::StateError(core::StateFault::no_provider);
                 }
                 std::lock_guard held(state->mutex);
-                return state->open_for_migration_assessment(UnitId::from_uuid(unit), admitted);
+                return state->inspect_migration_unit(UnitId::from_uuid(unit), admitted).snapshot;
             };
             supplied.before_write = [weak](core::Uuid unit, std::shared_ptr<Proof> proof) {
                 const auto state = weak.lock();
@@ -301,6 +307,21 @@ class NativeOpen {
                 };
             }
             factory.emplace(std::move(supplied));
+            // A public callback read admits a verified reader for ordinary later use.
+            // Preparation uses migration_assessment above and keeps only its private snapshot.
+            factory->state_->migration_callback_admission = [weak](core::Uuid unit) {
+                const auto state = weak.lock();
+                if (!state) {
+                    throw core::StateError(core::StateFault::no_provider);
+                }
+                std::lock_guard held(state->mutex);
+                const auto id = UnitId::from_uuid(unit);
+                auto inspected = state->inspect_migration_unit(id, nullptr);
+                auto entry = state->factory->admit_entry(inspected.admission,
+                                                         std::move(inspected.reader));
+                state->admitted.insert_or_assign(id, std::move(inspected.admission));
+                return entry;
+            };
         }
 
         const catalog::KnownFile *admitted_root_journal() const {
@@ -463,29 +484,28 @@ class NativeOpen {
             return {};
         }
 
-        typename Storage::View
-        open_for_migration_assessment(UnitId unit, const typename Factory::Native *existing) {
+        MigrationInspection inspect_migration_unit(UnitId unit,
+                                                    const typename Factory::Native *existing) {
             try {
                 const auto inspected = catalog.inspect(unit, Access::read_only,
                                                        admitted_root_journal());
                 require_admitted_chain(inspected.selection, unit);
                 require_same_incarnation(unit, inspected.selected());
-                const auto admission = WorkingBinding::admission(
+                auto admission = WorkingBinding::admission(
                     inspected.selection, inspected.selected(), inspected.choice,
                     context.boot.current(), Opened::as_published);
                 if (existing && existing->spec().set != admission.spec.set) {
                     throw DatabaseRefused(Refusal::files_replaced, unit);
                 }
-                const auto storage = existing ? *existing
-                                              : typename Factory::Native(
-                                                    context.folder, admission.spec, *context.process,
-                                                    context.boot, context.uuids, mapped::Access::reader);
+                auto storage = existing ? *existing : typename Factory::Native(
+                                     context.folder, admission.spec, *context.process,
+                                     context.boot, context.uuids, mapped::Access::reader);
                 auto captured = storage.latest();
                 const auto saved = represented(captured);
                 WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(),
                                                   saved);
                 verify_assessment_journal(admission.journal, saved);
-                return captured;
+                return {std::move(admission), std::move(storage), std::move(captured)};
             } catch (const std::runtime_error &) {
                 // No recovery or loss-of-admission side effect is initiated by a scan.
                 std::throw_with_nested(core::StateError(core::StateFault::migration_scan_incomplete));

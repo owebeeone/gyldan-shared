@@ -28,6 +28,9 @@ struct UnitAdmission {
     mapped::Access access = mapped::Access::reader;
 };
 
+template <class MappedTraits, files::ProcessSource Process, Watch Observer, class WorkingBinding>
+class NativeOpen;
+
 template <class MappedTraits = mapped::MappedTraits<>,
           files::ProcessSource Process = files::SystemProcess, Watch Observer = NoWatch,
           class WorkingBinding = NativeWorkingSetBinding<MappedTraits>>
@@ -68,6 +71,8 @@ class NativeFactory {
     };
 
   private:
+    friend class NativeOpen<MappedTraits, Process, Observer, WorkingBinding>;
+
     struct Entry {
         Native native;
         catalog::KnownFile journal;
@@ -89,6 +94,7 @@ class NativeFactory {
         AuthorityType authority;
         std::mutex mutex;
         std::map<core::Uuid, std::shared_ptr<Entry>> units;
+        std::function<std::shared_ptr<Entry>(core::Uuid)> migration_callback_admission;
 
         explicit State(Context input)
             : context(std::move(input)), authority(context.folder, *context.process) {}
@@ -136,8 +142,11 @@ class NativeFactory {
             return existing;
         }
         if (core::in_migration_callback()) {
-            // Ordinary admission can recover an unseen unit and permanently register it.
-            throw core::StateError(core::StateFault::migration_scan_incomplete);
+            const auto &admit = state_->migration_callback_admission;
+            if (!admit) {
+                throw core::StateError(core::StateFault::migration_scan_incomplete);
+            }
+            return admit(unit);
         }
         if (!state_->context.admission) {
             throw core::KeyError(core::KeyFault::unknown_instance);
@@ -149,7 +158,8 @@ class NativeFactory {
         return admit_entry(std::move(selected));
     }
 
-    std::shared_ptr<Entry> admit_entry(UnitAdmission admitted) const {
+    std::shared_ptr<Entry> admit_entry(UnitAdmission admitted,
+                                       std::optional<Native> verified_reader = {}) const {
         state_->context.session->check_new_handle();
         if (state_->context.session->access() == Access::read_only &&
             admitted.access != mapped::Access::reader) {
@@ -169,12 +179,14 @@ class NativeFactory {
             return existing;
         }
         auto &supplied = state_->context;
-        auto private_spaces =
-            supplied.private_spaces ? supplied.private_spaces(admitted.spec) : std::nullopt;
-        auto entry = std::make_shared<Entry>(
-            Native(supplied.folder, admitted.spec, *supplied.process, supplied.boot, supplied.uuids,
-                   admitted.access, std::move(private_spaces)),
-            std::move(admitted.journal), admitted.opened);
+        auto native = verified_reader
+                          ? std::move(*verified_reader)
+                          : Native(supplied.folder, admitted.spec, *supplied.process, supplied.boot,
+                                   supplied.uuids, admitted.access,
+                                   supplied.private_spaces ? supplied.private_spaces(admitted.spec)
+                                                           : std::nullopt);
+        auto entry = std::make_shared<Entry>(std::move(native), std::move(admitted.journal),
+                                             admitted.opened);
         std::lock_guard held(state_->mutex);
         auto [where, inserted] = state_->units.emplace(unit, entry);
         if (inserted && entry->native.spec().naming.handle.parents.empty()) {

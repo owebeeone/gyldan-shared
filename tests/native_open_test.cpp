@@ -540,8 +540,10 @@ void selected_child_rebuild_preserves_parent_and_unrelated_units() {
         core::MigrationCallbackScope callback;
         require(!observer.factory.open(root.uuid()).latest().empty(),
                 "callback refused a read through admitted storage");
-        require_incomplete_assessment(
-            [&] { static_cast<void>(observer.factory.open(child.uuid())); });
+        const auto read = observer.factory.open(child.uuid());
+        require(gyldan::engine::UnitMetadata<Open::Storage>::require(read.latest()).change ==
+                    child_version.layers().front().change,
+                "callback refused a healthy unseen child with an independent writer lease");
     }
     const auto inventory = s::Discovery(fixture.folder).select();
     const auto child_unit = c::UnitId::from_uuid(child.uuid());
@@ -565,6 +567,13 @@ void selected_child_rebuild_preserves_parent_and_unrelated_units() {
     const auto journal_before = journal.read(b::ByteOffset::zero(), journal.length());
     require_incomplete_assessment(
         [&] { static_cast<void>(opened.factory.open_for_migration_assessment(child.uuid())); });
+    {
+        core::MigrationCallbackScope callback;
+        require_incomplete_assessment(
+            [&] { static_cast<void>(opened.factory.open(child.uuid())); });
+    }
+    require(opened.factory.opened().size() == 1,
+            "callback installed an unseen child requiring ordinary recovery");
     require_inventory(names, fixture.folder.entries(), "assessment changed working files");
     require(journal.read(b::ByteOffset::zero(), journal.length()) == journal_before,
             "assessment changed the child journal");
