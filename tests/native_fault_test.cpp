@@ -188,7 +188,7 @@ struct Fixture {
     core::Uuid database = s::SystemUuidSource{}.next();
     core::Uuid kind, item, child;
 
-    Fixture() {
+    explicit Fixture(core::HandleMode child_mode = core::HandleMode::overlay) {
         fixture_phase = "native seed";
         auto process = std::make_shared<const f::SystemProcess>();
         Factory::Context context{
@@ -221,7 +221,7 @@ struct Fixture {
         root.set(item, "untouched", core::Key::none(),
                  core::Value::string("uncached base property"));
         root.commit();
-        child = root.create_handle(core::HandleMode::overlay).uuid();
+        child = root.create_handle(child_mode).uuid();
     }
 };
 
@@ -483,19 +483,26 @@ void admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner
             "the refused session retained native write authority");
 }
 
+std::filesystem::path displace_unadmitted_child_journal(const Fixture &fixture,
+                                                        const std::filesystem::path &saved) {
+    const auto inventory =
+        s::Discovery(fixture.folder)
+            .select(s::DatabaseSelector::by_id(c::DatabaseId::from_uuid(fixture.database)));
+    const auto journals = inventory.database().journals(c::UnitId::from_uuid(fixture.child));
+    require(journals.size() == 1, "expected exactly one unadmitted child journal");
+    const auto original = fixture.place.path / ".gyldan" / journals.front().name.native();
+    std::filesystem::rename(original, saved);
+    return original;
+}
+
 void missing_unadmitted_journal_leaves_session_writable() {
     Fixture fixture;
     fixture_phase = "open root without admitting its child";
     auto opened = s::open(fixture.place.path);
     auto root = opened.storage->get_handle("main");
-    const auto database = c::DatabaseId::from_uuid(fixture.database);
     const auto child_id = c::UnitId::from_uuid(fixture.child);
-    const auto inventory =
-        s::Discovery(fixture.folder).select(s::DatabaseSelector::by_id(database));
-    const auto journals = inventory.database().journals(child_id);
-    require(journals.size() == 1, "expected exactly one unadmitted child journal");
-    std::filesystem::rename(fixture.place.path / ".gyldan" / journals.front().name.native(),
-                            fixture.place.path / "unadmitted-journal");
+    static_cast<void>(
+        displace_unadmitted_child_journal(fixture, fixture.place.path / "unadmitted-journal"));
 
     fixture_phase = "missing child before admission leaves the root writable";
     bool refused = false;
@@ -510,6 +517,32 @@ void missing_unadmitted_journal_leaves_session_writable() {
     root.commit();
     require(root.try_get_store("still-writable") == core::Value::boolean(true),
             "failure admitting a new handle retired an established session");
+}
+
+void missing_cow_journal_does_not_block_new_concept() {
+    Fixture fixture(core::HandleMode::cow);
+    fixture_phase = "open only the parent of a retained COW child";
+    auto opened = s::open(fixture.place.path);
+    auto root = opened.storage->get_handle("main");
+    const auto root_id = c::UnitId::from_uuid(root.uuid());
+    const auto initial = opened.storage->opened();
+    require(initial.size() == 1 && initial.front().unit == root_id,
+            "the fixture admitted a unit other than the parent");
+    const auto saved = fixture.place.path / "unadmitted-journal";
+    const auto original = displace_unadmitted_child_journal(fixture, saved);
+
+    fixture_phase = "commit an empty concept with the unadmitted COW journal displaced";
+    root.start_transaction();
+    const auto empty_concept = root.create_instance(core::builtins::concept_id, "Empty");
+    root.commit();
+    const auto final = opened.storage->opened();
+    require(final.size() == 1 && final.front().unit == root_id &&
+                !std::filesystem::exists(original) && std::filesystem::exists(saved),
+            "the parent commit admitted or repaired the retained COW child");
+
+    auto reopened = s::open(fixture.place.path, s::Access::read_only);
+    require(reopened.storage->get_handle("main").try_find_concept("Empty") == empty_concept,
+            "the committed empty concept was not visible after reopen");
 }
 
 enum class JournalChange {
@@ -788,6 +821,7 @@ int main() {
         admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner::root,
                                                                        s::Refusal::journal_missing);
         missing_unadmitted_journal_leaves_session_writable();
+        missing_cow_journal_does_not_block_new_concept();
         journal_change_during_admission(JournalChange::lost_on_dependency_reopen);
         journal_change_during_admission(JournalChange::replaced_before_healthy_admission);
         journal_change_during_admission(JournalChange::replaced_before_catchup);
