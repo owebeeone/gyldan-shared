@@ -12,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -243,6 +244,15 @@ class NativeOpen {
                 }
                 return state->open_unit(UnitId::from_uuid(unit), {}).first;
             };
+            supplied.migration_assessment = [weak](core::Uuid unit,
+                                                   const typename Factory::Native *admitted) {
+                const auto state = weak.lock();
+                if (!state) {
+                    throw core::StateError(core::StateFault::no_provider);
+                }
+                std::lock_guard held(state->mutex);
+                return state->open_for_migration_assessment(UnitId::from_uuid(unit), admitted);
+            };
             supplied.before_write = [weak](core::Uuid unit, std::shared_ptr<Proof> proof) {
                 const auto state = weak.lock();
                 if (!state) {
@@ -451,6 +461,65 @@ class NativeOpen {
                                       journal::TransactionId::from_uuid(link->attempt)};
             }
             return {};
+        }
+
+        typename Storage::View
+        open_for_migration_assessment(UnitId unit, const typename Factory::Native *existing) {
+            try {
+                const auto inspected = catalog.inspect(unit, Access::read_only,
+                                                       admitted_root_journal());
+                require_admitted_chain(inspected.selection, unit);
+                require_same_incarnation(unit, inspected.selected());
+                const auto admission = WorkingBinding::admission(
+                    inspected.selection, inspected.selected(), inspected.choice,
+                    context.boot.current(), Opened::as_published);
+                if (existing && existing->spec().set != admission.spec.set) {
+                    throw DatabaseRefused(Refusal::files_replaced, unit);
+                }
+                const auto storage = existing ? *existing
+                                              : typename Factory::Native(
+                                                    context.folder, admission.spec, *context.process,
+                                                    context.boot, context.uuids, mapped::Access::reader);
+                auto captured = storage.latest();
+                const auto saved = represented(captured);
+                WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(),
+                                                  saved);
+                verify_assessment_journal(admission.journal, saved);
+                return captured;
+            } catch (const std::runtime_error &) {
+                // No recovery or loss-of-admission side effect is initiated by a scan.
+                std::throw_with_nested(core::StateError(core::StateFault::migration_scan_incomplete));
+            }
+        }
+
+        void verify_assessment_journal(const catalog::KnownFile &known,
+                                       const std::optional<RecoveryAnchor> &saved) {
+            using Reader = journal::JournalReader<File>;
+            const ObservedJournalReopen open{context.folder, known, nullptr};
+            auto file = open.open(files::FileAccess::read_only);
+            auto reader = saved ? Reader::open_from(std::move(file), saved->before)
+                                : Reader::open(std::move(file));
+            const auto refuse = [&] { throw DatabaseRefused(Refusal::not_trusted, known.header.unit); };
+            if (reader.protection() != journal::Protection::trusted) {
+                refuse();
+            }
+            std::optional<journal::JournalPosition> represented_end;
+            const auto ended = reader.for_each_committed(
+                [&](const journal::CommittedTransaction &transaction) {
+                    if (!saved || represented_end || transaction.id != saved->own) {
+                        refuse();
+                    }
+                    represented_end = transaction.end;
+                },
+                journal::OutcomeRetention::discard);
+            // A pending or aborted ordinary writer does not alter committed state.
+            // Any extra commit, torn bytes, or untrusted boundary requires regular admission.
+            if (ended.end != journal::JournalEnd::clean ||
+                (saved && (!represented_end || !reader.latest_commit_follows(
+                                                   saved->before, saved->previous, saved->own,
+                                                   *represented_end)))) {
+                refuse();
+            }
         }
 
         Engine owner(UnitId unit, const Storage &storage) {
@@ -1732,6 +1801,9 @@ class NativeOpen {
 
   public:
     static Result open(Context supplied) {
+        if (supplied.access == Access::read_write) {
+            core::require_outside_migration_callback();
+        }
         if (!supplied.process) {
             throw core::StateError(core::StateFault::no_provider);
         }

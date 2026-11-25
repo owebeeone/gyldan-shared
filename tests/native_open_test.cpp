@@ -25,6 +25,17 @@ void require(bool value, const char *message) {
     }
 }
 
+template <class Action> void require_incomplete_assessment(Action &&action) {
+    try {
+        action();
+    } catch (const core::StateError &error) {
+        require(error.reason() == core::StateFault::migration_scan_incomplete,
+                "assessment returned the wrong state reason");
+        return;
+    }
+    throw std::runtime_error("assessment admitted a unit that needs ordinary admission");
+}
+
 const char *fixture_phase = "starting";
 
 std::string inventory_difference(const std::vector<f::FileName> &before,
@@ -344,6 +355,10 @@ void durable_unpublished_tail_catches_up_and_preflight_precedes_repair() {
     root.commit();
     fixture_phase = "append durable unpublished tail";
     append_unpublished(fixture, root.version());
+    require_incomplete_assessment(
+        [&] { static_cast<void>(original.factory.open_for_migration_assessment(root.uuid())); });
+    require(root.try_get_store("payload") == core::Value::string("old publication"),
+            "assessment recovered an unpublished journal tail");
     auto readonly = Open::open(fixture.context(s::Access::read_only));
     auto old_view = readonly.engine.open(b::CountingUuidSource{});
     require(old_view->get_handle("main").try_get_store("payload") ==
@@ -509,8 +524,28 @@ void selected_child_rebuild_preserves_parent_and_unrelated_units() {
     const auto child_version = child.version();
     const auto parent_version = root.version();
     source.resources->retire();
+    fixture_phase = "assess an unseen healthy child without admitting it for writes";
+    {
+        const auto context = fixture.context();
+        Open::AuthorityType authority(fixture.folder, *fixture.process);
+        auto held = authority.unit(context.database, c::UnitId::from_uuid(child.uuid()));
+        auto observer = Open::open(context);
+        const auto assessed = observer.factory.open_for_migration_assessment(child.uuid());
+        const auto metadata = gyldan::engine::UnitMetadata<Open::Storage>::require(assessed.latest());
+        require(metadata.definition.id == child.uuid() &&
+                    metadata.change == child_version.layers().front().change,
+                "assessment missed the child's exact committed view");
+        require(observer.factory.opened().size() == 1,
+                "assessment installed the child in the ordinary admission registry");
+        core::MigrationCallbackScope callback;
+        require(!observer.factory.open(root.uuid()).latest().empty(),
+                "callback refused a read through admitted storage");
+        require_incomplete_assessment(
+            [&] { static_cast<void>(observer.factory.open(child.uuid())); });
+    }
     const auto inventory = s::Discovery(fixture.folder).select();
-    for (const auto &file : inventory.database().files_of(c::UnitId::from_uuid(child.uuid()))) {
+    const auto child_unit = c::UnitId::from_uuid(child.uuid());
+    for (const auto &file : inventory.database().files_of(child_unit)) {
         if (file.header.role == c::FileRole::unit_root ||
             file.header.role == c::FileRole::unit_segment) {
             fixture.folder.remove(file.name);
@@ -523,6 +558,16 @@ void selected_child_rebuild_preserves_parent_and_unrelated_units() {
     auto current = opened.engine.open(b::CountingUuidSource{}, router(opened.factory));
     require(current->get_handle("main").version() == parent_version,
             "child loss changed parent publication");
+    fixture_phase = "refuse an unseen child requiring recovery during assessment";
+    const auto names = fixture.folder.entries();
+    auto journal = fixture.folder.open(inventory.journal_chain(child_unit).front().journal.name,
+                                       {f::FileAccess::read_only});
+    const auto journal_before = journal.read(b::ByteOffset::zero(), journal.length());
+    require_incomplete_assessment(
+        [&] { static_cast<void>(opened.factory.open_for_migration_assessment(child.uuid())); });
+    require_inventory(names, fixture.folder.entries(), "assessment changed working files");
+    require(journal.read(b::ByteOffset::zero(), journal.length()) == journal_before,
+            "assessment changed the child journal");
     fixture_phase = "selected child reconstruction";
     const auto repaired = current->get_handle("main").children().front();
     require(repaired.uuid() == child.uuid() && repaired.version() == child_version &&

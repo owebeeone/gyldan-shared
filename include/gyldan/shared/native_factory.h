@@ -10,6 +10,7 @@
 #include <set>
 #include <string_view>
 #include <utility>
+#include <gyldan/core/migration.h>
 #include <gyldan/engine/unit_metadata.h>
 #include <gyldan/shared/journal_router.h>
 #include <gyldan/shared/native_store.h>
@@ -63,6 +64,7 @@ class NativeFactory {
         std::function<std::shared_ptr<PublicationWork>(core::Uuid, Space)> publication_work{};
         std::function<std::optional<typename Native::PrivateSpaces>(const mapped::UnitSpec &)>
             private_spaces{};
+        std::function<typename Native::View(core::Uuid, const Native *)> migration_assessment{};
     };
 
   private:
@@ -132,6 +134,10 @@ class NativeFactory {
     std::shared_ptr<Entry> ensure(core::Uuid unit) const {
         if (auto existing = find(unit)) {
             return existing;
+        }
+        if (core::in_migration_callback()) {
+            // Ordinary admission can recover an unseen unit and permanently register it.
+            throw core::StateError(core::StateFault::migration_scan_incomplete);
         }
         if (!state_->context.admission) {
             throw core::KeyError(core::KeyFault::unknown_instance);
@@ -226,9 +232,13 @@ class NativeFactory {
         friend class NativeFactory;
         std::shared_ptr<State> owner_;
         std::shared_ptr<Entry> entry_;
+        std::optional<typename Native::View> assessment_;
 
         Storage(std::shared_ptr<State> owner, std::shared_ptr<Entry> entry)
             : owner_(std::move(owner)), entry_(std::move(entry)) {}
+
+        Storage(std::shared_ptr<State> owner, typename Native::View assessment)
+            : owner_(std::move(owner)), assessment_(std::move(assessment)) {}
 
       public:
         using InternId = typename Native::InternId;
@@ -363,10 +373,14 @@ class NativeFactory {
 
         View latest() const {
             owner_->context.session->check_read();
-            return entry_->native.latest();
+            return assessment_ ? *assessment_ : entry_->native.latest();
         }
 
         std::unique_ptr<Writer> begin() {
+            core::require_outside_migration_callback();
+            if (assessment_) {
+                throw core::StateError(core::StateFault::read_only);
+            }
             owner_->context.session->check_write();
             try {
                 auto native = [&]() -> std::unique_ptr<typename Native::Writer> {
@@ -399,6 +413,9 @@ class NativeFactory {
         }
 
         Native native() const {
+            if (assessment_) {
+                throw core::StateError(core::StateFault::read_only);
+            }
             return entry_->native;
         }
     };
@@ -653,6 +670,21 @@ class NativeFactory {
         std::set<core::Uuid> visited;
         require_adopted(entry, visited);
         return Storage(state_, entry);
+    }
+
+    // Engine proves adoption against the captured parent registry. The storage
+    // carries only this view and cannot install an entry or acquire a writer.
+    Storage open_for_migration_assessment(core::Uuid unit) const {
+        state_->context.session->check_new_handle();
+        const auto entry = find(unit);
+        if (state_->context.migration_assessment) {
+            auto captured = state_->context.migration_assessment(unit, entry ? &entry->native : nullptr);
+            return Storage(state_, std::move(captured));
+        }
+        if (!entry) {
+            throw core::StateError(core::StateFault::migration_scan_incomplete);
+        }
+        return Storage(state_, entry->native.latest());
     }
 
     Binding journal_binding(core::Uuid unit) const {

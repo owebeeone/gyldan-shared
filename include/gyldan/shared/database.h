@@ -123,6 +123,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
   public:
     static OpenedDatabase create(Folders &folders, const FolderPath &at, DatabaseStem stem,
                                  Options options = {}, Sources<Traits> sources = {}) {
+        core::require_outside_migration_callback();
         // Capacity and boot refusal precede even durable directory creation.
         Location location(folders, sources.boot);
         auto prepared = location.prepare(at, options);
@@ -211,6 +212,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                                Access access = Access::read_write, Options options = {},
                                Sources<Traits> sources = {}) {
         if (access == Access::read_write) {
+            core::require_outside_migration_callback();
             static_cast<void>(segment_size(options));
         }
         Location location(folders, sources.boot);
