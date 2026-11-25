@@ -5,6 +5,8 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <gyldan/shared/shared.h>
 
 namespace {
@@ -805,6 +807,176 @@ void definite_native_staging_failure_rolls_back_locally_and_retries_same_session
                 core::Value::string("second later commit"),
             "full replay disagreed with opaque native positions after abandoned staging chunks");
 }
+
+void receipt_finalization_failure_repairs_the_native_journal() {
+    class Runner final : public core::MigrationRunner {
+      public:
+        std::string runtime_manifest() const override {
+            return R"({"cache_tag":"test","environment_digest":"0000000000000000000000000000000000000000000000000000000000000000","implementation":"cpython","modules":[],"python_version":"3.13","runner":"gyldan.python_migration.v1"})";
+        }
+
+        void invoke(const core::MigrationInvocation &, const core::MigrationRecordReader &,
+                    core::MigrationRecordTarget &target) override {
+            target.set("payload", core::Key::none(), core::Value::string("converted"));
+        }
+    };
+
+    Fixture fixture;
+    const auto key = core::Key::none();
+    constexpr std::string_view padding_property = "receipt_failure_padding";
+    const auto accepted_value = core::Value::string("post-repair target edit");
+    std::optional<core::Value> accepted_receipt;
+    core::Uuid discarded;
+    core::Key receipt_key = key;
+    std::optional<core::Version> original;
+    {
+        FaultIoTraits::folders folders;
+        auto opened = s::Database<FaultIoTraits>::open(
+            folders, f::FolderPath::from_native(fixture.place.path));
+        auto root = opened.storage->get_handle("main");
+        auto child = root.children().front();
+        original = root.version();
+        fixture_phase = "publish native bulk migration through guarded stage";
+        const auto runner = std::make_shared<Runner>();
+        root.set_migration_runner(runner);
+        root.start_transaction();
+        root.install_migrations();
+        root.commit();
+        const std::string source = "class Convert:\n    pass\n";
+        const core::ConceptDescriptor target{
+            fixture.kind, "Thing", {}, root.own_property_definitions(fixture.kind)};
+        const auto prepared = root.prepare_schema_change(
+            {fixture.kind,
+             "convert_payload",
+             {target},
+             core::PythonMigrationScript{source, "Convert", runner->runtime_manifest(),
+                                         core::migration_encoding::digest(source)},
+             {},
+             {},
+             {},
+             core::ValidatorRetention::retain_existing});
+        const auto assessment = root.check_migrations(prepared, {});
+        require(assessment.eligible() && assessment.complete(),
+                "native conversion preflight failed");
+        root.start_transaction();
+        root.stage_schema_change(root.transaction_info()->attempt, prepared, assessment);
+        root.commit();
+        const auto step = *root.get(fixture.kind, "migration_head").as_reference();
+        const auto target_id = *root.get(step, "target_schema").as_reference();
+        receipt_key = e::migration::receipt_key(fixture.item, target_id);
+        const auto receipt = [&] {
+            return root.try_get_store(e::migration::applied_store_property, receipt_key);
+        };
+        const auto base = root.version();
+
+        fixture_phase = "stage bulk result and fill the final receipt journal chunk";
+        root.start_transaction();
+        const auto attempt = root.transaction_info()->attempt;
+        require(root.run_migrations(fixture.kind) == 1 && receipt(), "bulk receipt did not stage");
+        discarded = *receipt()->as_reference();
+        // Editing an owned slot changes writes_digest. This oversized edit also
+        // flushes all preceding records, leaving the next records chunk empty.
+        const auto buffer = b::NumberAccess::raw(gyldan::journal::WriterOptions{}.buffer);
+        root.set(fixture.item, "payload", key,
+                 core::Value::string(std::string(buffer + 1024, 'x')));
+        const auto framed_size = [&](const auto &value) {
+            const auto record = core::Records::set_store(padding_property, key, value);
+            return 4 + record.encoded().size();
+        };
+        const auto probe = core::Value::string(std::string(buffer - 1, 'p'));
+        const auto padding =
+            core::Value::string(std::string(2 * (buffer - 1) - framed_size(probe), 'p'));
+        require(framed_size(padding) == buffer - 1,
+                "modeled record did not leave one byte for receipt finalization");
+        root.set_store(padding_property, key, padding);
+
+        const auto is_staging_failure = [&](const e::JournalError &error) {
+            require(error.phase() == e::JournalPhase::staging &&
+                        error.result().failure == e::JournalFailure::io && error.known_noncommit(),
+                    "the append did not fail during definite receipt staging");
+            require(error.handle_uuid() == root.uuid() && error.attempt_uuid() == attempt,
+                    "commit-time receipt staging lost the exact handle and attempt");
+            try {
+                std::rethrow_exception(error.result().cause);
+            } catch (const f::IoError &cause) {
+                return cause.fault() == f::IoFault::append &&
+                       cause.code() == std::errc::no_space_on_device;
+            }
+        };
+        fixture_phase = "fail the actual receipt digest append and preserve its noncommit";
+        FaultOperations::fail_append = true;
+        bool exact = false;
+        try {
+            root.commit();
+        } catch (const e::JournalError &error) {
+            exact = is_staging_failure(error);
+        }
+        require(exact && !FaultOperations::fail_append,
+                "receipt failure lost its partial-append cause");
+        const auto failed = root.transaction_info();
+        require(failed && failed->rollback_only && failed->attempt == attempt &&
+                    failed->base == base && root.version() == base,
+                "receipt staging failure did not restore the known-noncommit attempt base");
+        require(!receipt() && !root.try_get_store(padding_property, key),
+                "receipt or unrelated padding remained visible in the failed attempt");
+
+        child.start_transaction();
+        child.set_store("independent_child", key, core::Value::boolean(true));
+        child.commit();
+        fixture_phase = "acknowledge the receipt staging failure and repair in the same session";
+        bool sticky = false;
+        try {
+            root.rollback();
+        } catch (const e::JournalError &error) {
+            sticky = is_staging_failure(error);
+        }
+        require(sticky && !root.transaction_info(),
+                "rollback did not acknowledge the sticky error");
+        root.start_transaction();
+        require(root.run_migrations(fixture.kind) == 1 && receipt(),
+                "same native session could not convert after journal repair");
+        accepted_receipt = receipt();
+        require(accepted_receipt->as_reference() != discarded, "retry reused the refused receipt");
+        root.set(fixture.item, "payload", key, accepted_value);
+        root.commit();
+        // The public Shared outcome lookup uses trusted physical journal marks.
+        // Repair records the abort that this lookup requires for noncommit.
+        require(opened.storage->transaction_outcome(root.uuid(), attempt) ==
+                    core::TransactionOutcome::not_committed(),
+                "repaired journal did not prove the old attempt's noncommit");
+        require(root.get(fixture.item, "payload") == accepted_value &&
+                    child.try_get_store("independent_child", key) == core::Value::boolean(true),
+                "repair lost the retry or the unrelated unit's commit");
+    }
+
+    fixture_phase = "journal-only replay after receipt staging failure and native repair";
+    const auto selected =
+        s::Discovery(fixture.folder)
+            .select(s::DatabaseSelector::by_id(c::DatabaseId::from_uuid(fixture.database)));
+    for (const auto &file : selected.database().files()) {
+        if (file.header.role == c::FileRole::unit_root ||
+            file.header.role == c::FileRole::unit_segment) {
+            fixture.folder.remove(file.name);
+        }
+    }
+    auto replayed = s::open(fixture.place.path);
+    auto after = replayed.storage->get_handle("main");
+    require(after.get(fixture.item, "payload") == accepted_value &&
+                after.at(*original).get(fixture.item, "payload") == core::Value::string("base") &&
+                after.try_get_store(e::migration::applied_store_property, receipt_key) ==
+                    accepted_receipt &&
+                !after.try_get_store(padding_property, key) &&
+                after.children().front().try_get_store("independent_child", key) ==
+                    core::Value::boolean(true),
+            "replay recovered receipt staging from the wrong attempt or changed history");
+    bool gone = false;
+    try {
+        after.concept_of(discarded);
+    } catch (const core::KeyError &error) {
+        gone = error.reason() == core::KeyFault::unknown_instance;
+    }
+    require(gone, "journal replay recovered the discarded migration receipt");
+}
 } // namespace
 
 int main() {
@@ -831,6 +1003,7 @@ int main() {
         journal_change_during_admission(JournalChange::lost_on_target_reopen);
         confirmed_commit_failure_retires_writing_and_keeps_retained_reads();
         definite_native_staging_failure_rolls_back_locally_and_retries_same_session();
+        receipt_finalization_failure_repairs_the_native_journal();
     } catch (const std::exception &error) {
         std::cerr << fixture_phase << ": " << error.what() << '\n';
         return 1;
