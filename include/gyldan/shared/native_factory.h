@@ -8,8 +8,10 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <gyldan/core/migration.h>
 #include <gyldan/engine/unit_metadata.h>
 #include <gyldan/shared/journal_router.h>
@@ -461,6 +463,20 @@ class NativeFactory {
 
     void check_write() const {
         state_->context.session->check_write();
+    }
+
+    // Engine already holds the publishing writer. Reserve the other units
+    // without opening their storage or granting anyone a borrowed writer.
+    typename AuthorityType::OrderedLeases
+    reserve_migration_units(std::span<const core::Uuid> units) const {
+        core::require_outside_migration_callback();
+        check_write();
+        std::vector<catalog::UnitId> ids;
+        ids.reserve(units.size());
+        for (const auto unit : units) {
+            ids.push_back(catalog::UnitId::from_uuid(unit));
+        }
+        return state_->authority.units_ordered(state_->context.database, ids);
     }
 
     void check_new_handle() const {

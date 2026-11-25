@@ -81,6 +81,15 @@ try:
         run("fork", at)
     else:
         print("POSIX fork case is not available; Windows process cases completed")
+    case = at / "migration-reservation"
+    (case / ".gyldan").mkdir(parents=True)
+    run("seed", case)
+    holder = spawn("hold-migration", case)
+    ready(holder)
+    run("probe-migration", case)
+    finish(holder, "release\n")
+    holder = None
+    run("verify-migration", case)
     for boundary in ("built", "durable", "visible"):
         case = at / ("crash-" + boundary)
         (case / ".gyldan").mkdir(parents=True)
@@ -96,4 +105,5 @@ finally:
     assert target.name.startswith("gyldan-shared-process-")
     shutil.rmtree(target, onerror=remove_readonly)
 
-print("Native Shared process exclusion, independent units, inherited lifetime and abrupt commit recovery passed")
+print("Native Shared process exclusion, migration reservations, independent units, "
+      "inherited lifetime and abrupt commit recovery passed")

@@ -1,5 +1,6 @@
 // Native process worker. Python owns launch/timeout/IPC scaffolding; the
 // operations being exercised use the public Shared provider and actual files.
+#include <array>
 #include <filesystem>
 #include <cstdlib>
 #include <iostream>
@@ -22,6 +23,22 @@ void require(bool accepted, const char *message) {
     if (!accepted) {
         throw std::runtime_error(message);
     }
+}
+
+void await_release() {
+    std::cout << "held\n" << std::flush;
+    std::string release;
+    require(static_cast<bool>(std::getline(std::cin, release)) && release == "release",
+            "holder did not receive its release command");
+}
+
+template <class Call> void require_writer_busy(Call &&call, const char *message) {
+    try {
+        call();
+    } catch (const core::WriterBusy &) {
+        return;
+    }
+    throw std::runtime_error(message);
 }
 
 void seed(const std::filesystem::path &at) {
@@ -59,10 +76,7 @@ void hold(const std::filesystem::path &at) {
     auto root = opened.storage->get_handle("main");
     root.start_transaction();
     root.set_store("value", core::Key::none(), core::Value::string("private parent"));
-    std::cout << "held\n" << std::flush;
-    std::string release;
-    require(static_cast<bool>(std::getline(std::cin, release)) && release == "release",
-            "holder did not receive its release command");
+    await_release();
     root.rollback();
     require(root.try_get_store("value") == core::Value::string("published"),
             "holder rollback changed published value");
@@ -118,6 +132,71 @@ void verify(const std::filesystem::path &at) {
     root.commit();
     require(root.try_get_store("after-process") == core::Value::string("reacquired"),
             "finished process left writer authority occupied");
+}
+
+void hold_migration(const std::filesystem::path &at) {
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    auto children = root.children();
+    require(children.size() == 1, "expected one fixture child");
+    auto &child = children.front();
+    static_cast<void>(child.create_handle(core::HandleMode::overlay));
+
+    native_process_stage = "reserve child writer authority without storage admission";
+    f::DiskFolders folders;
+    auto folder = folders.open(f::FolderPath::from_native(at / ".gyldan"));
+    auto process = std::make_shared<const f::SystemProcess>();
+    s::NativeFactory<> factory(
+        {.folder = folder,
+         .database = opened.database,
+         .stem = c::DatabaseStem::from_text("process"),
+         .process = process,
+         .boot = {},
+         .uuids = {},
+         .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process)});
+    const std::array units{child.uuid()};
+    const auto reserved = factory.reserve_migration_units(units);
+    reserved.for_unit(c::UnitId::from_uuid(child.uuid())).check_exclusive();
+    require(factory.opened().empty(), "migration reservation admitted storage");
+    await_release();
+}
+
+enum class MigrationAuthority { reserved, released };
+
+void probe_migration(const std::filesystem::path &at, MigrationAuthority authority) {
+    native_process_stage = "open reserved child and unreserved relatives";
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    root.start_transaction();
+    root.rollback();
+    auto children = root.children();
+    require(children.size() == 1, "unexpected root topology during reservation");
+    auto &child = children.front();
+    auto grandchildren = child.children();
+    require(grandchildren.size() == 1, "unexpected child topology during reservation");
+    auto &grandchild = grandchildren.front();
+
+    if (authority == MigrationAuthority::reserved) {
+        native_process_stage = "reserved child authority contention";
+        require_writer_busy([&] { child.start_transaction(); }, "reserved child accepted a writer");
+        require_writer_busy(
+            [&] { static_cast<void>(child.create_handle(core::HandleMode::overlay)); },
+            "reserved child accepted child creation");
+        require_writer_busy([&] { child.close(); }, "reserved child accepted close");
+        require_writer_busy([&] { static_cast<void>(child.merge_all_to_parent()); },
+                            "reserved child was accepted as a merge source");
+        require_writer_busy([&] { static_cast<void>(grandchild.merge_all_to_parent()); },
+                            "reserved child was accepted as a merge destination");
+        require(child.children().size() == 1, "refused child creation changed topology");
+        return;
+    }
+    native_process_stage = "retry after migration authority release";
+    child.start_transaction();
+    child.rollback();
+    static_cast<void>(child.create_handle(core::HandleMode::overlay));
+    static_cast<void>(child.merge_all_to_parent());
+    static_cast<void>(grandchild.merge_all_to_parent());
+    child.close();
 }
 
 struct CrashWatch {
@@ -180,7 +259,7 @@ void verify_crash(const std::filesystem::path &at, std::string_view boundary) {
 
 int main(int argc, char **argv) {
     if (argc != 3) {
-        std::cerr << "usage: native_process_test seed|hold|probe|verify|fork path\n";
+        std::cerr << "usage: native_process_test action path\n";
         return 2;
     }
     try {
@@ -194,6 +273,12 @@ int main(int argc, char **argv) {
             probe(at);
         } else if (action == "verify") {
             verify(at);
+        } else if (action == "hold-migration") {
+            hold_migration(at);
+        } else if (action == "probe-migration") {
+            probe_migration(at, MigrationAuthority::reserved);
+        } else if (action == "verify-migration") {
+            probe_migration(at, MigrationAuthority::released);
         } else if (action == "fork") {
             return shared_native_process_fork(at);
         } else if (action.starts_with("crash-")) {
