@@ -42,6 +42,7 @@ enum class Opened { as_found, brought_up_to_date, rebuilt, as_published };
 struct Options {
     std::optional<ByteCount> segment_size;
     DirectoryCreationPolicy directory_durability = DirectoryCreationPolicy::required;
+    base::TreeLayout tree_layout{};
 };
 
 enum class CreationWarningCode { refs_directory_durability_unconfirmed };

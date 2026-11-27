@@ -70,7 +70,7 @@ struct Fixture {
     Fixture() {
         c::Catalog<c::CatalogTraits<Folder>> catalog(folder, j::kind_readers());
         c::CommonHeader common{c::FileKind::journal(),
-                               {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                               gyldan::journal::format_version,
                                c::CommonVersion::current(),
                                c::DatabaseId::from_uuid(fixture_unit),
                                c::FileId::from_uuid(file_id),

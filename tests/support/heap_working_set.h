@@ -379,7 +379,9 @@ class HeapWorkingSpace {
                 state_->heap.standing(),
                 state_->boot,
                 state_->spec.tier,
-                state_->spec.capacity};
+                state_->spec.capacity,
+                {},
+                state_->spec.tree_layout};
     }
 
     class ActivationToken {

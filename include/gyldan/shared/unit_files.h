@@ -8,6 +8,19 @@
 #include <gyldan/shared/location.h>
 
 namespace gyldan::shared {
+template <files::Folder Folder>
+base::TreeLayout journal_tree_layout(Folder &folder, const catalog::KnownFile &known) {
+    auto file = folder.open(known.name, {files::FileAccess::read_only});
+    if (file.physical() != known.physical) {
+        throw DatabaseRefused(Refusal::files_replaced, known.header.unit, known.header.file);
+    }
+    const auto [common, header] = journal::inspect_header(file);
+    if (common != known.header) {
+        throw DatabaseRefused(Refusal::journal_mismatch, known.header.unit, known.header.file);
+    }
+    return header.tree_layout;
+}
+
 template <class Space> struct PreparedUnit {
     mapped::UnitSpec spec;
     catalog::Created journal;
@@ -32,6 +45,7 @@ class UnitFiles {
                                const Options &options = {},
                                mapped::Availability availability = mapped::Availability::ready) {
         const auto capacity = segment_size(options);
+        const auto layout = tree_layout(options);
         if (boot_.current().is_none()) {
             throw DatabaseRefused(Refusal::boot_unknown);
         }
@@ -44,7 +58,7 @@ class UnitFiles {
         const auto &owner = naming.handle;
         const catalog::CommonHeader common{
             catalog::FileKind::journal(),
-            {catalog::MajorVersion::of(1), catalog::MinorVersion::of(0)},
+            journal::format_version,
             catalog::CommonVersion::current(),
             owner.database,
             catalog::FileId::from_uuid(uuids_.next()),
@@ -58,6 +72,7 @@ class UnitFiles {
         constexpr auto record_version = base::NumberAccess::raw(core::record_encoding_version);
         static_assert(record_version <= std::numeric_limits<std::uint32_t>::max());
         header.records = journal::RecordEncoding::of(static_cast<std::uint32_t>(record_version));
+        header.tree_layout = layout;
         auto journal = journal::create_journal(catalog, naming, common, header);
         if (journal.outcome != files::Creation::created) {
             throw DatabaseRefused(Refusal::role_conflict, owner.unit);
@@ -71,7 +86,8 @@ class UnitFiles {
                               capacity,
                               availability,
                               mapped::Incarnation::first(),
-                              std::nullopt};
+                              std::nullopt,
+                              layout};
         auto space = Space::create_unit(folder_, spec, boot_, uuids_);
         space.record_boot();
         watch_.reached(Point::working_copy_made, spec.naming.handle.unit);

@@ -46,7 +46,7 @@ auto boot() {
 
 c::CommonHeader common(unsigned root, unsigned set) {
     return {c::FileKind::root(),
-            {c::MajorVersion::of(2), c::MinorVersion::of(0)},
+            {c::MajorVersion::of(3), c::MinorVersion::of(0)},
             c::CommonVersion::current(),
             database(),
             file(root),
@@ -177,7 +177,7 @@ struct JournalFixture {
     JournalFixture() {
         c::Catalog<c::CatalogTraits<Folder>> catalog(folder, s::discovery_kind_readers());
         const c::CommonHeader header{c::FileKind::journal(),
-                                     {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                     gyldan::journal::format_version,
                                      c::CommonVersion::current(),
                                      database(),
                                      file(2),
@@ -313,7 +313,7 @@ void catalog_selection_assembles_only_chosen_ready_unit() {
                                                                  s::discovery_kind_readers());
     const c::NamingContext naming{c::DatabaseStem::from_text("bridge"), {database(), unit(), {}}};
     const c::CommonHeader journal_header{c::FileKind::journal(),
-                                         {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                         gyldan::journal::format_version,
                                          c::CommonVersion::current(),
                                          database(),
                                          file(2),

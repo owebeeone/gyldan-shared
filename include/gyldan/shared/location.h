@@ -23,12 +23,20 @@ inline generations::SegmentSize segment_size(const Options &options) {
     return generations::SegmentSize::of(*options.segment_size);
 }
 
+inline base::TreeLayout tree_layout(const Options &options) {
+    if (!options.tree_layout.valid()) {
+        throw core::ValueError(core::ValueFault::invalid_tree_layout);
+    }
+    return options.tree_layout;
+}
+
 template <files::Folders Folders, files::BootSource Boot> class Location {
     Folders folders_;
     Boot boot_;
 
     FolderPath creation_path(const FolderPath &at, const Options &options) {
         static_cast<void>(segment_size(options));
+        static_cast<void>(tree_layout(options));
         if (boot_.current().is_none()) {
             throw DatabaseRefused(Refusal::boot_unknown);
         }

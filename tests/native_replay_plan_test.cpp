@@ -115,7 +115,7 @@ struct World {
         const std::vector<c::UnitId> parents =
             parent ? std::vector{*parent} : std::vector<c::UnitId>{};
         const c::CommonHeader common{c::FileKind::journal(),
-                                     {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                     gyldan::journal::format_version,
                                      c::CommonVersion::current(),
                                      c::DatabaseId::from_uuid(id(1)),
                                      file,

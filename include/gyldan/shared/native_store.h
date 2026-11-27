@@ -15,7 +15,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
-#include <gyldan/engine/storage.h>
+#include <gyldan/engine/configured_storage.h>
 #include <gyldan/mapped/mapped.h>
 #include <gyldan/shared/authority.h>
 #include <gyldan/shared/working_set_binding.h>
@@ -60,7 +60,7 @@ class NativeUnitStorage {
 
   public:
     using Base = generations::GenerationStore<Space, BorrowedProof>;
-    using Backend = engine::UnitStorage<Base>;
+    using Backend = engine::ConfiguredUnitStorage<Base>;
     using InternId = typename Backend::InternId;
     using KeyView = typename Backend::KeyView;
     using Bytes = typename Backend::Bytes;
@@ -97,8 +97,8 @@ class NativeUnitStorage {
             std::shared_ptr<Base> base;
             Backend backend;
 
-            Reader(Space space, std::shared_ptr<BorrowedProof> proof)
-                : base(make_base(std::move(space), std::move(proof))), backend(base) {}
+            Reader(Space space, std::shared_ptr<BorrowedProof> proof, base::TreeLayout layout)
+                : base(make_base(std::move(space), std::move(proof))), backend(base, layout) {}
         };
 
         // Protect only the cached pointer. Mapping work stays outside this lock.
@@ -116,7 +116,7 @@ class NativeUnitStorage {
               reader_space(private_spaces ? private_spaces->latest()
                                           : Space::open(folder, spec, use, boot, uuids)),
               reader_proof(std::make_shared<BorrowedProof>()),
-              reader(std::make_shared<Reader>(reader_space, reader_proof)) {}
+              reader(std::make_shared<Reader>(reader_space, reader_proof, spec.tree_layout)) {}
 
         std::shared_ptr<Reader> capture_reader() {
             {
@@ -127,7 +127,7 @@ class NativeUnitStorage {
             }
             auto fresh = std::make_shared<Reader>(
                 Space::open(folder, spec, access.load(std::memory_order_acquire), boot, uuids),
-                reader_proof);
+                reader_proof, spec.tree_layout);
             std::lock_guard held(reader_mutex);
             if (!reader) {
                 reader = std::move(fresh);
@@ -297,7 +297,7 @@ class NativeUnitStorage {
                     space_->prepare_segment(*prepare);
                 }
                 base_ = Context::make_base(*space_, proof_);
-                backend_.emplace(base_);
+                backend_.emplace(base_, context_->spec.tree_layout);
                 try {
                     writer_ = checkpoint ? backend_->begin_from_checkpoint(*checkpoint)
                                          : backend_->begin();
@@ -591,7 +591,8 @@ class NativeUnitStorage {
         if (context_->private_spaces) {
             auto space = context_->private_spaces->latest();
             const auto checkpoint = context_->private_spaces->checkpoint(space);
-            Backend reader(Context::make_base(std::move(space), context_->reader_proof));
+            Backend reader(Context::make_base(std::move(space), context_->reader_proof),
+                           context_->spec.tree_layout);
             auto view = checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest();
             context_->check_current();
             return view;

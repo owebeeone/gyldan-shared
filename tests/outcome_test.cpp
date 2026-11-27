@@ -59,7 +59,7 @@ struct Fixture {
     explicit Fixture(j::RecordEncoding encoding = j::RecordEncoding::of(1)) {
         c::Catalog<c::CatalogTraits<f::MemoryFolder>> catalog(folder, s::discovery_kind_readers());
         const c::CommonHeader common{c::FileKind::journal(),
-                                     {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                     gyldan::journal::format_version,
                                      c::CommonVersion::current(),
                                      c::DatabaseId::from_uuid(id(1)),
                                      c::FileId::from_uuid(id(100)),

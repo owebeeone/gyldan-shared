@@ -169,7 +169,7 @@ void borrowed_authority_is_shared_by_journal_and_generation_store() {
     const auto published = provider.publish(std::move(tx));
     require(published.number() > before.number(), "borrowed Generations authority did not publish");
     const c::CommonHeader common{c::FileKind::journal(),
-                                 {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                 gyldan::journal::format_version,
                                  c::CommonVersion::current(),
                                  db(),
                                  c::FileId::from_uuid(id(30)),

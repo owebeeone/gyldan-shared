@@ -549,7 +549,7 @@ void native_head_keeps_journal_anchor_across_capacity_retries() {
         j::JournalTraits<Folder::file, Native::Proof, f::SystemProcess, j::FileReopener<Folder>>>;
     c::Catalog<c::CatalogTraits<Folder>> catalog(fixture.folder, s::discovery_kind_readers());
     const c::CommonHeader header{c::FileKind::journal(),
-                                 {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+                                 gyldan::journal::format_version,
                                  c::CommonVersion::current(),
                                  specification().naming.handle.database,
                                  c::FileId::from_uuid(uuid(90)),

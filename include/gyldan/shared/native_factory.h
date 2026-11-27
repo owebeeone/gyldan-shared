@@ -131,6 +131,10 @@ class NativeFactory {
                                       : Refusal::journal_damaged,
                                   owner.unit, header.file);
         }
+        if (journal_tree_layout(state_->context.folder, admitted.journal) !=
+            admitted.spec.tree_layout) {
+            throw DatabaseRefused(Refusal::journal_mismatch, owner.unit, header.file);
+        }
     }
 
     std::shared_ptr<Entry> find(core::Uuid unit) const {
@@ -172,6 +176,9 @@ class NativeFactory {
         if (auto existing = find(unit)) {
             if (existing->native.spec().set != admitted.spec.set) {
                 throw DatabaseRefused(Refusal::files_replaced, admitted.spec.naming.handle.unit);
+            }
+            if (existing->native.spec().tree_layout != admitted.spec.tree_layout) {
+                throw DatabaseRefused(Refusal::journal_mismatch, admitted.spec.naming.handle.unit);
             }
             if (existing->journal.physical != admitted.journal.physical ||
                 existing->journal.header.file != admitted.journal.header.file) {
@@ -573,8 +580,12 @@ class NativeFactory {
         return Storage(state_, admit_entry(std::move(selected)));
     }
 
-    Storage prepare(const engine::UnitDefinition &definition) const {
+    Storage prepare(const engine::UnitDefinition &definition,
+                    std::optional<base::TreeLayout> layout = {}) const {
         state_->context.session->check_write();
+        if (layout && !layout->valid()) {
+            throw core::ValueError(core::ValueFault::invalid_tree_layout);
+        }
         if (!definition.parent) {
             std::lock_guard held(state_->mutex);
             if (state_->context.root_unit && state_->context.root_unit->uuid() != definition.id) {
@@ -584,6 +595,10 @@ class NativeFactory {
         }
         if (auto existing = find(definition.id)) {
             std::lock_guard held(existing->mutex);
+            if (layout && *layout != existing->native.spec().tree_layout) {
+                throw DatabaseRefused(Refusal::lineage_mismatch,
+                                      catalog::UnitId::from_uuid(definition.id));
+            }
             auto view = existing->native.latest();
             const auto metadata = engine::UnitMetadata<Native>::read(view);
             if ((existing->prepared && *existing->prepared != definition) ||
@@ -605,7 +620,7 @@ class NativeFactory {
                                               catalog::UnitId::from_uuid(definition.id));
                     }
                     static_cast<void>(admit_entry(std::move(*selected)));
-                    return prepare(definition);
+                    return prepare(definition, layout);
                 }
             } catch (const files::IoError &) {
                 context.session->mark_stale();
@@ -627,8 +642,11 @@ class NativeFactory {
             // Fresh empty creation is a ready interrupted-creation candidate.
             // Engine metadata/bootstrap and parent adoption control visibility.
             // Replacement candidates are admitted by the rebuilding controller.
-            auto made =
-                files.create(naming, lease.proof(), context.options, mapped::Availability::ready);
+            auto options = context.options;
+            if (layout) {
+                options.tree_layout = *layout;
+            }
+            auto made = files.create(naming, lease.proof(), options, mapped::Availability::ready);
             catalog::Catalog<catalog::CatalogTraits<Folder>> catalog(context.folder,
                                                                      discovery_kind_readers());
             const auto inventory = catalog.scan();
@@ -659,8 +677,9 @@ class NativeFactory {
         }
     }
 
-    Storage make(const engine::UnitDefinition &definition) const {
-        return prepare(definition);
+    Storage make(const engine::UnitDefinition &definition,
+                 std::optional<base::TreeLayout> layout = {}) const {
+        return prepare(definition, layout);
     }
 
     std::optional<Storage> lookup_root(std::string_view name) const {

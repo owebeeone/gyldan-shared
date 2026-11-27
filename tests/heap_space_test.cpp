@@ -201,7 +201,7 @@ void memory_journal_power_loss_and_recovery_barrier() {
     const auto database_id = c::DatabaseId::from_uuid(logical_id);
     const c::CommonHeader common{
         c::FileKind::journal(),
-        {c::MajorVersion::of(1), c::MinorVersion::of(0)},
+        gyldan::journal::format_version,
         c::CommonVersion::current(),
         database_id,
         c::FileId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000902")),

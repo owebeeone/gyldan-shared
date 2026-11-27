@@ -1125,6 +1125,7 @@ class NativeOpen {
             auto selected =
                 Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
             const auto chain = selected.journal_chain(unit);
+            const auto tree_layout = journal_tree_layout(context.folder, chain.front().journal);
             auto inspected = catalog.inspect(unit);
             const mapped::RootSnapshot *old = nullptr;
             if (inspected.choice.root) {
@@ -1138,6 +1139,9 @@ class NativeOpen {
             if (!old && inspected.snapshots.size() == 1 &&
                 inspected.snapshots.front().lineage().intent) {
                 old = &inspected.snapshots.front();
+            }
+            if (old && old->tree_layout() != tree_layout) {
+                throw DatabaseRefused(Refusal::journal_mismatch, unit);
             }
             std::vector<files::FileName> orphans;
             for (const auto &item : selected.database().files_of(unit)) {
@@ -1167,7 +1171,8 @@ class NativeOpen {
                                   mapped::Availability::rebuilding,
                                   old ? old->lineage().incarnation.next()
                                       : mapped::Incarnation::first(),
-                                  old ? std::optional(old->identity()) : std::nullopt};
+                                  old ? std::optional(old->identity()) : std::nullopt,
+                                  tree_layout};
             std::optional<Space> predecessor;
             if (old) {
                 predecessor.emplace(WorkingBinding::open_predecessor(
