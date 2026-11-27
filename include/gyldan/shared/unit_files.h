@@ -3,6 +3,7 @@
 #pragma once
 #include <limits>
 #include <gyldan/core/record_codec.h>
+#include <gyldan/journal/journal.h>
 #include <gyldan/shared/authority.h>
 #include <gyldan/shared/discovery.h>
 #include <gyldan/shared/location.h>
