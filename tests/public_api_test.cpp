@@ -65,8 +65,14 @@ struct Fixture {
     core::Uuid kind, item;
     std::optional<core::Uuid> child;
 
-    explicit Fixture(bool make_child = false) {
+    explicit Fixture(bool make_child = false, bool with_open_lock = true) {
         fixture_phase = "seeding native files";
+        // A writable session holds the database-open lock, which makes the
+        // lock file that a later read-only session opens.
+        const auto writable_session =
+            with_open_lock
+                ? std::optional(s::Authority(folder).open(c::DatabaseId::from_uuid(database)))
+                : std::nullopt;
         auto process = std::make_shared<const f::SystemProcess>();
         Factory::Context context{
             .folder = folder,
@@ -229,6 +235,21 @@ void read_only_public_model_query_history_and_native_outcomes() {
     require(listed.size() == 1 && listed.front().database == opened.database &&
                 listed.front().stem == s::DatabaseStem::from_text("native"),
             "public inventory missing native database");
+}
+
+void read_only_open_needs_the_lock_file_a_writable_session_makes() {
+    Fixture fixture(false, false);
+    fixture_phase = "public readonly open without the open-lock file";
+    const auto before = fixture.folder.entries();
+    refused(s::Refusal::not_trusted,
+            [&] { static_cast<void>(s::open(fixture.place.path, s::Access::read_only)); });
+    require(fixture.folder.entries() == before, "refused readonly open changed the folder");
+    fixture_phase = "public readonly open after a writable open";
+    static_cast<void>(s::open(fixture.place.path));
+    auto opened = s::open(fixture.place.path, s::Access::read_only);
+    require(opened.storage->get_handle("main").get(fixture.item, "payload") ==
+                core::Value::string("second"),
+            "readonly open after a writable session read the wrong value");
 }
 
 void independent_open_writers_live_refresh_and_fixed_snapshots() {
@@ -488,6 +509,8 @@ int main() {
     const Case cases[]{
         {"readonly model/history/outcomes",
          read_only_public_model_query_history_and_native_outcomes},
+        {"readonly open needs the open-lock file",
+         read_only_open_needs_the_lock_file_a_writable_session_makes},
         {"writer exclusion/live snapshots",
          independent_open_writers_live_refresh_and_fixed_snapshots},
         {"readonly alias policy", catalog_root_journal_aliases_keep_named_access_policy},
