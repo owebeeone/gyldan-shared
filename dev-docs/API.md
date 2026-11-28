@@ -60,8 +60,8 @@ chosen segment's usable capacity. For read-write open,
 `Options::default_tree_layout` optionally supplies a common layout for newly
 rebuilt working copies. `Options::replay_tree_layouts` maps individual `UnitId`
 values to overrides. Full journal replay selects the override, the common
-layout, the readable predecessor's layout, or the built-in B+ size 8 and
-radix size 64, in that order. Existing working copies and prepared copies
+layout, the readable predecessor's layout, or the built-in B+ size 14 and
+radix size 32, in that order. Existing working copies and prepared copies
 being activated keep the layout recorded in their version 4 root. Journal
 headers remain version 1.0.
 `Opened` and `UnitOpened` describe how an opened unit was obtained.
