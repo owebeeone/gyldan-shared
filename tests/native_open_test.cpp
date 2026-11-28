@@ -285,6 +285,8 @@ void journals_alone_rebuild_without_changing_logical_history() {
             .read(b::ByteOffset::zero(),
                   fixture.folder.open(journal.name, {f::FileAccess::read_only}).length());
     source.resources->retire();
+    const auto ordinary_reader = Open::open(fixture.context(s::Access::read_only));
+    require(ordinary_reader.opened == s::Opened::as_published, "expected a read-only client");
     fixture_phase = "remove derived working files";
     for (const auto &item : selected.database().files()) {
         if (item.header.role == c::FileRole::unit_root ||
@@ -305,6 +307,102 @@ void journals_alone_rebuild_without_changing_logical_history() {
     auto file = fixture.folder.open(current.name, {f::FileAccess::read_only});
     require(file.read(b::ByteOffset::zero(), file.length()) == before,
             "rebuild rewrote logical journal history");
+}
+
+void incompatible_working_header_rebuilds_exclusively(c::FileRole incompatible_role) {
+    Fixture fixture;
+    const auto supplied = fixture.context();
+    std::optional<core::Version> committed;
+    {
+        auto source = Open::open(supplied);
+        auto session = source.engine.open(b::CountingUuidSource{}, router(source.factory));
+        auto root = session->get_handle("main");
+        root.start_transaction();
+        root.set_store("payload", core::Key::none(), core::Value::string("format replay"));
+        root.commit();
+        committed = root.version();
+    }
+    fixture_phase = "install incompatible derived header";
+    auto reader = std::optional(Open::open(fixture.context(s::Access::read_only)));
+    const auto selection = s::Discovery(fixture.folder).select();
+    const auto &entries = selection.database().files();
+    const auto entry = std::ranges::find_if(entries, [&](const auto &file) {
+        return file.header.role == incompatible_role;
+    });
+    require(entry != entries.end(), "fixture has no requested derived file");
+    auto previous = entry->header;
+    previous.version.major = c::MajorVersion::of(3);
+    const auto journal = selection.root_journal();
+    const auto read_journal = [&] {
+        auto file = fixture.folder.open(journal.name, {f::FileAccess::read_only});
+        return file.read(b::ByteOffset::zero(), file.length());
+    };
+    const auto before_journal = read_journal();
+    const auto incompatible = [&] {
+        auto file = fixture.folder.open(entry->name, {f::FileAccess::read_only});
+        const auto kind = file.read(entry->layout.kind.from, entry->layout.kind.count);
+        c::KindRegistry previous_registry;
+        previous_registry.add({previous.kind, previous.version.major, entry->layout.kind.count,
+                               entry->layout.kind.count, {previous.role}});
+        const auto bytes = c::encode_header(previous, kind, previous_registry).bytes;
+        const auto length = file.length();
+        const auto replacement = fixture.folder.replace(entry->name, entry->physical,
+                                                        [&](auto &draft) {
+            draft.allocate(length);
+            draft.write_at(b::ByteOffset::zero(), bytes);
+        });
+        require(replacement.outcome == f::Replacement::replaced,
+                "could not install incompatible derived header");
+        return bytes;
+    }();
+    const auto before_files = fixture.folder.entries();
+    fixture_phase = "refuse incompatible working copy read-only";
+    try {
+        static_cast<void>(Open::open(fixture.context(s::Access::read_only)));
+        throw std::runtime_error("read-only open admitted incompatible working files");
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == s::Refusal::unsupported_format, "wrong read-only refusal");
+    }
+
+    const auto require_busy_unchanged = [&] {
+        try {
+            static_cast<void>(Open::open(supplied));
+            throw std::runtime_error("rebuilt while another client held open authority");
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::busy, "wrong busy rebuild refusal");
+        }
+        require_inventory(before_files, fixture.folder.entries(), "busy format recovery");
+        require(read_journal() == before_journal, "busy recovery wrote to the journal");
+        auto file = fixture.folder.open(entry->name, {f::FileAccess::read_only});
+        require(file.read(b::ByteOffset::zero(), b::ByteCount::bytes(incompatible.size())) ==
+                    incompatible,
+                "busy recovery changed the incompatible file");
+    };
+    fixture_phase = "refuse incompatible rebuild with an open read-only client";
+    require_busy_unchanged();
+    reader.reset();
+    fixture_phase = "refuse incompatible rebuild with an open writable client";
+    {
+        Open::AuthorityType authority(fixture.folder, *fixture.process);
+        auto other_client = authority.open(supplied.database);
+        require_busy_unchanged();
+    }
+
+    fixture_phase = "rebuild incompatible working copy from journal";
+    auto rebuilt = Open::open(supplied);
+    require(rebuilt.opened == s::Opened::rebuilt, "format recovery did not report a rebuild");
+    auto replayed = rebuilt.engine.open(b::CountingUuidSource{}, router(rebuilt.factory));
+    const auto root = replayed->get_handle("main");
+    require(root.uuid() == root_uuid && root.version() == *committed &&
+                root.try_get_store("payload", core::Key::none()) ==
+                    core::Value::string("format replay"),
+            "format recovery changed committed identity, history, or value");
+    require(read_journal() == before_journal, "format recovery changed the journal");
+    const auto after = fixture.folder.entries();
+    require(std::ranges::find(after, entry->name) == after.end(),
+            "incompatible derived file survived successful activation");
+    const auto reopened = Open::open(supplied);
+    require(reopened.opened == s::Opened::as_found, "healthy reopen rebuilt again");
 }
 
 auto journal_info(Fixture &fixture) {
@@ -929,6 +1027,8 @@ int main() {
     try {
         empty_bootstrap_reopen_readonly_and_busy_publication();
         journals_alone_rebuild_without_changing_logical_history();
+        incompatible_working_header_rebuilds_exclusively(c::FileRole::unit_root);
+        incompatible_working_header_rebuilds_exclusively(c::FileRole::unit_segment);
         durable_unpublished_tail_catches_up_and_preflight_precedes_repair();
         checkpoint_repair_requires_clean_complete_logical_preflight();
         torn_data_with_untrusted_checkpoint_is_not_destructively_repaired();

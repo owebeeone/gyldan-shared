@@ -272,7 +272,8 @@ template <files::Folder Folder> class Discovery {
   public:
     explicit Discovery(Folder folder, catalog::KindReaders readers = discovery_kind_readers())
         : folder_(std::make_shared<Folder>(std::move(folder))),
-          catalog_(std::make_shared<Catalog>(*folder_, std::move(readers))) {}
+          catalog_(std::make_shared<Catalog>(
+              *folder_, std::move(readers), catalog::MappedVersionPolicy::observe_incompatible)) {}
 
     Discovery(const Discovery &) = delete;
     Discovery &operator=(const Discovery &) = delete;

@@ -384,15 +384,15 @@ relevant unit, file and journal position instead of parsing error text.
 
 ### Read-only opening when repair is needed
 
-A read-only session never acquires a writer/repair lock, modifies a control
-file, truncates a torn tail or repairs mappings. It first performs the required
-catalogue header inventory, including journal header metadata, and reads no
-journal records. Under SHR-55/56 it then gives the last published state when
+A read-only session retains the shared format lock through its native session.
+It opens the existing lock file with read access and performs the required
+catalogue header inventory, including journal header metadata. Under SHR-55/56
+it gives the last published state when
 trusted, or refuses by the existing named reason when repair is needed.
 A writable opener performs recovery before the read-only caller retries.
 There is no private replay or repair inside the read-only open.
 
-A live read takes no reader lock and writes no marker. It samples availability
+A live read uses the session's existing format lease and samples availability
 and the monotone incarnation identity around view capture. A read that
 successfully captured a ready immutable view before rebuilding began may
 finish that view; subsequent current-state captures refuse. Retained stale
@@ -587,13 +587,15 @@ SHR-27/40; reconstruction of an untrusted copy uses the separate rebuild gate.
 
 ### Rebuild a unit
 
-1. Acquire the existing database-open lock exclusively, then affected unit
-   writer locks in stable identity order, then their seal-job/maintenance
+1. Acquire the existing database-open lock exclusively. When a derived
+   header has an incompatible format, also take the format lock exclusively.
+   Then acquire affected unit writer locks in stable identity order and their seal-job/maintenance
    leases in the same order. Healthy writable opens hold the database-open
    lock shared even while idle, so they exclude this rebuild. Stale sessions
    have released writing capabilities under SHR-100. All acquisition is
-   nonwaiting; release any partial set before mutation if one is busy. No
-   additional database-global lock or reader lock is introduced. Shared's
+   nonwaiting. Release any partial set before mutation if one is busy.
+   A read-only session's format lease excludes only incompatible-format
+   rebuilds. Shared's
    scheduler supplies the same maintenance leases to sealers, which never
    acquire locks themselves or request writer locks, and cannot race
    replacement of a file they are sealing.

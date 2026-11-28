@@ -21,8 +21,10 @@ construct all Files, Catalog, Mapped, Journal and system-source collaborators.
 `Sources<Traits>` for controlled provider and source injection.
 
 `create` makes the journal durable before the working files. `open` inventories
-the directory on every call, validates the selected unit, and obtains native
-authority only for the writable path. The result is an `OpenedDatabase` with
+the directory on every call and validates the selected unit. Writable opens
+retain database-open authority. Read-only opens hold byte 1 of
+`.gyldan-<database-id>-open.lock` shared for the session. The result is an
+`OpenedDatabase` with
 the owning Core facade, database identity and `Opened` disposition. The
 factory keeps database-open authority alive through extracted Core values
 as well as through the Shared wrapper.
@@ -52,7 +54,27 @@ wire formats or alternate identity domains.
 `Access` distinguishes `read_write` and `read_only`. `Options::segment_size`
 is an optional `ByteCount`; `segment_size(options)` in `location.h` validates
 it against the public Generations segment-size contract before file creation.
+`Options::tree_layout` supplies the sizes for creation. Each width is an
+integer of at least 2, subject to the format's arithmetic limits and the
+chosen segment's usable capacity. For read-write open,
+`Options::default_tree_layout` optionally supplies a common layout for newly
+rebuilt working copies. `Options::replay_tree_layouts` maps individual `UnitId`
+values to overrides. Full journal replay selects the override, the common
+layout, the readable predecessor's layout, or the built-in B+ size 8 and
+radix size 64, in that order. Existing working copies and prepared copies
+being activated keep the layout recorded in their version 4 root. Journal
+headers remain version 1.0.
 `Opened` and `UnitOpened` describe how an opened unit was obtained.
+
+A read-write open automatically rebuilds a working copy with incompatible
+root or numbered-segment headers when its journal is supported. Recovery
+runs when the affected handle opens. It takes
+both the database-open and format locks exclusively before replay or file
+changes. A live read-only session causes format recovery to return `busy`.
+Close the other client and retry. Ordinary recovery uses the database-open
+lock rules at byte 0 of the same file. A writable open provides the lock
+file, and a read-only session opens it with read access. Close sessions from
+earlier alpha builds before the first upgrade to the advisory region protocol.
 
 `Location<Folders, Boot>` receives public Files collaborators:
 

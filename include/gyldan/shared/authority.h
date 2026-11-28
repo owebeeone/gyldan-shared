@@ -15,7 +15,7 @@
 
 namespace gyldan::shared {
 
-enum class AuthorityPurpose { unit_writer, seal_job, maintenance, database_open };
+enum class AuthorityPurpose { unit_writer, seal_job, maintenance, database_open, database_format };
 enum class AuthorityFault { released, wrong_purpose };
 
 class AuthorityRefused : public std::logic_error {
@@ -248,13 +248,14 @@ class Authority {
     Process process_;
 
     Lease acquire(catalog::DatabaseId database, std::optional<catalog::UnitId> unit,
-                  AuthorityPurpose purpose, files::LockHold hold,
-                  catalog::GeneratedName name) const {
+                  AuthorityPurpose purpose, catalog::GeneratedName name,
+                  files::LockOptions options = {}) const {
         auto state = std::make_shared<State>(process_, database, unit, purpose);
         auto folder = folder_;
         const auto filename = catalog::FileAccess<Folder>::name_from_ascii(name.text());
         try {
-            state->lock = std::make_unique<Lock>(typename Lock::name_type(folder, filename), hold);
+            state->lock =
+                std::make_unique<Lock>(typename Lock::name_type(folder, filename), options);
         } catch (const files::LockBusy &) {
             if (purpose == AuthorityPurpose::unit_writer) {
                 throw core::WriterBusy();
@@ -280,13 +281,24 @@ class Authority {
         if (purpose == catalog::LockPurpose::maintenance) {
             use = AuthorityPurpose::maintenance;
         }
-        return acquire(database, unit, use, files::LockHold::alone,
-                       catalog::lock_file_of(database, unit, purpose));
+        return acquire(database, unit, use, catalog::lock_file_of(database, unit, purpose));
     }
 
     Lease open(catalog::DatabaseId database, files::LockHold hold = files::LockHold::shared) const {
-        return acquire(database, {}, AuthorityPurpose::database_open, hold,
-                       catalog::open_lock_file_of(database));
+        return acquire(database, {}, AuthorityPurpose::database_open,
+                       catalog::open_lock_file_of(database), {.hold = hold});
+    }
+
+    Lease format(catalog::DatabaseId database) const {
+        return acquire(database, {}, AuthorityPurpose::database_format,
+                       catalog::open_lock_file_of(database), {.offset = base::ByteOffset::at(1)});
+    }
+
+    Lease format_reader(catalog::DatabaseId database) const {
+        return acquire(database, {}, AuthorityPurpose::database_format,
+                       catalog::open_lock_file_of(database), {.hold = files::LockHold::shared,
+                                                             .offset = base::ByteOffset::at(1),
+                                                             .access = files::FileAccess::read_only});
     }
 
     OrderedLeases units_ordered(catalog::DatabaseId database,

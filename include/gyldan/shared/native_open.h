@@ -63,6 +63,7 @@ class NativeOpen {
         friend class NativeOpen;
         std::mutex mutex_;
         std::optional<Lease> open_;
+        std::optional<Lease> format_reader_;
         std::shared_ptr<const Process> process_;
         files::ProcessIdentity born_;
         std::shared_ptr<void> controller_;
@@ -157,7 +158,7 @@ class NativeOpen {
         Space space;
         std::optional<Space> predecessor;
         std::optional<typename Space::ActivationToken> activation;
-        std::vector<files::FileName> orphans;
+        std::vector<catalog::KnownFile> orphans;
     };
 
     struct State : std::enable_shared_from_this<State> {
@@ -1102,6 +1103,39 @@ class NativeOpen {
             return result;
         }
 
+        static const mapped::RootSnapshot *
+        replay_predecessor(const typename WorkingBinding::template Catalog<Boot>::Inspection &
+                               inspected) {
+            if (inspected.choice.need == WorkingNeed::incompatible_format) {
+                const auto active = std::ranges::find_if(inspected.snapshots, [](const auto &root) {
+                    return root.lineage().phase == mapped::RootPhase::active;
+                });
+                return active == inspected.snapshots.end() ? nullptr : &*active;
+            }
+            if (inspected.choice.root) {
+                const auto found = std::ranges::find_if(inspected.snapshots, [&](const auto &item) {
+                    return item.identity().file == inspected.choice.root;
+                });
+                if (found != inspected.snapshots.end()) {
+                    return &*found;
+                }
+            }
+            if (inspected.snapshots.size() == 1 && inspected.snapshots.front().lineage().intent) {
+                return &inspected.snapshots.front();
+            }
+            return nullptr;
+        }
+
+        base::TreeLayout rebuild_tree_layout(UnitId unit, const mapped::RootSnapshot *old,
+                                             generations::SegmentSize capacity) const {
+            const auto layout = requested_replay_tree_layout(context.options, unit)
+                                    .value_or(old ? old->tree_layout() : base::TreeLayout{});
+            if (!Factory::Native::layout_fits(layout, capacity)) {
+                throw core::ValueError(core::ValueFault::invalid_tree_layout);
+            }
+            return layout;
+        }
+
         UnitAdmission prepare_replay(const engine::UnitDefinition &definition) {
             const auto unit = UnitId::from_uuid(definition.id);
             if (const auto ready = candidates.find(unit); ready != candidates.end()) {
@@ -1125,25 +1159,11 @@ class NativeOpen {
             auto selected =
                 Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
             const auto chain = selected.journal_chain(unit);
-            const auto tree_layout = journal_tree_layout(context.folder, chain.front().journal);
             auto inspected = catalog.inspect(unit);
-            const mapped::RootSnapshot *old = nullptr;
-            if (inspected.choice.root) {
-                const auto found = std::ranges::find_if(inspected.snapshots, [&](const auto &item) {
-                    return item.identity().file == inspected.choice.root;
-                });
-                if (found != inspected.snapshots.end()) {
-                    old = &*found;
-                }
-            }
-            if (!old && inspected.snapshots.size() == 1 &&
-                inspected.snapshots.front().lineage().intent) {
-                old = &inspected.snapshots.front();
-            }
-            if (old && old->tree_layout() != tree_layout) {
-                throw DatabaseRefused(Refusal::journal_mismatch, unit);
-            }
-            std::vector<files::FileName> orphans;
+            const auto *old = replay_predecessor(inspected);
+            const auto capacity = old ? old->capacity() : segment_size(context.options);
+            const auto tree_layout = rebuild_tree_layout(unit, old, capacity);
+            std::vector<catalog::KnownFile> orphans;
             for (const auto &item : selected.database().files_of(unit)) {
                 if (item.header.role != catalog::FileRole::unit_root &&
                     item.header.role != catalog::FileRole::unit_segment) {
@@ -1156,8 +1176,12 @@ class NativeOpen {
                                ((old && root.identity() == old->identity()) ||
                                 root.lineage().intent.has_value());
                     });
-                if (!recognized) {
-                    orphans.push_back(item.name);
+                const bool incompatible = detail::incompatible_working_file(item);
+                if (incompatible && inspected.choice.need != WorkingNeed::incompatible_format) {
+                    continue;
+                }
+                if (!recognized || incompatible) {
+                    orphans.push_back(item);
                 }
             }
             std::vector<UnitId> parents;
@@ -1167,7 +1191,7 @@ class NativeOpen {
             mapped::UnitSpec spec{{context.stem, {context.database, unit, std::move(parents)}},
                                   WorkingSetId::from_uuid(context.uuids.next()),
                                   old ? old->tier() : generations::Tier::of(1),
-                                  old ? old->capacity() : segment_size(context.options),
+                                  capacity,
                                   mapped::Availability::rebuilding,
                                   old ? old->lineage().incarnation.next()
                                       : mapped::Incarnation::first(),
@@ -1278,6 +1302,9 @@ class NativeOpen {
                 using Frozen = mapped::FrozenReplay<MappedTraits>;
                 using Physical = mapped::PhysicalRecovery<MappedTraits>;
                 auto inspected = catalog.inspect(unit);
+                if (inspected.choice.need == WorkingNeed::incompatible_format) {
+                    return {};
+                }
                 const mapped::RootSnapshot *observed = nullptr;
                 if (inspected.choice.root) {
                     const auto found =
@@ -1292,6 +1319,10 @@ class NativeOpen {
                     observed = &inspected.snapshots.front();
                 }
                 if (!observed || observed->lineage().phase != mapped::RootPhase::active) {
+                    return {};
+                }
+                const auto requested_layout = requested_replay_tree_layout(context.options, unit);
+                if (requested_layout && *requested_layout != observed->tree_layout()) {
                     return {};
                 }
                 const auto naming = catalog::NamingContext{
@@ -1352,6 +1383,9 @@ class NativeOpen {
                 const auto proof = lease.proof_handle();
                 // Revalidate the exact control after namespace/writer admission.
                 const auto fresh = catalog.inspect(unit);
+                if (fresh.choice.need == WorkingNeed::incompatible_format) {
+                    return {};
+                }
                 const auto root = fresh.selection.lookup(observed->identity().file);
                 if (root.state != catalog::LookupState::found || !root.metadata ||
                     root.metadata->physical != original_root.metadata->physical) {
@@ -1638,6 +1672,11 @@ class NativeOpen {
             }
             ExclusiveOpen upgrade(*this);
             const auto retained = upgrade.retained;
+            std::optional<Lease> format_exclusion;
+            const auto inspected = catalog.inspect(selected_unit);
+            if (inspected.choice.need == WorkingNeed::incompatible_format) {
+                format_exclusion.emplace(authority.format(context.database));
+            }
             auto selected =
                 Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
             const auto lookup = [folder = context.folder, selected](UnitId unit) mutable {
@@ -1680,6 +1719,9 @@ class NativeOpen {
             }
             auto seal_exclusion =
                 authority.unit(context.database, selected_unit, catalog::LockPurpose::seal_job);
+            const auto *old = replay_predecessor(inspected);
+            const auto capacity = old ? old->capacity() : segment_size(context.options);
+            static_cast<void>(rebuild_tree_layout(selected_unit, old, capacity));
             // All selected logical inputs are valid before any Journal.prepare
             // truncation/checkpoint or old/candidate derived-file mutation.
             for (const auto unit : units) {
@@ -1769,9 +1811,11 @@ class NativeOpen {
             // after its complete private replacement is validated and durable.
             // A failure here leaves the ready bit unreleased for later repair.
             for (auto &[unit, candidate] : candidates) {
-                static_cast<void>(unit);
-                for (const auto &name : candidate.orphans) {
-                    context.folder.remove(name);
+                for (const auto &file : candidate.orphans) {
+                    if (context.folder.physical(file.name) != file.physical) {
+                        throw DatabaseRefused(Refusal::files_replaced, unit, file.header.file);
+                    }
+                    context.folder.remove(file.name);
                 }
             }
             for (auto &[unit, candidate] : candidates) {
@@ -1829,6 +1873,15 @@ class NativeOpen {
         if (supplied.access == Access::read_write) {
             core::require_outside_migration_callback();
         }
+        if (const auto layout = supplied.options.default_tree_layout;
+            layout && (supplied.access == Access::read_only || !layout->valid())) {
+            throw core::ValueError(core::ValueFault::invalid_tree_layout);
+        }
+        for (const auto &entry : supplied.options.replay_tree_layouts) {
+            if (supplied.access == Access::read_only || !entry.second.valid()) {
+                throw core::ValueError(core::ValueFault::invalid_tree_layout);
+            }
+        }
         if (!supplied.process) {
             throw core::StateError(core::StateFault::no_provider);
         }
@@ -1849,6 +1902,13 @@ class NativeOpen {
         };
         if (state->context.access == Access::read_write) {
             resources->open_.emplace(state->authority.open(state->context.database));
+        } else {
+            try {
+                resources->format_reader_.emplace(
+                    state->authority.format_reader(state->context.database));
+            } catch (const files::NotFound &) {
+                throw DatabaseRefused(Refusal::not_trusted, state->context.root);
+            }
         }
         state->initialise();
         auto opened = state->open_unit(state->context.root, {});

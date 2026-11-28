@@ -24,10 +24,19 @@ inline generations::SegmentSize segment_size(const Options &options) {
 }
 
 inline base::TreeLayout tree_layout(const Options &options) {
-    if (!options.tree_layout.valid()) {
+    if (!mapped::tree_layout_fits_segment(options.tree_layout, segment_size(options))) {
         throw core::ValueError(core::ValueFault::invalid_tree_layout);
     }
     return options.tree_layout;
+}
+
+inline std::optional<base::TreeLayout> requested_replay_tree_layout(const Options &options,
+                                                                   UnitId unit) {
+    const auto requested = options.replay_tree_layouts.find(unit);
+    if (requested != options.replay_tree_layouts.end()) {
+        return requested->second;
+    }
+    return options.default_tree_layout;
 }
 
 template <files::Folders Folders, files::BootSource Boot> class Location {
@@ -35,7 +44,6 @@ template <files::Folders Folders, files::BootSource Boot> class Location {
     Boot boot_;
 
     FolderPath creation_path(const FolderPath &at, const Options &options) {
-        static_cast<void>(segment_size(options));
         static_cast<void>(tree_layout(options));
         if (boot_.current().is_none()) {
             throw DatabaseRefused(Refusal::boot_unknown);

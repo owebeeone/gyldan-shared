@@ -67,7 +67,7 @@ auto make_root(f::MemoryFolder &folder, std::string_view stem, unsigned database
                unsigned file, std::vector<c::UnitId> parents = {}) {
     auto common = header(database, owner, file, std::move(parents));
     common.kind = c::FileKind::root();
-    common.version.major = c::MajorVersion::of(3);
+    common.version.major = c::MajorVersion::of(4);
     common.role = c::FileRole::unit_root;
     common.coordinates = c::Coordinates::root(c::WorkingSetId::from_uuid(id(900)));
     const auto readers = s::discovery_kind_readers();

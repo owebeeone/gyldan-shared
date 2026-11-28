@@ -46,7 +46,7 @@ auto boot() {
 
 c::CommonHeader common(unsigned root, unsigned set) {
     return {c::FileKind::root(),
-            {c::MajorVersion::of(3), c::MinorVersion::of(0)},
+            {c::MajorVersion::of(4), c::MinorVersion::of(0)},
             c::CommonVersion::current(),
             database(),
             file(root),

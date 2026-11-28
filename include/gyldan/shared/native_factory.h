@@ -131,10 +131,7 @@ class NativeFactory {
                                       : Refusal::journal_damaged,
                                   owner.unit, header.file);
         }
-        if (journal_tree_layout(state_->context.folder, admitted.journal) !=
-            admitted.spec.tree_layout) {
-            throw DatabaseRefused(Refusal::journal_mismatch, owner.unit, header.file);
-        }
+        verify_journal_header(state_->context.folder, admitted.journal);
     }
 
     std::shared_ptr<Entry> find(core::Uuid unit) const {
@@ -634,6 +631,13 @@ class NativeFactory {
         const catalog::NamingContext naming{
             context.stem,
             {context.database, catalog::UnitId::from_uuid(definition.id), std::move(parents)}};
+        auto options = context.options;
+        if (layout) {
+            options.tree_layout = *layout;
+        }
+        if (!Native::layout_fits(options.tree_layout, segment_size(options))) {
+            throw core::ValueError(core::ValueFault::invalid_tree_layout);
+        }
         try {
             auto lease = state_->authority.unit(context.database, naming.handle.unit);
             UnitFiles<Space, Folder, typename MappedTraits::boot, typename MappedTraits::uuids,
@@ -642,10 +646,6 @@ class NativeFactory {
             // Fresh empty creation is a ready interrupted-creation candidate.
             // Engine metadata/bootstrap and parent adoption control visibility.
             // Replacement candidates are admitted by the rebuilding controller.
-            auto options = context.options;
-            if (layout) {
-                options.tree_layout = *layout;
-            }
             auto made = files.create(naming, lease.proof(), options, mapped::Availability::ready);
             catalog::Catalog<catalog::CatalogTraits<Folder>> catalog(context.folder,
                                                                      discovery_kind_readers());

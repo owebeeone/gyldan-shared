@@ -129,6 +129,9 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                                  Options options = {}, Sources<Traits> sources = {}) {
         core::require_outside_migration_callback();
         // Capacity and boot refusal precede even durable directory creation.
+        if (!Factory::Native::layout_fits(options.tree_layout, segment_size(options))) {
+            throw core::ValueError(core::ValueFault::invalid_tree_layout);
+        }
         Location location(folders, sources.boot);
         auto prepared = location.prepare(at, options);
         auto folder = std::move(prepared.folder);

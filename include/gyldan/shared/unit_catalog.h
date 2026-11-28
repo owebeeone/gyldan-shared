@@ -10,6 +10,17 @@
 #include <gyldan/shared/working_set_mapped.h>
 
 namespace gyldan::shared {
+namespace detail {
+inline bool incompatible_working_file(const catalog::KnownFile &file) {
+    if (file.header.role == catalog::FileRole::unit_root) {
+        return file.metadata.check == catalog::KindCheck::unsupported;
+    }
+    return file.header.role == catalog::FileRole::unit_segment &&
+           (file.metadata.check == catalog::KindCheck::unsupported ||
+            file.header.version.major != mapped::segment_format_version.major);
+}
+} // namespace detail
+
 template <files::Folder Folder, files::BootSource Boot = SystemBoot, class Mapping = files::Mapping>
 class UnitCatalog {
     Folder folder_;
@@ -49,6 +60,7 @@ class UnitCatalog {
         std::vector<mapped::RootSnapshot> snapshots;
         std::vector<NativeWorkingSetObservation> observed;
         std::set<WorkingSetId> present;
+        std::set<WorkingSetId> incompatible;
         std::map<WorkingSetId, catalog::KnownFile> controls;
         for (const auto &item : database.files_of(unit)) {
             const auto set = item.header.coordinates.working_set();
@@ -56,8 +68,8 @@ class UnitCatalog {
                 continue;
             }
             present.insert(*set);
-            if (item.metadata.check == catalog::KindCheck::unsupported) {
-                throw DatabaseRefused(Refusal::unsupported_format, unit, item.header.file);
+            if (detail::incompatible_working_file(item)) {
+                incompatible.insert(*set);
             }
             if (item.header.role != catalog::FileRole::unit_root) {
                 continue;
@@ -97,7 +109,8 @@ class UnitCatalog {
                     auto members = WorkingMembers::complete;
                     for (const auto &segment : database.segments(unit)) {
                         if (segment.header.coordinates.working_set() == set &&
-                            segment.metadata.check != catalog::KindCheck::good) {
+                            (segment.metadata.check != catalog::KindCheck::good ||
+                             detail::incompatible_working_file(segment))) {
                             members = WorkingMembers::damaged;
                         }
                     }
@@ -133,8 +146,20 @@ class UnitCatalog {
                                 .successor = {}});
         }
         validate_mapped_lineage(snapshots, database_, unit);
+        for (const auto &snapshot : snapshots) {
+            if (snapshot.standing() == mapped::Standing::replaced) {
+                incompatible.erase(snapshot.identity().set);
+            }
+        }
+        if (!incompatible.empty() && access == Access::read_only) {
+            throw DatabaseRefused(Refusal::unsupported_format, unit);
+        }
         auto choice = select_working_set(std::span<const NativeWorkingSetObservation>(observed),
                                          database_, unit, access);
+        if (!incompatible.empty()) {
+            choice.action = WorkingAction::rebuild;
+            choice.need = WorkingNeed::incompatible_format;
+        }
         return {std::move(selection), std::move(snapshots), std::move(observed), std::move(choice)};
     }
 

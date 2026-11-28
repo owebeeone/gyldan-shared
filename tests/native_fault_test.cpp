@@ -144,10 +144,11 @@ struct FaultOperations : f::detail::NativeOperations {
     }
 
     static lock_handle lock(const folder_handle &folder, const std::filesystem::path &name,
-                            f::LockHold hold) {
+                            f::LockOptions options) {
         auto *fault = open_lease_fault;
-        if (fault && name == fault->name && fault->failure != OpenLeaseFailure::downgrade) {
-            if (hold == f::LockHold::alone) {
+        if (fault && name == fault->name && options.offset == b::ByteOffset::zero() &&
+            fault->failure != OpenLeaseFailure::downgrade) {
+            if (options.hold == f::LockHold::alone) {
                 fault->rejected_upgrade = true;
                 throw f::LockBusy(f::detail::NativeOperations::subject(folder, name));
             }
@@ -159,7 +160,7 @@ struct FaultOperations : f::detail::NativeOperations {
                                  f::detail::NativeOperations::subject(folder, name));
             }
         }
-        return f::detail::NativeOperations::lock(folder, name, hold);
+        return f::detail::NativeOperations::lock(folder, name, options);
     }
 
     static f::DowngradeReport share(const lock_handle &owner) {

@@ -26,6 +26,7 @@ enum class WorkingNeed {
     damaged_control,
     missing_members,
     damaged_members,
+    incompatible_format,
     not_trusted,
     rebuilding,
     no_active,

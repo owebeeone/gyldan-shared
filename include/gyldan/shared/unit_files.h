@@ -10,16 +10,15 @@
 
 namespace gyldan::shared {
 template <files::Folder Folder>
-base::TreeLayout journal_tree_layout(Folder &folder, const catalog::KnownFile &known) {
+void verify_journal_header(Folder &folder, const catalog::KnownFile &known) {
     auto file = folder.open(known.name, {files::FileAccess::read_only});
     if (file.physical() != known.physical) {
         throw DatabaseRefused(Refusal::files_replaced, known.header.unit, known.header.file);
     }
-    const auto [common, header] = journal::inspect_header(file);
+    const auto common = journal::inspect_header(file).first;
     if (common != known.header) {
         throw DatabaseRefused(Refusal::journal_mismatch, known.header.unit, known.header.file);
     }
-    return header.tree_layout;
 }
 
 template <class Space> struct PreparedUnit {
@@ -73,7 +72,6 @@ class UnitFiles {
         constexpr auto record_version = base::NumberAccess::raw(core::record_encoding_version);
         static_assert(record_version <= std::numeric_limits<std::uint32_t>::max());
         header.records = journal::RecordEncoding::of(static_cast<std::uint32_t>(record_version));
-        header.tree_layout = layout;
         auto journal = journal::create_journal(catalog, naming, common, header);
         if (journal.outcome != files::Creation::created) {
             throw DatabaseRefused(Refusal::role_conflict, owner.unit);

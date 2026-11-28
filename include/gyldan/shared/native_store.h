@@ -68,6 +68,12 @@ class NativeUnitStorage {
     using Record = typename Backend::Record;
     using View = typename Backend::View;
 
+    static bool layout_fits(base::TreeLayout layout, generations::SegmentSize capacity) {
+        return mapped::tree_layout_fits_segment(layout, capacity) &&
+               Backend::layout_fits(layout, base::ByteCount::bytes(
+                   base::NumberAccess::raw(capacity.bytes()) - 8192));
+    }
+
     // Recovery-only injection. These spaces have no public namespace entry;
     // the owner validates their checkpoint provenance before constructing us.
     struct PrivateSpaces {

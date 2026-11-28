@@ -251,7 +251,11 @@ always be made again from them.
   that took it alone makes it shared only after complete publication
   (FILES-72). This exclusion includes healthy idle writable opens. A stale
   session releases that capability as SHR-100 requires. No additional
-  database-global writer lock is introduced.
+  database-global writer lock is introduced. For a rebuild caused by an
+  incompatible mapped format, Shared also takes the database's format lock
+  alone before changing a derived file or journal. A live read-only session
+  holds that lock shared. If either exclusive lock is unavailable, opening
+  returns `busy` and the journal and working copies stay intact.
 - **SHR-29.** A unit's writer's lock is taken once, by gyldan-shared: the
   lock of gyldan-files, on the lock file gyldan-catalog names for the unit
   (CAT-61 there). That one held lock serves everything that writes the unit.
@@ -443,8 +447,11 @@ always be made again from them.
 
 ### Readers
 
-- **SHR-50.** A process that only reads takes no lock, writes nothing shared
-  and never makes a writer or a rebuild wait or fail.
+- **SHR-50.** A read-only session holds the existing database format lock
+  shared for its lifetime. It opens the lock file read-only. Individual reads
+  take no lock and ordinary writes and same-format recovery can proceed
+  while the session is open. Only an incompatible-format rebuild requires
+  exclusive format authority.
 - **SHR-51.** A reader sees a change as soon as it is published. So does an
   open to read and write, in its reads outside a transaction. Retained stale
   views under SHR-100 keep their captured state instead. Normal/live
