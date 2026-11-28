@@ -448,10 +448,12 @@ always be made again from them.
 ### Readers
 
 - **SHR-50.** A read-only session holds the existing database format lock
-  shared for its lifetime. It opens the lock file read-only. Individual reads
-  take no lock and ordinary writes and same-format recovery can proceed
-  while the session is open. Only an incompatible-format rebuild requires
-  exclusive format authority.
+  shared for its lifetime. It opens the lock file read-only. If the lock file
+  is absent, the open is refused as not trusted and creates nothing; it
+  succeeds once a creation or an open to read and write has made the file.
+  Individual reads take no lock and ordinary writes and same-format recovery
+  can proceed while the session is open. Only an incompatible-format rebuild
+  requires exclusive format authority.
 - **SHR-51.** A reader sees a change as soon as it is published. So does an
   open to read and write, in its reads outside a transaction. Retained stale
   views under SHR-100 keep their captured state instead. Normal/live
@@ -490,7 +492,8 @@ always be made again from them.
 - **SHR-59.** A read-only open that meets a rebuild in progress, or files
   that a rebuild has marked as replaced, is refused by the corresponding
   named reason: `rebuilding`, not trusted, or replaced. It never opens a
-  mixture of old and new files, and takes no lock to learn availability.
+  mixture of old and new files, and takes no lock to learn availability
+  beyond the shared format lock of SHR-50.
 
 ### Handles
 
@@ -836,7 +839,7 @@ enum class Refusal {
     journal_missing, journal_damaged,       // SHR-11
     journal_invalid,                        // SHR-81
     journal_mismatch,                       // SHR-82, SHR-83
-    not_trusted,                            // SHR-55, SHR-59
+    not_trusted,                            // SHR-50, SHR-55, SHR-59
     files_replaced,                         // SHR-53, SHR-58
     duplicate_file, second_name,            // SHR-80
     role_conflict, lineage_mismatch, lineage_cycle, // SHR-80, SHR-101

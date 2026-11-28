@@ -73,8 +73,11 @@ both the database-open and format locks exclusively before replay or file
 changes. A live read-only session causes format recovery to return `busy`.
 Close the other client and retry. Ordinary recovery uses the database-open
 lock rules at byte 0 of the same file. A writable open provides the lock
-file, and a read-only session opens it with read access. Close sessions from
-earlier alpha builds before the first upgrade to the advisory region protocol.
+file, and a read-only session opens it with read access. A read-only open
+that finds no lock file is refused with `Refusal::not_trusted` and creates
+none; it succeeds after a creation or a writable open has made the file.
+Close sessions from earlier alpha builds before the first upgrade to the
+advisory region protocol.
 
 `Location<Folders, Boot>` receives public Files collaborators:
 

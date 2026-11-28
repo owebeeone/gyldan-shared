@@ -385,7 +385,8 @@ relevant unit, file and journal position instead of parsing error text.
 ### Read-only opening when repair is needed
 
 A read-only session retains the shared format lock through its native session.
-It opens the existing lock file with read access and performs the required
+It opens the existing lock file with read access; if the file is absent the
+open refuses as `not_trusted` without creating it. It then performs the required
 catalogue header inventory, including journal header metadata. Under SHR-55/56
 it gives the last published state when
 trusted, or refuses by the existing named reason when repair is needed.
