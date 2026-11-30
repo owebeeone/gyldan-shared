@@ -444,6 +444,8 @@ always be made again from them.
   through the engine as its commit says: a write the commit names as having
   changed nothing is not applied, each change takes the change number its
   commit carries, and no value is compared to find either out.
+  For map order, the commit also supplies finalized activation rows. Values,
+  placement metadata and the high-water updates recover in one Engine root.
 
 ### Readers
 
@@ -634,7 +636,9 @@ always be made again from them.
   of gyldan-journal). gyldan-shared gives it when the journal is made and
   reads it before any record is decoded. A journal whose records are of a
   version this code does not know is refused as an unsupported format, with
-  nothing applied.
+  nothing applied. Warm open checks the application encoding even when a
+  working root is available, and rebuild checks it before writes. The map
+  order alpha advances application encoding and Engine model storage together.
 - **SHR-74.** It supplies the journal the engine writes to (`ChangeJournal`
   of gyldan-engine), over the journals of gyldan-journal, one for each unit.
   A record goes to its unit's journal when the call that made it is made,

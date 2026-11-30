@@ -3,6 +3,7 @@
 #include <gyldan/files/memory.h>
 #include <gyldan/shared/discovery.h>
 #include <gyldan/shared/outcome.h>
+#include <gyldan/shared/unit_files.h>
 
 namespace {
 namespace s = gyldan::shared;
@@ -60,7 +61,7 @@ auto make_journal(f::MemoryFolder &folder, std::string_view stem, c::CommonHeade
     Catalog catalog(folder, s::discovery_kind_readers());
     const c::NamingContext context{c::DatabaseStem::from_text(stem),
                                    {common.database, common.unit, common.parents}};
-    return j::create_journal(catalog, context, common, j::JournalHeader{});
+    return j::create_journal(catalog, context, common, s::application_journal_header());
 }
 
 auto make_root(f::MemoryFolder &folder, std::string_view stem, unsigned database, unsigned owner,

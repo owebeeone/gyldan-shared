@@ -38,6 +38,7 @@ template <class Factory> class EngineRecoveryReceiver {
     std::optional<engine::UnitDescriptor> descriptor_;
     std::optional<RecoveryAnchor> represented_;
     JournalPublication cursor_;
+    core::DecodeLimits limits_;
     std::optional<journal::TransactionId> represented_input_;
     std::optional<journal::TransactionId> last_preflight_;
 
@@ -160,11 +161,12 @@ template <class Factory> class EngineRecoveryReceiver {
     EngineRecoveryReceiver(
         Database database, Storage storage, View captured, UnitId unit, JournalPublication initial,
         typename Database::ReplayMode mode,
-        typename Database::ChildReplayPolicy children = Database::ChildReplayPolicy::adoption_only)
+        typename Database::ChildReplayPolicy children = Database::ChildReplayPolicy::adoption_only,
+        core::DecodeLimits limits = {})
         : storage_(std::move(storage)), captured_(std::move(captured)), unit_(unit),
           database_(database.uuid()), mode_(mode),
           receiver_(std::move(database), NativeMarkEncoding{}, mode, children),
-          cursor_(std::move(initial)) {
+          cursor_(std::move(initial)), limits_(limits) {
         if (!captured_.empty()) {
             descriptor_ = engine::UnitMetadata<Storage>::require(captured_);
             if (descriptor_->database_uuid != database_ ||
@@ -224,7 +226,7 @@ template <class Factory> class EngineRecoveryReceiver {
         }
         verify_current(*represented_);
         const auto change =
-            decode_change(transaction, unit_, {represented_->before, represented_->previous});
+            decode_change(transaction, unit_, {represented_->before, represented_->previous}, limits_);
         const auto plan = engine::validate_change(change);
         const auto &header = plan.header();
         if (header.change.value_or(header.after_change) != descriptor_->change) {
@@ -234,7 +236,7 @@ template <class Factory> class EngineRecoveryReceiver {
     }
 
     void validate_dependencies(const journal::CommittedTransaction &transaction) {
-        const auto change = decode_change(transaction, unit_, cursor_);
+        const auto change = decode_change(transaction, unit_, cursor_, limits_);
         const auto plan = engine::validate_change(change);
         const auto &header = plan.header();
         try {
@@ -261,7 +263,8 @@ template <class Factory> class EngineRecoveryReceiver {
 
     Candidate prepare(const journal::CommittedTransaction &transaction,
                       const RecoveryAnchor &anchor) {
-        const auto change = decode_change(transaction, unit_, {anchor.before, anchor.previous});
+        const auto change = decode_change(transaction, unit_, {anchor.before, anchor.previous},
+                                          limits_);
         return {engine::validate_change(change), anchor, storage_.latest(), {}, false, false};
     }
 

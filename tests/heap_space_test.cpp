@@ -7,6 +7,7 @@
 #include <gyldan/shared/engine_recovery.h>
 #include <gyldan/shared/replay_source.h>
 #include <gyldan/shared/replacement.h>
+#include <gyldan/shared/unit_files.h>
 #include "support/heap_space.h"
 
 namespace {
@@ -212,7 +213,8 @@ void memory_journal_power_loss_and_recovery_barrier() {
         {}};
     c::Catalog<c::CatalogTraits<f::MemoryFolder>> catalog(folder, j::kind_readers());
     const auto made = j::create_journal(
-        catalog, {c::DatabaseStem::from_text("heap"), {database_id, unit, {}}}, common);
+        catalog, {c::DatabaseStem::from_text("heap"), {database_id, unit, {}}}, common,
+        s::application_journal_header());
     require(made.outcome == f::Creation::created, "memory journal was not created durably");
     const auto filename = made.name;
     auto process = std::make_shared<const f::FixedProcess>(

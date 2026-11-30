@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <gyldan/shared/journal_adapter.h>
 #include <gyldan/shared/replay_source.h>
+#include <gyldan/shared/unit_files.h>
 
 namespace {
 namespace b = gyldan::base;
@@ -81,7 +82,7 @@ struct Fixture {
                                {}};
         const c::NamingContext naming{c::DatabaseStem::from_text("bridge"),
                                       {common.database, common.unit, {}}};
-        require(j::create_journal(catalog, naming, common).outcome == f::Creation::created,
+        require(j::create_journal(catalog, naming, common, s::application_journal_header()).outcome == f::Creation::created,
                 "journal was not created");
     }
 

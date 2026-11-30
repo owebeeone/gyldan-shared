@@ -9,6 +9,7 @@
 #include <gyldan/shared/replacement.h>
 #include <gyldan/shared/replay_source.h>
 #include <gyldan/shared/journal_adapter.h>
+#include <gyldan/shared/unit_files.h>
 
 namespace {
 namespace b = gyldan::base;
@@ -62,7 +63,7 @@ struct Fixture {
                                      {}};
         const c::NamingContext naming{c::DatabaseStem::from_text("history"),
                                       {common.database, common.unit, {}}};
-        j::create_journal(catalog, naming, common);
+        j::create_journal(catalog, naming, common, s::application_journal_header());
         writer = std::make_unique<j::JournalWriter<Traits>>(j::JournalWriter<Traits>::open(
             folder.open(filename), lock, process, j::FileReopener<Folder>{&folder, filename}));
         beginning = writer->position();

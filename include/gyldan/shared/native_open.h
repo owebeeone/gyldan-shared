@@ -351,7 +351,7 @@ class NativeOpen {
             require_admitted_journal(known);
             auto file = ObservedJournalReopen{context.folder, known, rescan}.open(
                 files::FileAccess::read_only);
-            return {std::move(known), std::move(file)};
+            return {std::move(known), std::move(file), context.options.replay_decode_limits};
         }
 
         auto source(const catalog::KnownFile &known, const std::shared_ptr<Proof> &proof,
@@ -443,7 +443,8 @@ class NativeOpen {
                 repair_seed ? *repair_seed : JournalPublication{reader.beginning_position(), {}};
             bool represented_found = repair_seed.has_value() || !saved;
             const auto validate = [&](const journal::CommittedTransaction &transaction) {
-                static_cast<void>(decode_change(transaction, known.header.unit, cursor));
+                static_cast<void>(decode_change(transaction, known.header.unit, cursor,
+                                                context.options.replay_decode_limits));
                 if (!repair_seed && saved && cursor.before == saved->before) {
                     if (cursor.previous != saved->previous || transaction.id != saved->own) {
                         throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before);
@@ -890,6 +891,8 @@ class NativeOpen {
             context.control->check_new_handle();
             auto inspected = catalog.inspect(unit, context.access, admitted_root_journal());
             require_admitted_chain(inspected.selection, unit);
+            const auto journals = inspected.selection.journal_chain(unit);
+            verify_journal_header(context.folder, journals.front().journal);
             if (inspected.choice.action != WorkingAction::use_current) {
                 if (context.access == Access::read_only) {
                     throw DatabaseRefused(Refusal::not_trusted, unit);
@@ -1080,7 +1083,8 @@ class NativeOpen {
                               unit,
                               {saved ? saved->before : input.beginning_position(),
                                saved ? saved->previous : std::nullopt},
-                              mode);
+                              mode, Engine::ChildReplayPolicy::adoption_only,
+                              context.options.replay_decode_limits);
             ObservedReceiver observed{*this, unit, receiver};
             const auto recovered = catch_up(input, saved, observed);
             static_cast<void>(receiver.finish());
@@ -1517,12 +1521,12 @@ class NativeOpen {
                     }
                     return result;
                 };
-                const auto lookup = [folder = context.folder,
-                                     selection = fresh.selection](UnitId wanted) mutable {
+                const auto lookup = [folder = context.folder, selection = fresh.selection,
+                                     limits = context.options.replay_decode_limits](UnitId wanted) mutable {
                     auto required = selection.journal_chain(wanted);
                     auto journal = required.front().journal;
                     auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                    return NativeReplayInput<File>{std::move(journal), std::move(file)};
+                    return NativeReplayInput<File>{std::move(journal), std::move(file), limits};
                 };
                 const std::array requested{unit};
                 NativeReplayPlan plan(context.root,
@@ -1679,11 +1683,12 @@ class NativeOpen {
             }
             auto selected =
                 Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
-            const auto lookup = [folder = context.folder, selected](UnitId unit) mutable {
+            const auto lookup = [folder = context.folder, selected,
+                                 limits = context.options.replay_decode_limits](UnitId unit) mutable {
                 auto chain = selected.journal_chain(unit);
                 auto journal = chain.front().journal;
                 auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                return NativeReplayInput<File>{std::move(journal), std::move(file)};
+                return NativeReplayInput<File>{std::move(journal), std::move(file), limits};
             };
             Engine validation_owner(context.database.uuid(), *factory);
             RawReceiver validation(validation_owner, NativeMarkEncoding{},
@@ -1754,52 +1759,63 @@ class NativeOpen {
             for (const auto unit : units) {
                 proofs.emplace(unit, std::make_shared<Proof>(locks.for_unit(unit)));
             }
-            Engine database(context.database.uuid(), *factory);
-            if (selected_unit != context.root) {
-                const auto root_admission = catalog.current(context.root, Access::read_only);
-                auto root_storage = factory->admit(root_admission);
-                database.adopt(std::move(root_storage));
-                const auto &child = plan.child_proof(selected_unit);
-                if (!child) {
-                    throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit);
+            auto recovered = [&]() -> std::optional<Engine> {
+                if (selected_unit == context.root && !plan.prefix(selected_unit)) {
+                    // A validated empty journal can rebuild its physical
+                    // working set without publishing model initialization.
+                    const engine::UnitDefinition empty{
+                        selected_unit.uuid(), {}, core::HandleMode::overlay, {}, {}};
+                    static_cast<void>(prepare_replay(empty));
+                    return std::nullopt;
                 }
-                database.ensure_required_unit(child->parent.uuid());
-            }
-            RawReceiver receiver(database, NativeMarkEncoding{},
-                                 selected_unit == context.root ? Engine::ReplayMode::fresh
-                                                               : Engine::ReplayMode::catch_up,
-                                 Engine::ChildReplayPolicy::adoption_only);
-            if (selected_unit != context.root) {
-                const auto &child = *plan.child_proof(selected_unit);
-                auto parent = factory->open(child.parent.uuid());
-                auto parent_view = parent.latest();
-                const auto parent_metadata = engine::UnitMetadata<Storage>::require(parent_view);
-                const auto children =
-                    engine::UnitMetadata<Storage>::children_metadata(parent_view).children;
-                const auto found = std::ranges::find(children, selected_unit.uuid());
-                if (found == children.end()) {
-                    throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit);
+                Engine database(context.database.uuid(), *factory);
+                if (selected_unit != context.root) {
+                    const auto root_admission = catalog.current(context.root, Access::read_only);
+                    auto root_storage = factory->admit(root_admission);
+                    database.adopt(std::move(root_storage));
+                    const auto &child = plan.child_proof(selected_unit);
+                    if (!child) {
+                        throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit);
+                    }
+                    database.ensure_required_unit(child->parent.uuid());
                 }
-                const auto ordinal =
-                    static_cast<std::size_t>(std::distance(children.begin(), found)) + 1;
-                const engine::UnitDefinition definition{
-                    selected_unit.uuid(),
-                    child.parent.uuid(),
-                    child.mode,
-                    parent_metadata.definition.label + "." + std::to_string(ordinal),
-                    {child.birth.layers().begin(), child.birth.layers().end()}};
-                receiver.initialize_required_unit(definition);
-            }
-            plan.for_each([&](const NativeChangeRecords &change, const auto &) {
-                if (change.handle != selected_unit.uuid()) {
-                    return;
+                RawReceiver receiver(database, NativeMarkEncoding{},
+                                     selected_unit == context.root ? Engine::ReplayMode::fresh
+                                                                   : Engine::ReplayMode::catch_up,
+                                     Engine::ChildReplayPolicy::adoption_only);
+                if (selected_unit != context.root) {
+                    const auto &child = *plan.child_proof(selected_unit);
+                    auto parent = factory->open(child.parent.uuid());
+                    auto parent_view = parent.latest();
+                    const auto parent_metadata = engine::UnitMetadata<Storage>::require(parent_view);
+                    const auto children =
+                        engine::UnitMetadata<Storage>::children_metadata(parent_view).children;
+                    const auto found = std::ranges::find(children, selected_unit.uuid());
+                    if (found == children.end()) {
+                        throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit);
+                    }
+                    const auto ordinal =
+                        static_cast<std::size_t>(std::distance(children.begin(), found)) + 1;
+                    const engine::UnitDefinition definition{
+                        selected_unit.uuid(),
+                        child.parent.uuid(),
+                        child.mode,
+                        parent_metadata.definition.label + "." + std::to_string(ordinal),
+                        {child.birth.layers().begin(), child.birth.layers().end()}};
+                    receiver.initialize_required_unit(definition);
                 }
-                GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change, "handle",
-                                (UnitId::from_uuid(change.handle)).uuid().text());
-                context.observer.reached(Point::applying_change, UnitId::from_uuid(change.handle));
-                engine::apply_change(receiver, engine::validate_change(change));
-            });
-            auto recovered = receiver.finish();
+                plan.for_each([&](const NativeChangeRecords &change, const auto &) {
+                    if (change.handle != selected_unit.uuid()) {
+                        return;
+                    }
+                    GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change,
+                                    "handle", UnitId::from_uuid(change.handle).uuid().text());
+                    context.observer.reached(Point::applying_change,
+                                             UnitId::from_uuid(change.handle));
+                    engine::apply_change(receiver, engine::validate_change(change));
+                });
+                return receiver.finish();
+            }();
             drain_seals();
             for (auto &[unit, candidate] : candidates) {
                 static_cast<void>(unit);

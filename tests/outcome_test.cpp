@@ -56,7 +56,8 @@ struct Fixture {
     f::MemoryLock held{
         f::MemoryLock::name_type{folder, f::FileName::from_native("outcome.writer")}};
 
-    explicit Fixture(j::RecordEncoding encoding = j::RecordEncoding::of(1)) {
+    explicit Fixture(j::RecordEncoding encoding = j::RecordEncoding::of(static_cast<std::uint32_t>(
+                         core::NumericCodec::to_external(core::record_encoding_version)))) {
         c::Catalog<c::CatalogTraits<f::MemoryFolder>> catalog(folder, s::discovery_kind_readers());
         const c::CommonHeader common{c::FileKind::journal(),
                                      gyldan::journal::format_version,

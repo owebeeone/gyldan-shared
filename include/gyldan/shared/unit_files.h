@@ -9,15 +9,36 @@
 #include <gyldan/shared/location.h>
 
 namespace gyldan::shared {
+inline journal::JournalHeader application_journal_header() {
+    constexpr auto version = core::NumericCodec::to_external(core::record_encoding_version);
+    static_assert(version <= std::numeric_limits<std::uint32_t>::max());
+    journal::JournalHeader header;
+    header.records = journal::RecordEncoding::of(static_cast<std::uint32_t>(version));
+    return header;
+}
+
+inline bool is_previous_journal_encoding(const journal::JournalHeader &header) {
+    const auto current = application_journal_header();
+    return header.frames == current.frames && header.records == journal::RecordEncoding::of(1) &&
+           header.records != current.records;
+}
+
 template <files::Folder Folder>
 void verify_journal_header(Folder &folder, const catalog::KnownFile &known) {
     auto file = folder.open(known.name, {files::FileAccess::read_only});
     if (file.physical() != known.physical) {
         throw DatabaseRefused(Refusal::files_replaced, known.header.unit, known.header.file);
     }
-    const auto common = journal::inspect_header(file).first;
+    const auto [common, format] = journal::inspect_header(file);
     if (common != known.header) {
         throw DatabaseRefused(Refusal::journal_mismatch, known.header.unit, known.header.file);
+    }
+    if (is_previous_journal_encoding(format)) {
+        throw DatabaseRefused(Refusal::journal_upgrade_required, known.header.unit, known.header.file);
+    }
+    const auto current = application_journal_header();
+    if (format.frames != current.frames || format.records != current.records) {
+        throw DatabaseRefused(Refusal::unsupported_format, known.header.unit, known.header.file);
     }
 }
 
@@ -68,11 +89,7 @@ class UnitFiles {
             catalog::Coordinates::none(),
             owner.parents,
             {}};
-        journal::JournalHeader header;
-        constexpr auto record_version = base::NumberAccess::raw(core::record_encoding_version);
-        static_assert(record_version <= std::numeric_limits<std::uint32_t>::max());
-        header.records = journal::RecordEncoding::of(static_cast<std::uint32_t>(record_version));
-        auto journal = journal::create_journal(catalog, naming, common, header);
+        auto journal = journal::create_journal(catalog, naming, common, application_journal_header());
         if (journal.outcome != files::Creation::created) {
             throw DatabaseRefused(Refusal::role_conflict, owner.unit);
         }

@@ -27,20 +27,86 @@ struct NativeMarkEncoding {
     }
 };
 
-// Bounded by Core's explicit per-document DecodeLimits. Records own the bytes
-// they borrow from generated wire fields after the native transaction expires.
-inline NativeChangeRecords decode_change(const journal::CommittedTransaction &transaction,
-                                         UnitId journal_owner, JournalPublication before,
-                                         const core::DecodeLimits &limits = {}) {
+inline std::string decode_budget_name(const core::DecodeBudgetExceeded &error) {
+    const auto limit = std::to_string(error.limit());
+    switch (error.budget()) {
+    case core::DecodeBudget::items:
+        return limit + "-item decode limit";
+    case core::DecodeBudget::record_bytes:
+        return limit + "-byte logical document limit";
+    case core::DecodeBudget::string_bytes:
+        return limit + "-byte string limit";
+    case core::DecodeBudget::depth:
+        return limit + "-level nesting limit";
+    }
+    return "logical decode limit";
+}
+
+class JournalDecodeRefused : public DatabaseRefused {
+    core::DecodeBudgetExceeded budget_;
+    bool commit_;
+    core::Uuid transaction_;
+    std::string message_;
+
+  public:
+    JournalDecodeRefused(const core::DecodeBudgetExceeded &budget, bool commit, UnitId unit,
+                         core::Uuid transaction, std::optional<JournalPosition> position = {})
+        : DatabaseRefused(Refusal::journal_decode_limit, unit, {}, position), budget_(budget),
+          commit_(commit), transaction_(transaction),
+          message_("A journal " + std::string(commit ? "commit" : "record") + " exceeds the " +
+                   decode_budget_name(budget_) + " in handle " + unit.uuid().text() +
+                   ", transaction " + transaction_.text() + ". " +
+                   (budget_.budget() == core::DecodeBudget::items
+                        ? "Retry with --max-decode-items N or Catalog.open(max_decode_items=N)."
+                        : "The --max-decode-items option changes only the item limit.")) {}
+
+    const core::DecodeBudgetExceeded &budget() const noexcept {
+        return budget_;
+    }
+
+    bool in_commit() const noexcept {
+        return commit_;
+    }
+
+    core::Uuid transaction() const noexcept {
+        return transaction_;
+    }
+
+    const char *what() const noexcept override {
+        return message_.c_str();
+    }
+};
+
+struct JournalDocuments {
+    std::vector<core::Record> records;
+    core::CommitBody commit;
+};
+
+// Records own the bytes they borrow after the native transaction expires.
+inline JournalDocuments decode_journal_documents(const journal::CommittedTransaction &transaction,
+                                                 UnitId owner, const core::DecodeLimits &limits) {
+    bool decoding_commit = false;
     try {
         std::vector<core::Record> records;
         records.reserve(transaction.records.size());
         for (const auto &bytes : transaction.records) {
             records.push_back(core::Record::decode(bytes, limits));
         }
+        decoding_commit = true;
+        return {std::move(records), core::CommitBody::decode(transaction.commit_body, limits)};
+    } catch (const core::DecodeBudgetExceeded &error) {
+        throw JournalDecodeRefused(error, decoding_commit, owner, transaction.id.uuid(),
+                                   transaction.end);
+    }
+}
+
+inline NativeChangeRecords decode_change(const journal::CommittedTransaction &transaction,
+                                         UnitId journal_owner, JournalPublication before,
+                                         const core::DecodeLimits &limits = {}) {
+    try {
+        auto documents = decode_journal_documents(transaction, journal_owner, limits);
         NativeChangeRecords change{journal_owner.uuid(), transaction.id.uuid(), std::move(before),
-                                   std::move(records),
-                                   core::CommitBody::decode(transaction.commit_body, limits)};
+                                   std::move(documents.records), std::move(documents.commit)};
         if (change.records.empty()) {
             throw base::Damaged(base::Damage::missing);
         }

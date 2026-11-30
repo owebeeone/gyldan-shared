@@ -73,7 +73,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                                       std::shared_ptr<const Process> process,
                                       std::function<std::vector<SealingFailure>()> sealing,
                                       std::shared_ptr<DatabaseLogging> logging,
-                                      std::shared_ptr<engine::read_index::ReadIndex> read_index) {
+                                      std::shared_ptr<engine::read_index::ReadIndex> read_index,
+                                      core::DecodeLimits limits) {
         auto control = factory.control();
         return {
             [control, authority] {
@@ -88,7 +89,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                 static_cast<void>(authority);
                 return factory.opened();
             },
-            [folder, database, control, authority, process](const Uuid &unit, const Uuid &attempt) {
+            [folder, database, control, authority, process, limits](const Uuid &unit,
+                                                                   const Uuid &attempt) {
                 static_cast<void>(authority);
                 // New child journals require a new inventory. Lookup remains
                 // local to this opened folder and performs no repair or lock.
@@ -96,7 +98,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                 auto selected =
                     discovery.select(DatabaseSelector::by_id(database), control->access());
                 OutcomeResolver<Folder, Process> resolver(std::move(selected), process,
-                                                          control->guard(ViewUse::retained));
+                                                          control->guard(ViewUse::retained), limits);
                 return resolver.transaction_outcome(unit, attempt);
             },
             std::move(sealing),
@@ -110,7 +112,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                                    std::shared_ptr<const Process> process,
                                    std::optional<Engine> admitted = {},
                                    std::function<std::vector<SealingFailure>()> sealing = {},
-                                   std::shared_ptr<DatabaseLogging> logging = {}) {
+                                   std::shared_ptr<DatabaseLogging> logging = {},
+                                   core::DecodeLimits limits = {}) {
         auto engine = admitted ? std::move(*admitted) : Engine(database.uuid(), factory);
         auto router = JournalRouter([factory](Uuid unit) { return factory.journal_binding(unit); },
                                     SessionJournalSink{factory.control()}, std::move(observer));
@@ -120,7 +123,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto storage = std::make_unique<Storage>(
             std::move(core),
             services(factory, std::move(folder), database, std::move(authority), std::move(process),
-                     std::move(sealing), std::move(logging), std::move(read_index)));
+                     std::move(sealing), std::move(logging), std::move(read_index), limits));
         return {std::move(storage), disposition, database};
     }
 
@@ -210,7 +213,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
             std::move(native.factory), std::move(sources.uuids), std::move(sources.watch),
             std::move(folder), database, native.opened, std::move(native.resources),
             std::move(process), std::move(native.engine),
-            [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging));
+            [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging),
+            options.replay_decode_limits);
         result.creation_warnings = std::move(warnings);
         return result;
     }
@@ -225,6 +229,9 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         Location location(folders, sources.boot);
         auto folder = location.open(at);
         auto selection = Discovery(folder).select(selector, access);
+        // Classify the journal before opening older segment files, acquiring
+        // a writable session, or setting up catalog logging.
+        verify_journal_header(folder, selection.root_journal());
         const auto info = selection.database().info();
         const auto stem = selection.naming_stem();
         auto logging = std::make_shared<DatabaseLogging>(
@@ -272,7 +279,8 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
             std::move(native.factory), std::move(sources.uuids), std::move(sources.watch),
             std::move(folder), info.database, native.opened, std::move(native.resources),
             std::move(process), std::move(native.engine),
-            [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging));
+            [diagnostics] { return diagnostics->sealing_failures(); }, std::move(logging),
+            options.replay_decode_limits);
     }
 
     static OpenedDatabase open(Folders &folders, const FolderPath &at,

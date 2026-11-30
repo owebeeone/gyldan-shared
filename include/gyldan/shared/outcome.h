@@ -10,6 +10,7 @@
 #include <gyldan/core/recorded_unit.h>
 #include <gyldan/journal/reader.h>
 #include <gyldan/shared/discovery.h>
+#include <gyldan/shared/native_replay.h>
 
 namespace gyldan::shared {
 namespace outcome_detail {
@@ -22,14 +23,11 @@ inline void require_encoding(const journal::JournalHeader &header, UnitId owner)
 }
 
 inline std::optional<core::ChangeNumber>
-committed_change(const journal::CommittedTransaction &transaction, UnitId owner) {
-    std::vector<core::Record> records;
-    records.reserve(transaction.records.size());
-    for (const auto &bytes : transaction.records) {
-        records.push_back(core::Record::decode(bytes));
-    }
-    const core::RecordedUnit unit(transaction.id.uuid(), std::move(records),
-                                  core::CommitBody::decode(transaction.commit_body));
+committed_change(const journal::CommittedTransaction &transaction, UnitId owner,
+                 const core::DecodeLimits &limits) {
+    auto documents = decode_journal_documents(transaction, owner, limits);
+    const core::RecordedUnit unit(transaction.id.uuid(), std::move(documents.records),
+                                  std::move(documents.commit));
     const auto &first = unit.records().front().wire();
     const auto &body = unit.commit().wire();
     core::Uuid recorded_owner;
@@ -81,7 +79,8 @@ committed_change(const journal::CommittedTransaction &transaction, UnitId owner)
 // No writer authority, recovery, replay, retry or global UUID index is used.
 template <files::File File>
 core::TransactionOutcome resolve_outcome(journal::JournalReader<File> reader, UnitId owner,
-                                         journal::TransactionId attempt) {
+                                         journal::TransactionId attempt,
+                                         const core::DecodeLimits &limits = {}) {
     outcome_detail::require_encoding(reader.header(), owner);
     bool committed = false;
     std::optional<core::ChangeNumber> change;
@@ -94,7 +93,7 @@ core::TransactionOutcome resolve_outcome(journal::JournalReader<File> reader, Un
                 throw DatabaseRefused(Refusal::journal_invalid, owner, {}, candidate.end);
             }
             try {
-                change = outcome_detail::committed_change(candidate, owner);
+                change = outcome_detail::committed_change(candidate, owner, limits);
             } catch (const base::Damaged &) {
                 throw DatabaseRefused(Refusal::journal_invalid, owner, {}, candidate.end);
             } catch (const core::ValueError &) {
@@ -129,6 +128,7 @@ class OutcomeResolver {
     std::shared_ptr<const Process> process_;
     files::ProcessIdentity born_;
     std::shared_ptr<const core::ViewGuard> guard_;
+    core::DecodeLimits limits_;
 
     static files::ProcessIdentity identity(const std::shared_ptr<const Process> &process) {
         if (!process) {
@@ -141,9 +141,10 @@ class OutcomeResolver {
     explicit OutcomeResolver(
         DiscoverySelection<Folder> selected,
         std::shared_ptr<const Process> process = std::make_shared<const Process>(),
-        std::shared_ptr<const core::ViewGuard> guard = {})
+        std::shared_ptr<const core::ViewGuard> guard = {},
+        core::DecodeLimits limits = {})
         : selected_(std::move(selected)), process_(std::move(process)), born_(identity(process_)),
-          guard_(std::move(guard)) {}
+          guard_(std::move(guard)), limits_(limits) {}
 
     core::TransactionOutcome transaction_outcome(const core::Uuid &handle,
                                                  const core::Uuid &transaction) const {
@@ -193,7 +194,7 @@ class OutcomeResolver {
         using Reader = journal::JournalReader<typename Folder::file>;
         auto reader = Reader::open(std::move(lookup.opened->file));
         return resolve_outcome(std::move(reader), owner,
-                               journal::TransactionId::from_uuid(transaction));
+                               journal::TransactionId::from_uuid(transaction), limits_);
     }
 };
 } // namespace gyldan::shared

@@ -9,6 +9,7 @@
 #include <vector>
 #include <gyldan/catalog/inventory.h>
 #include <gyldan/core/identities.h>
+#include <gyldan/core/record_codec.h>
 #include <gyldan/journal/types.h>
 #include <gyldan/mapped/types.h>
 
@@ -46,6 +47,7 @@ struct Options {
     base::TreeLayout tree_layout{};
     std::map<UnitId, base::TreeLayout> replay_tree_layouts{};
     std::optional<base::TreeLayout> default_tree_layout{};
+    core::DecodeLimits replay_decode_limits{};
 };
 
 enum class CreationWarningCode { refs_directory_durability_unconfirmed };
@@ -146,6 +148,8 @@ enum class Refusal {
     role_conflict,
     lineage_mismatch,
     lineage_cycle,
+    journal_upgrade_required,
+    journal_decode_limit,
     unsupported_format,
     boot_unknown
 };
@@ -160,7 +164,10 @@ class DatabaseRefused : public std::runtime_error {
     explicit DatabaseRefused(Refusal reason, std::optional<UnitId> unit = {},
                              std::optional<FileId> file = {},
                              std::optional<JournalPosition> position = {})
-        : std::runtime_error("shared database refused"), reason_(reason), unit_(unit), file_(file),
+        : std::runtime_error(reason == Refusal::journal_upgrade_required
+                                 ? "Journal record format 1 requires an upgrade. Run gyldan-journal-upgrade."
+                                 : "shared database refused"),
+          reason_(reason), unit_(unit), file_(file),
           position_(std::move(position)) {}
 
     Refusal refusal() const noexcept {

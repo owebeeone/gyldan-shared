@@ -6,6 +6,7 @@
 #include <gyldan/engine/database.h>
 #include <gyldan/shared/native_factory.h>
 #include <gyldan/shared/native_replay_plan.h>
+#include <gyldan/shared/unit_files.h>
 
 namespace {
 namespace s = gyldan::shared;
@@ -126,7 +127,7 @@ struct World {
                                      {}};
         const c::NamingContext naming{c::DatabaseStem::from_text("main"),
                                       {common.database, unit, parents}};
-        const auto made = j::create_journal(catalog, naming, common);
+        const auto made = j::create_journal(catalog, naming, common, s::application_journal_header());
         const auto inventory = catalog.scan();
         auto info = *inventory.database(common.database)->find(file);
         auto lock = std::make_unique<f::MemoryLock>(f::MemoryLock::name_type{
