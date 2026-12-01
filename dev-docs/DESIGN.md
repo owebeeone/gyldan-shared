@@ -552,6 +552,16 @@ nothing. The retry uses the fresh reopened session, never the stale one.
 
 ## Recovery, replay and replacement
 
+### Capacity retry within a write attempt
+
+The native writer reuses successfully resolved intern IDs for exact encoded keys
+within its write attempt. Its memo owns one entry per distinct key, and the
+first successful resolution of each key remains in the private operation log.
+When capacity requires a new mapped candidate, the writer replays that log
+and verifies the resolved IDs before serving another cached result. An ID
+mismatch closes the writer and abandons the candidate. Closing or aborting
+the writer releases the memo.
+
 ### Catch-up of a sound copy
 
 With the unit lock held, validate the journal against the state's prior mark

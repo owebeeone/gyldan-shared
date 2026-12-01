@@ -12,7 +12,10 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <gyldan/engine/configured_storage.h>
@@ -199,6 +202,17 @@ class NativeUnitStorage {
             std::optional<engine::RecordNumber> record;
         };
 
+        struct InternKeyHash {
+            using is_transparent = void;
+
+            std::size_t operator()(std::string_view key) const noexcept {
+                return std::hash<std::string_view>{}(key);
+            }
+        };
+
+        using InternIds =
+            std::unordered_map<std::string, std::optional<InternId>, InternKeyHash, std::equal_to<>>;
+
         std::shared_ptr<Context> context_;
         std::shared_ptr<WriterPresence> presence_;
         std::unique_ptr<Lease> lease_;
@@ -210,6 +224,7 @@ class NativeUnitStorage {
         // Replay log capacity after its first growth; each later growth doubles it.
         static constexpr std::size_t first_operation_capacity = 16;
         std::vector<Operation> operations_;
+        std::optional<InternIds> intern_ids_;
         // Outer optional distinguishes no explicit staging from an explicit
         // empty anchor (the adopted empty-child publication).
         std::optional<std::optional<mapped::ReplayAnchor>> pending_anchor_;
@@ -247,6 +262,11 @@ class NativeUnitStorage {
 
         std::uint64_t starting_publication_ = 0;
 
+        void close_writer() noexcept {
+            closed_ = true;
+            intern_ids_.reset();
+        }
+
         void drop_candidate() noexcept {
             if (writer_) {
                 if (!published_ && !changed_publication()) {
@@ -265,7 +285,7 @@ class NativeUnitStorage {
         void close_failed_hook() noexcept {
             if (hook_started_) {
                 drop_candidate();
-                closed_ = true;
+                close_writer();
                 lease_.reset();
                 presence_.reset();
             }
@@ -349,6 +369,8 @@ class NativeUnitStorage {
                 for (;;) {
                     open_candidate(prepare);
                     try {
+                        // Resolve directly on the replacement writer. The log
+                        // verifies all cached IDs before the writer resumes.
                         for (const auto &operation : operations_) {
                             const auto result = invoke(operation);
                             if (operation.intern && result != operation.intern) {
@@ -370,7 +392,7 @@ class NativeUnitStorage {
                 // Admission/replay failure leaves no usable private candidate.
                 // Close it explicitly so a caller cannot access a null writer.
                 drop_candidate();
-                closed_ = true;
+                close_writer();
                 lease_.reset();
                 presence_.reset();
                 throw;
@@ -469,7 +491,31 @@ class NativeUnitStorage {
         }
 
         InternId intern(KeyView key) {
-            return *execute({OperationKind::intern, {key.begin(), key.end()}, {}, {}, {}});
+            require_open();
+            if (!intern_ids_) {
+                intern_ids_.emplace();
+            }
+            auto &ids = *intern_ids_;
+            const auto encoded = key.empty()
+                                     ? std::string_view{}
+                                     : std::string_view(reinterpret_cast<const char *>(key.data()),
+                                                        key.size());
+            if (const auto found = ids.find(encoded); found != ids.end()) {
+                return found->second.value();
+            }
+            // Allocate the entry before resolving and logging the first ID.
+            // Recording the successful result then needs no allocation.
+            const auto entry = ids.try_emplace(std::string(encoded), std::nullopt).first;
+            try {
+                const auto id = *execute({OperationKind::intern, {key.begin(), key.end()}, {}, {}, {}});
+                entry->second = id;
+                return id;
+            } catch (...) {
+                if (!closed_) {
+                    ids.erase(entry);
+                }
+                throw;
+            }
         }
 
         void put(KeyView key, Bytes bytes) {
@@ -499,7 +545,7 @@ class NativeUnitStorage {
                 return;
             }
             drop_candidate();
-            closed_ = true;
+            close_writer();
             lease_.reset();
             presence_.reset();
         }
@@ -532,7 +578,7 @@ class NativeUnitStorage {
                         std::invoke(before_visible);
                     });
                     published_ = true;
-                    closed_ = true;
+                    close_writer();
                     writer_.reset();
                     lease_.reset();
                     presence_.reset();
@@ -543,7 +589,7 @@ class NativeUnitStorage {
                     }
                     if (changed_publication()) {
                         published_ = true;
-                        closed_ = true;
+                        close_writer();
                         writer_.reset();
                         lease_.reset();
                         presence_.reset();
@@ -562,7 +608,7 @@ class NativeUnitStorage {
                     }
                     if (changed_publication()) {
                         published_ = true;
-                        closed_ = true;
+                        close_writer();
                         writer_.reset();
                         lease_.reset();
                         presence_.reset();

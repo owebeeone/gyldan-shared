@@ -6,6 +6,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <gyldan/shared/native_store.h>
 #include <gyldan/shared/working_set_mapped.h>
@@ -370,6 +371,7 @@ void operation_log_replays_in_order_across_growth() {
     const auto small_key = [](unsigned index) { return "small-" + std::to_string(index); };
     const auto first = tx->intern(bytes("log-intern"));
     observe();
+    require(tx->intern(bytes("log-intern")) == first, "repeated intern changed identity");
     for (unsigned index = 1; index < 16; ++index) {
         put(small_key(index), "value-" + std::to_string(index));
     }
@@ -386,6 +388,10 @@ void operation_log_replays_in_order_across_growth() {
         too_large = true;
     }
     require(too_large, "oversized operation was not refused");
+    const auto binary_key = std::string("log-intern") + '\0' + "suffix";
+    const auto binary = tx->intern(bytes(binary_key));
+    observe();
+    require(binary != first, "intern confused a binary key with its prefix");
     // Each large value needs most of a smallest segment, so the log is
     // replayed from the start at many sizes across several doublings. Later
     // overwrites and erasures make a reordered or lost operation visible.
@@ -403,10 +409,15 @@ void operation_log_replays_in_order_across_growth() {
             late = tx->intern(bytes("late-intern"));
             observe();
         }
+        require(tx->intern(bytes("log-intern")) == first &&
+                    tx->intern(bytes(binary_key)) == binary &&
+                    tx->find_intern(bytes(binary_key)) == binary,
+                "cache or replacement writer lost a resolved ID");
     }
     require(replays > 1 && replayed > 128, "large operations did not replay a grown log");
     const auto view = tx->commit();
     require(view.find_intern(bytes("log-intern")) == first, "log replay changed intern identity");
+    require(view.find_intern(bytes(binary_key)) == binary, "log replay truncated a binary key");
     require(view.find_intern(bytes("late-intern")) == late,
             "log replay changed a later intern identity");
     require(!view.get(bytes("refused")), "refused operation was recorded in the log");
@@ -415,6 +426,127 @@ void operation_log_replays_in_order_across_growth() {
         require(value ? stored && text(*stored) == *value : !stored,
                 "log replay lost or reordered an operation");
     }
+}
+
+void replay_identity_mismatch_closes_the_writer() {
+    Fixture fixture;
+    const auto source = specification();
+    const auto replacement = specification(2);
+    fixture.create(replacement);
+    Native original(fixture.folder, source);
+    Native alternate(fixture.folder, replacement);
+
+    const auto seed = [](Native &store, const std::string &first, const std::string &second) {
+        auto tx = store.begin();
+        tx->intern(bytes(first));
+        tx->intern(bytes(second));
+        tx->commit();
+        auto next = store.begin();
+        const auto mark = next->allocation_mark();
+        next->abort();
+        return mark;
+    };
+    // Matching byte lengths and operation shapes give both snapshots the same
+    // allocation mark, while the reversed insert order changes the intern IDs.
+    const auto original_mark = seed(original, "first-key", "other-key");
+    const auto replacement_mark = seed(alternate, "other-key", "first-key");
+    require(original_mark == replacement_mark, "test snapshots have different allocation marks");
+    const auto original_view = original.latest();
+    const auto alternate_view = alternate.latest();
+    const auto original_id = original_view.find_intern(bytes("first-key"));
+    require(original_id && alternate_view.find_intern(bytes("first-key")) != original_id,
+            "test snapshots must disagree on the stored ID");
+
+    Native::AuthorityType authority(fixture.folder);
+    const auto replacement_lease =
+        authority.unit(replacement.naming.handle.database, replacement.naming.handle.unit);
+    replacement_lease.proof_handle()->check_exclusive();
+    unsigned candidates = 0;
+    // Supply the alternate snapshot only when the physical writer is reopened.
+    // PrivateSpaces is the existing seam for selecting writer snapshots.
+    Native observed(fixture.folder, source, {}, {}, {}, m::Access::rebuilding,
+                    Native::PrivateSpaces{
+                        [&] { return Space::open(fixture.folder, source, m::Access::reader); },
+                        [&] {
+                            return Space::open(fixture.folder,
+                                               ++candidates == 1 ? source : replacement,
+                                               m::Access::writer);
+                        },
+                        [](const Space &) { return std::nullopt; }});
+    auto tx = observed.begin();
+    const auto id = tx->intern(bytes("first-key"));
+    require(candidates == 1 && id == original_id && tx->intern(bytes("first-key")) == id,
+            "initial writer did not populate the cache with the original ID");
+    const auto encoded_id = std::to_string(gyldan::engine::InternIdCodec::to_external(id));
+    tx->put(bytes("uses-original-id"), bytes(encoded_id));
+    require(text(*tx->get(bytes("uses-original-id"))) == encoded_id,
+            "test did not complete the dependent put before retry");
+
+    bool mismatch = false;
+    try {
+        const std::string payload(48000, 'm');
+        for (unsigned index = 0; index < 6; ++index) {
+            tx->put(bytes("entry-" + std::to_string(index)), bytes(payload));
+        }
+    } catch (const b::Damaged &error) {
+        mismatch = error.reason() == b::Damage::inconsistent &&
+                   std::string_view(error.what()).find("native retry changed intern identity") !=
+                       std::string_view::npos;
+    }
+    require(candidates == 2 && mismatch, "retry did not detect the injected ID change");
+    const auto expect_closed = [](auto operation) {
+        try {
+            operation();
+        } catch (const gyldan::store::InvalidTransaction &) {
+            return;
+        }
+        throw std::runtime_error("failed replay left a usable writer");
+    };
+    expect_closed([&] { static_cast<void>(tx->intern(bytes("first-key"))); });
+    expect_closed([&] { static_cast<void>(tx->commit()); });
+    require(original.latest().generation() == original_view.generation() &&
+                alternate.latest().generation() == alternate_view.generation() &&
+                !original.latest().get(bytes("uses-original-id")) &&
+                !alternate.latest().get(bytes("uses-original-id")),
+            "retry with changed IDs exposed an unpublished operation");
+    auto fresh = original.begin();
+    require(fresh->intern(bytes("first-key")) == original_id,
+            "failed retry kept the writer lease or altered the source IDs");
+    fresh->abort();
+}
+
+void intern_cache_grows_with_distinct_keys_and_retires_on_abort() {
+    Fixture fixture;
+    auto selected = specification(2);
+    selected.capacity = m::SegmentSize::of(b::ByteCount::mebibytes(16));
+    fixture.create(selected);
+    Native storage(fixture.folder, selected);
+    auto attempt = storage.begin();
+    const std::string suffix(240, 'x');
+    const auto key = [&](unsigned index) { return std::to_string(index) + suffix; };
+    std::vector<Native::InternId> ids;
+    for (unsigned i = 0; i < 2048; ++i) {
+        ids.push_back(attempt->intern(bytes(key(i))));
+    }
+    for (unsigned i = 0; i < ids.size(); ++i) {
+        require(attempt->intern(bytes(key(i))) == ids[i] &&
+                    attempt->find_intern(bytes(key(i))) == ids[i],
+                "growing the intern memo changed a stored mapping");
+    }
+    attempt->abort();
+    const auto unchanged = storage.latest();
+    require(unchanged.empty() && !unchanged.find_intern(bytes(key(0))) &&
+                !unchanged.find_intern(bytes(key(2047))),
+            "aborting a large intern memo published its private keys");
+    // Keep the old writer alive while a new writer changes the allocation
+    // order, so carrying private IDs into the new attempt would be visible.
+    auto fresh = storage.begin();
+    const auto first = fresh->intern(bytes("fresh"));
+    const auto reused_key = fresh->intern(bytes(key(0)));
+    require(first == ids.front() && reused_key != ids.front() &&
+                fresh->intern(bytes(key(0))) == reused_key,
+            "new attempt reused an ID from the abandoned memo");
+    fresh->abort();
 }
 
 void admission_failure_and_throwing_hook_do_not_publish() {
@@ -606,6 +738,8 @@ int main() {
         rollback_reuses_allocations_without_stale_bytes();
         independent_unit_authority_and_capacity_retry();
         operation_log_replays_in_order_across_growth();
+        replay_identity_mismatch_closes_the_writer();
+        intern_cache_grows_with_distinct_keys_and_retires_on_abort();
         admission_failure_and_throwing_hook_do_not_publish();
         caller_authority_spans_multiple_replay_publications();
         native_head_keeps_journal_anchor_across_capacity_retries();
