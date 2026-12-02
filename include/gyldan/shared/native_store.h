@@ -575,7 +575,10 @@ class NativeUnitStorage {
         }
 
         void put_fresh(std::vector<FreshRow> rows) {
-            std::ranges::sort(rows, {}, &FreshRow::first);
+            // Compare the key spans directly to avoid GCC's vector comparison warning.
+            std::ranges::sort(rows, [](KeyView left, KeyView right) {
+                return std::ranges::lexicographical_compare(left, right, std::less<std::byte>{});
+            }, &FreshRow::first);
             auto retained = std::make_unique<std::vector<FreshRow>>(std::move(rows));
             static_cast<void>(
                 execute({OperationKind::put_fresh, {}, {}, {}, {}, std::move(retained)}));
