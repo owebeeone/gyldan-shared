@@ -21,6 +21,7 @@
 #include <gyldan/engine/configured_storage.h>
 #include <gyldan/mapped/mapped.h>
 #include <gyldan/shared/authority.h>
+#include <gyldan/shared/journal_router.h>
 #include <gyldan/shared/working_set_binding.h>
 
 namespace gyldan::shared {
@@ -86,8 +87,23 @@ class NativeUnitStorage {
     };
 
   private:
+    using File = typename Folder::file;
+    using RetainedJournal = WriterJournal<File>;
+    static constexpr bool can_retain_writer = files::PinnableFile<File> &&
+        requires(Space &space) {
+            { Space::current_head(space.context_handle()) } -> std::same_as<mapped::RootHead>;
+        };
+
+    struct RetainedWriter {
+        Space space;
+        std::shared_ptr<RetainedJournal> journal;
+        mapped::RootHead head;
+        base::ByteCount journal_length;
+    };
+
     struct WriterPresence {
         std::shared_ptr<Proof> proof;
+        std::shared_ptr<RetainedJournal> journal{};
     };
 
     struct Context {
@@ -115,6 +131,7 @@ class NativeUnitStorage {
         std::shared_ptr<Reader> reader;
         std::mutex active_mutex;
         std::weak_ptr<WriterPresence> active_writer;
+        std::optional<RetainedWriter> retained_writer;
 
         Context(Folder owner, mapped::UnitSpec selected, Process probe,
                 typename MappedTraits::boot boot_source, typename MappedTraits::uuids uuid_source,
@@ -234,12 +251,12 @@ class NativeUnitStorage {
         bool hook_started_ = false;
 
         Writer(std::shared_ptr<Context> context, std::shared_ptr<WriterPresence> presence,
-               std::unique_ptr<Lease> owned)
+               std::unique_ptr<Lease> owned, std::optional<Space> retained)
             : context_(std::move(context)), presence_(std::move(presence)),
               lease_(std::move(owned)),
               proof_(std::make_shared<BorrowedProof>(BorrowedProof{presence_->proof})) {
             proof_->check();
-            open_candidate();
+            open_candidate({}, std::move(retained));
         }
 
         void require_open() const {
@@ -291,7 +308,8 @@ class NativeUnitStorage {
             }
         }
 
-        void open_candidate(std::optional<mapped::SegmentNumber> prepare = {}) {
+        void open_candidate(std::optional<mapped::SegmentNumber> prepare = {},
+                            std::optional<Space> retained = {}) {
             for (;;) {
                 context_->check_process();
                 proof_->check();
@@ -299,10 +317,15 @@ class NativeUnitStorage {
                     context_->access.load(std::memory_order_acquire) == mapped::Access::rebuilding
                         ? mapped::Access::rebuilding
                         : mapped::Access::writer;
-                space_.emplace(context_->private_spaces
-                                   ? context_->private_spaces->begin()
-                                   : Space::open(context_->folder, context_->spec, use,
-                                                 context_->boot, context_->uuids));
+                if (retained) {
+                    space_.emplace(std::move(*retained));
+                    retained.reset();
+                } else {
+                    space_.emplace(context_->private_spaces
+                                       ? context_->private_spaces->begin()
+                                       : Space::open(context_->folder, context_->spec, use,
+                                                     context_->boot, context_->uuids));
+                }
                 const auto checkpoint = context_->private_spaces
                                             ? context_->private_spaces->checkpoint(*space_)
                                             : std::optional<generations::Checkpoint>{};
@@ -338,6 +361,25 @@ class NativeUnitStorage {
                     }
                     prepare = error.segment();
                     drop_candidate();
+                }
+            }
+        }
+
+        void retain_after_publication() noexcept {
+            if constexpr (can_retain_writer) {
+                const auto &journal = presence_->journal;
+                if (!journal || !journal->committed || !journal->file) {
+                    return;
+                }
+                try {
+                    auto head = Space::current_head(space_->context_handle());
+                    if (head.anchor) {
+                        const auto length = journal->file->length();
+                        std::lock_guard held(context_->active_mutex);
+                        context_->retained_writer.emplace(*space_, journal, std::move(head), length);
+                    }
+                } catch (...) {
+                    // Retention is optional. The commit has already succeeded.
                 }
             }
         }
@@ -578,6 +620,7 @@ class NativeUnitStorage {
                         std::invoke(before_visible);
                     });
                     published_ = true;
+                    retain_after_publication();
                     close_writer();
                     writer_.reset();
                     lease_.reset();
@@ -698,15 +741,74 @@ class NativeUnitStorage {
         return active->proof;
     }
 
+    std::shared_ptr<RetainedJournal> active_journal(const std::shared_ptr<Proof> &proof) const {
+        context_->check_process();
+        std::lock_guard held(context_->active_mutex);
+        const auto active = context_->active_writer.lock();
+        return active && active->proof == proof ? active->journal : nullptr;
+    }
+
+    void discard_retained_writer() {
+        std::lock_guard held(context_->active_mutex);
+        context_->retained_writer.reset();
+    }
+
+    std::optional<RetainedWriter> take_retained_writer(const Proof &proof) {
+        context_->check_process();
+        proof.check_exclusive();
+        if (proof.database() != context_->spec.naming.handle.database ||
+            proof.unit() != context_->spec.naming.handle.unit ||
+            proof.purpose() != AuthorityPurpose::unit_writer) {
+            throw AuthorityRefused(AuthorityFault::wrong_purpose);
+        }
+        if constexpr (can_retain_writer) {
+            auto retained = [&] {
+                std::lock_guard held(context_->active_mutex);
+                return std::exchange(context_->retained_writer, std::nullopt);
+            }();
+            if (retained) {
+                try {
+                    const auto &file = *retained->journal->file;
+                    const auto &head = retained->head;
+                    // The same published head alone can miss a writer that made
+                    // its journal durable and died before mapped publication.
+                    if (retained->space.standing() != mapped::Standing::current ||
+                        retained->space.availability() != mapped::Availability::ready ||
+                        Space::current_head(retained->space.context_handle()) != head ||
+                        file.length() != retained->journal_length) {
+                        return {};
+                    }
+                    const auto &anchor = *head.anchor;
+                    const auto preceding = anchor.previous();
+                    const auto previous = preceding
+                        ? std::optional(journal::TransactionId::from_uuid(*preceding))
+                        : std::nullopt;
+                    auto reader = journal::JournalReader<File>::open(file.pin());
+                    if (reader.latest_commit_follows(
+                            journal::JournalPosition::decode(anchor.before()), previous,
+                            journal::TransactionId::from_uuid(anchor.own()),
+                            *retained->journal->committed)) {
+                        return retained;
+                    }
+                } catch (...) {
+                    // The ordinary admission path diagnoses and recovers a changed boundary.
+                }
+            }
+        }
+        return {};
+    }
+
     std::unique_ptr<Writer> begin() {
         context_->check_current();
         return begin_with(context_->authority.unit(context_->spec.naming.handle.database,
                                                    context_->spec.naming.handle.unit));
     }
 
-    std::unique_ptr<Writer> begin_with(Lease lease) {
+    std::unique_ptr<Writer> begin_with(Lease lease, bool retain = false,
+                                       std::optional<RetainedWriter> retained = {}) {
         auto proof = lease.proof_handle();
-        return make_writer(std::move(proof), std::make_unique<Lease>(std::move(lease)));
+        return make_writer(std::move(proof), std::make_unique<Lease>(std::move(lease)),
+                           retain, std::move(retained));
     }
 
     std::unique_ptr<Writer> begin_borrowing(std::shared_ptr<Proof> proof) {
@@ -715,7 +817,8 @@ class NativeUnitStorage {
 
   private:
     std::unique_ptr<Writer> make_writer(std::shared_ptr<Proof> proof,
-                                        std::unique_ptr<Lease> lease) {
+                                        std::unique_ptr<Lease> lease, bool retain = false,
+                                        std::optional<RetainedWriter> retained = {}) {
         context_->check_current();
         if (!proof) {
             throw AuthorityRefused(AuthorityFault::released);
@@ -728,6 +831,13 @@ class NativeUnitStorage {
             throw AuthorityRefused(AuthorityFault::wrong_purpose);
         }
         auto presence = std::make_shared<WriterPresence>(WriterPresence{std::move(proof)});
+        if constexpr (can_retain_writer) {
+            if (retain && !context_->private_spaces &&
+                context_->access.load(std::memory_order_acquire) != mapped::Access::rebuilding) {
+                presence->journal = retained ? std::move(retained->journal)
+                                             : std::make_shared<RetainedJournal>();
+            }
+        }
         {
             std::lock_guard held(context_->active_mutex);
             if (!context_->active_writer.expired()) {
@@ -735,7 +845,8 @@ class NativeUnitStorage {
             }
             context_->active_writer = presence;
         }
-        return std::unique_ptr<Writer>(new Writer(context_, std::move(presence), std::move(lease)));
+        return std::unique_ptr<Writer>(new Writer(context_, std::move(presence), std::move(lease),
+            retained ? std::optional(std::move(retained->space)) : std::nullopt));
     }
 };
 

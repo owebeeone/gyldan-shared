@@ -68,11 +68,20 @@ class NativeOpen {
         files::ProcessIdentity born_;
         std::shared_ptr<void> controller_;
         std::function<std::vector<SealingFailure>()> sealing_;
+        std::function<void()> discard_writer_;
 
         explicit Resources(std::shared_ptr<const Process> process)
             : process_(std::move(process)), born_(process_->current()) {}
 
       public:
+        ~Resources() {
+            try {
+                if (process_->current() == born_ && discard_writer_) {
+                    discard_writer_();
+                }
+            } catch (...) { /* Closing cannot fail while dropping the idle writer. */ }
+        }
+
         std::vector<SealingFailure> sealing_failures() const {
             if (process_->current() != born_) {
                 throw core::StateError(core::StateFault::forked_session);
@@ -268,6 +277,7 @@ class NativeOpen {
                 std::lock_guard held(state->mutex);
                 static_cast<void>(state->open_unit(UnitId::from_uuid(unit), std::move(proof)));
             };
+            supplied.retain_root_writer = !overrides;
             supplied.retirement = [retained = resources] {
                 if (const auto owner = retained.lock()) {
                     owner->retire();
@@ -1915,6 +1925,13 @@ class NativeOpen {
             const auto owner = weak.lock();
             return owner && owner->executor ? owner->executor->failures()
                                             : std::vector<SealingFailure>{};
+        };
+        resources->discard_writer_ = [weak = std::weak_ptr<State>(state)] {
+            if (const auto owner = weak.lock(); owner && owner->factory) {
+                if (const auto root = owner->factory->find(owner->context.root.uuid())) {
+                    root->native.discard_retained_writer();
+                }
+            }
         };
         if (state->context.access == Access::read_write) {
             resources->open_.emplace(state->authority.open(state->context.database));

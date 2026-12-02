@@ -155,6 +155,13 @@ always be made again from them.
   existing segments of its selected active working set (SHR-65); this is
   separate from the database-wide header inventory and does not require a
   blanket body checksum audit or journal replay.
+  Consecutive root transactions in a session may reuse its writable mappings
+  and journal file. Under freshly acquired writer authority, the session must
+  verify the working copy is still current and ready, its published head is
+  unchanged, and the protected journal ends at the last successful commit.
+  A failed check takes ordinary admission and recovery. Only a completed
+  publication renews the cached resources. This shortcut assumes the
+  database's files are managed by Gyldan while its sessions are open.
 - **SHR-14.** Creating a database, interrupted at any instant, leaves either
   nothing that is listed as a database or a database that opens empty. The
   journal exists and is durable before any other file of the database is

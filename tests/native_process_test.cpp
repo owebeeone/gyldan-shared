@@ -255,6 +255,51 @@ void verify_crash(const std::filesystem::path &at, std::string_view boundary) {
     require(root.try_get_store("after-crash") == core::Value::string("new writer"),
             "abrupt exit leaked writer authority or stopped future journal commits");
 }
+
+void write_foreign(const std::filesystem::path &at) {
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    root.start_transaction();
+    root.set_store("value", core::Key::none(), core::Value::string("foreign commit"));
+    root.commit();
+}
+
+void resume_warm_writer(const std::filesystem::path &at, std::string_view boundary) {
+    native_process_stage = "prime a retained writer session";
+    auto opened = s::open(at);
+    auto root = opened.storage->get_handle("main");
+    root.start_transaction();
+    root.set_store("first-writer", core::Key::none(), core::Value::boolean(true));
+    root.commit();
+    auto fixed = root.fixed();
+    const auto prior = root.version().layers().front().change;
+
+    // Pause with the session and its cached files alive, with no active writer.
+    await_release();
+    native_process_stage = "resume the same writer after a foreign transaction";
+    root.start_transaction();
+    const auto expected = boundary == "clean"   ? "foreign commit"
+                          : boundary == "built" ? "published"
+                                                : "committed after crash";
+    require(root.try_get_store("value") == core::Value::string(expected),
+            "retained writer did not observe the recovered foreign writer state");
+    root.set_store("warm-resumed", core::Key::none(), core::Value::boolean(true));
+    root.commit();
+    const auto base = boundary == "built" ? prior : prior.next();
+    require(root.version().layers().front().change == base.next(),
+            "retained writer published against the wrong change");
+    require(fixed.try_get_store("value") == core::Value::string("published") &&
+                !fixed.try_get_store("warm-resumed"),
+            "retained writer changed its fixed snapshot");
+}
+
+void verify_warm_reopen(const std::filesystem::path &at) {
+    auto opened = s::open(at, s::Access::read_only);
+    auto root = opened.storage->get_handle("main");
+    require(root.try_get_store("first-writer") == core::Value::boolean(true) &&
+                root.try_get_store("warm-resumed") == core::Value::boolean(true),
+            "retained writer commit did not survive reopen");
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -285,6 +330,12 @@ int main(int argc, char **argv) {
             crash_commit(at, std::string_view(action).substr(6));
         } else if (action.starts_with("verify-crash-")) {
             verify_crash(at, std::string_view(action).substr(13));
+        } else if (action == "write-foreign") {
+            write_foreign(at);
+        } else if (action.starts_with("resume-warm-after-")) {
+            resume_warm_writer(at, std::string_view(action).substr(18));
+        } else if (action == "verify-warm-reopen") {
+            verify_warm_reopen(at);
         } else {
             throw std::runtime_error("unknown native process worker mode");
         }

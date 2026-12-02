@@ -70,6 +70,7 @@ class NativeFactory {
         std::function<std::optional<typename Native::PrivateSpaces>(const mapped::UnitSpec &)>
             private_spaces{};
         std::function<typename Native::View(core::Uuid, const Native *)> migration_assessment{};
+        bool retain_root_writer = false;
     };
 
   private:
@@ -417,12 +418,18 @@ class NativeFactory {
                                                       entry_->native.spec().naming.handle.unit);
                     }();
                     held.unlock();
-                    if (owner_->context.before_write) {
-                        owner_->context.before_write(
-                            entry_->native.spec().naming.handle.unit.uuid(), lease.proof_handle());
+                    const auto unit = entry_->native.spec().naming.handle.unit;
+                    // Reuse is limited to the public root writer. Borrowed,
+                    // recovery and child writers follow ordinary admission.
+                    const bool retain = owner_->context.retain_root_writer &&
+                                        entry_->native.spec().naming.handle.parents.empty();
+                    auto retained = retain ? entry_->native.take_retained_writer(lease.held_lock())
+                                           : std::nullopt;
+                    if (!retained && owner_->context.before_write) {
+                        owner_->context.before_write(unit.uuid(), lease.proof_handle());
                     }
                     owner_->context.session->check_write();
-                    return entry_->native.begin_with(std::move(lease));
+                    return entry_->native.begin_with(std::move(lease), retain, std::move(retained));
                 }();
                 return std::make_unique<Writer>(owner_, entry_, std::move(native));
             } catch (const files::IoError &) {
@@ -510,6 +517,7 @@ class NativeFactory {
                     static_cast<void>(id);
                     std::lock_guard unit_held(entry->mutex);
                     entry->creation_lease.reset();
+                    entry->native.discard_retained_writer();
                 }
             }
             if (state_->context.retirement) {
@@ -745,8 +753,9 @@ class NativeFactory {
         if (!proof) {
             proof = entry->native.active_proof();
         }
+        auto retained = entry->native.active_journal(proof);
         return {state_->context.folder, entry->journal.name, std::move(proof),
-                state_->context.process};
+                state_->context.process, std::move(retained)};
     }
 
     std::vector<UnitOpened> opened() const {

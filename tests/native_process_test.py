@@ -96,6 +96,19 @@ try:
         run("seed", case)
         finish(spawn("crash-" + boundary, case), expected=91)
         run("verify-crash-" + boundary, case)
+    for boundary in ("clean", "built", "durable", "visible"):
+        case = at / ("warm-" + boundary)
+        (case / ".gyldan").mkdir(parents=True)
+        run("seed", case)
+        holder = spawn("resume-warm-after-" + boundary, case)
+        ready(holder)
+        if boundary == "clean":
+            run("write-foreign", case)
+        else:
+            finish(spawn("crash-" + boundary, case), expected=91)
+        finish(holder, "release\n")
+        holder = None
+        run("verify-warm-reopen", case)
 finally:
     if holder is not None:
         kill(holder)
@@ -106,4 +119,4 @@ finally:
     shutil.rmtree(target, onerror=remove_readonly)
 
 print("Native Shared process exclusion, migration reservations, independent units, "
-      "inherited lifetime and abrupt commit recovery passed")
+      "inherited lifetime, abrupt commit recovery and warm writer handoffs passed")

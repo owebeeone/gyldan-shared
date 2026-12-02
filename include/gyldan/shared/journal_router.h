@@ -5,6 +5,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <gyldan/shared/authority.h>
@@ -12,6 +13,13 @@
 #include <gyldan/shared/session.h>
 
 namespace gyldan::shared {
+
+// Owned by one storage writer. A clean publication may retain the file for
+// the next writer, but every journal adapter still borrows its own lease.
+template <class File> struct WriterJournal {
+    std::optional<File> file;
+    std::optional<journal::JournalPosition> committed;
+};
 
 template <class Folder, class Proof, class Process> struct JournalBinding {
     using folder_type = Folder;
@@ -21,6 +29,7 @@ template <class Folder, class Proof, class Process> struct JournalBinding {
     files::FileName filename;
     std::shared_ptr<Proof> proof;
     std::shared_ptr<const Process> process;
+    std::shared_ptr<WriterJournal<typename Folder::file>> writer_journal{};
 };
 
 // Diagnostics must be nonthrowing. Keeping this sink separate from the native
@@ -175,6 +184,13 @@ class JournalRouter {
                                      true});
                     throw engine::JournalError(engine::JournalPhase::commit, confirmed);
                 }
+                if (binding_->writer_journal) {
+                    try {
+                        binding_->writer_journal->committed = adapter_.position();
+                    } catch (...) {
+                        // Recording an optional receipt cannot fail a durable commit.
+                    }
+                }
             }
             return result;
         }
@@ -284,10 +300,21 @@ class JournalRouter {
             }
             state_->recovery.insert_or_assign(nominated_unit, recovery);
         }
-        auto adapter =
-            Adapter::open(binding->folder.open(binding->filename, {files::FileAccess::read_write}),
-                          *binding->proof, *binding->process, Reopen{binding}, nominated_unit,
-                          state_->options, state_->failure);
+        auto file = [&] {
+            if constexpr (files::PinnableFile<typename Folder::file>) {
+                if (auto &retained = binding->writer_journal) {
+                    retained->committed.reset();
+                    if (!retained->file) {
+                        retained->file.emplace(Reopen{binding}());
+                    }
+                    return retained->file->pin();
+                }
+            }
+            return Reopen{binding}();
+        }();
+        auto adapter = Adapter::open(std::move(file), *binding->proof, *binding->process,
+                                     Reopen{binding}, nominated_unit, state_->options,
+                                     state_->failure);
         auto native = adapter.begin(nominated_unit, transaction);
         return Attempt(state_, std::move(binding), std::move(adapter), std::move(native),
                        nominated_unit, transaction, std::move(recovery));

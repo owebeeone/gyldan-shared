@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <gyldan/shared/shared.h>
 
 namespace {
@@ -91,6 +92,12 @@ struct FaultTraits : s::DiskTraits {
 enum class OpenLeaseFailure { upgrade, upgrade_and_reacquisition, downgrade };
 
 struct FaultOperations : f::detail::NativeOperations {
+    struct WriteOpens {
+        std::size_t inventories = 0;
+        std::size_t journal = 0;
+        std::size_t mapped = 0;
+    };
+
     struct ReopenFault {
         std::filesystem::path name;
         std::filesystem::path scan_marker;
@@ -111,11 +118,27 @@ struct FaultOperations : f::detail::NativeOperations {
     };
 
     inline static bool fail_append = false;
+    inline static thread_local std::optional<WriteOpens> write_opens;
     inline static thread_local ReopenFault *reopen_fault = nullptr;
     inline static thread_local OpenLeaseFault *open_lease_fault = nullptr;
 
+    static std::vector<std::filesystem::path> entries(const folder_handle &folder) {
+        if (write_opens) {
+            ++write_opens->inventories;
+        }
+        return f::detail::NativeOperations::entries(folder);
+    }
+
     static file_handle open_file(const folder_handle &folder, const std::filesystem::path &name,
                                  f::OpenOptions options) {
+        if (write_opens && options.access == f::FileAccess::read_write) {
+            const auto extension = name.extension();
+            if (extension == ".jrnl") {
+                ++write_opens->journal;
+            } else if (extension == ".gyldan") {
+                ++write_opens->mapped;
+            }
+        }
         if (reopen_fault && reopen_fault->name == name &&
             options.access == f::FileAccess::read_write) {
             if (!reopen_fault->triggered) {
@@ -227,6 +250,55 @@ struct Fixture {
         child = root.create_handle(child_mode).uuid();
     }
 };
+
+void consecutive_commits_reuse_writable_files_until_rollback() {
+    Fixture fixture;
+    FaultIoTraits::folders folders;
+    auto opened =
+        s::Database<FaultIoTraits>::open(folders, f::FolderPath::from_native(fixture.place.path));
+    auto root = opened.storage->get_handle("main");
+    const auto begin = [&] {
+        FaultOperations::write_opens.emplace();
+        root.start_transaction();
+        const auto opens = *FaultOperations::write_opens;
+        FaultOperations::write_opens.reset();
+        return opens;
+    };
+    const auto put = [&](const char *value) {
+        root.set(fixture.item, "payload", core::Key::none(), core::Value::string(value));
+    };
+
+    fixture_phase = "ordinary commit retains the opened writable files";
+    const auto cold = begin();
+    put("first");
+    root.commit();
+    const auto warm = begin();
+    require(cold.inventories > 0 && warm.inventories == 0,
+            "consecutive writer scanned the catalog directory");
+    require(cold.mapped > 0 && warm.mapped == 0, "consecutive writer reopened the mapped working set");
+    require(cold.journal > 0 && warm.journal == 0, "consecutive writer reopened the writable journal");
+    put("second");
+    root.commit();
+
+    fixture_phase = "rollback discards pending values and retained writable files";
+    static_cast<void>(begin());
+    put("rolled back");
+    root.rollback();
+    const auto after_rollback = begin();
+    require(after_rollback.inventories > 0 && after_rollback.mapped > 0 &&
+                after_rollback.journal > 0,
+            "rollback did not restore ordinary writer admission");
+    require(root.get(fixture.item, "payload") == core::Value::string("second"),
+            "a writer after rollback observed an abandoned value");
+    put("third");
+    root.commit();
+
+    fixture_phase = "durable value from consecutive commits survives reopen";
+    auto reopened = s::open(fixture.place.path, s::Access::read_only);
+    require(reopened.storage->get_handle("main").get(fixture.item, "payload") ==
+                core::Value::string("third"),
+            "consecutive commits lost the latest value on reopen");
+}
 
 void rebuild_open_lease_failure_retires_only_after_authority_is_lost(OpenLeaseFailure failure) {
     Fixture fixture;
@@ -982,6 +1054,7 @@ void receipt_finalization_failure_repairs_the_native_journal() {
 
 int main() {
     try {
+        consecutive_commits_reuse_writable_files_until_rollback();
         rebuild_open_lease_failure_retires_only_after_authority_is_lost(OpenLeaseFailure::upgrade);
         rebuild_open_lease_failure_retires_only_after_authority_is_lost(
             OpenLeaseFailure::upgrade_and_reacquisition);
