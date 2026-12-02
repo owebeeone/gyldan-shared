@@ -68,6 +68,7 @@ class NativeUnitStorage {
     using InternId = typename Backend::InternId;
     using KeyView = typename Backend::KeyView;
     using Bytes = typename Backend::Bytes;
+    using FreshRow = typename Backend::FreshRow;
     using Row = typename Backend::Row;
     using Record = typename Backend::Record;
     using View = typename Backend::View;
@@ -209,7 +210,7 @@ class NativeUnitStorage {
   public:
     class Writer {
         friend class NativeUnitStorage;
-        enum class OperationKind { intern, put, erase, record };
+        enum class OperationKind { intern, put, put_fresh, erase, record };
 
         struct Operation {
             OperationKind kind;
@@ -217,6 +218,7 @@ class NativeUnitStorage {
             std::vector<std::byte> value;
             std::optional<InternId> intern;
             std::optional<engine::RecordNumber> record;
+            std::unique_ptr<std::vector<FreshRow>> rows{};
         };
 
         struct InternKeyHash {
@@ -393,6 +395,10 @@ class NativeUnitStorage {
                 writer_->put(operation.key, operation.value);
                 return {};
             }
+            case OperationKind::put_fresh: {
+                writer_->put_fresh(*operation.rows);
+                return {};
+            }
             case OperationKind::erase: {
                 static_cast<void>(writer_->erase(operation.key));
                 return {};
@@ -566,6 +572,13 @@ class NativeUnitStorage {
                                        {bytes.begin(), bytes.end()},
                                        {},
                                        {}}));
+        }
+
+        void put_fresh(std::vector<FreshRow> rows) {
+            std::ranges::sort(rows, {}, &FreshRow::first);
+            auto retained = std::make_unique<std::vector<FreshRow>>(std::move(rows));
+            static_cast<void>(
+                execute({OperationKind::put_fresh, {}, {}, {}, {}, std::move(retained)}));
         }
 
         bool erase(KeyView key) {

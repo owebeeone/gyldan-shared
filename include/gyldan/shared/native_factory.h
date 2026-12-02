@@ -283,6 +283,8 @@ class NativeFactory {
             }
 
           public:
+            using FreshRow = typename Native::FreshRow;
+
             Writer(std::shared_ptr<State> owner, std::shared_ptr<Entry> entry,
                    std::unique_ptr<typename Native::Writer> native)
                 : owner_(std::move(owner)), entry_(std::move(entry)), native_(std::move(native)) {}
@@ -313,6 +315,10 @@ class NativeFactory {
 
             void put(KeyView key, Bytes value) {
                 use([&] { native_->put(key, value); });
+            }
+
+            void put_fresh(std::vector<FreshRow> rows) {
+                use([&] { native_->put_fresh(std::move(rows)); });
             }
 
             bool erase(KeyView key) {
