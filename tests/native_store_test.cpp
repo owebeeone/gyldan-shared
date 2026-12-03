@@ -837,6 +837,45 @@ void intern_batch_survives_segment_rollover_and_detects_replay_mismatch() {
                 "failed intern_batch replay published changes");
     }
 }
+
+void failed_intern_batch_can_retry_and_abort() {
+    Fixture fixture;
+    const auto selected = specification();
+    Native storage(fixture.folder, selected);
+    auto tx = storage.begin();
+    const std::string cached = "cached-before-batch";
+    const auto first = tx->intern(bytes(cached));
+    const std::string oversized(
+        static_cast<std::size_t>(b::NumberAccess::raw(selected.capacity)), 'x');
+    std::vector<std::string> fresh;
+    for (unsigned i = 0; i < 160; ++i) {
+        fresh.push_back("retry-batch-" + std::to_string(i));
+    }
+    std::vector<Native::KeyView> keys{bytes(oversized), bytes(cached)};
+    for (const auto &key : fresh) {
+        keys.push_back(bytes(key));
+    }
+
+    bool refused = false;
+    try {
+        static_cast<void>(tx->intern_batch(keys));
+    } catch (const gyldan::store::AllocationRefused &error) {
+        refused = error.fault() == gyldan::store::AllocationFault::too_large;
+    }
+    require(refused, "intern_batch accepted an oversized key");
+
+    const auto retried = tx->intern_batch(std::span(keys).subspan(1));
+    require(retried.size() == fresh.size() + 1 && retried.front().id == first &&
+                !retried.front().created,
+            "failed intern_batch lost a previously cached key");
+    for (std::size_t i = 1; i < retried.size(); ++i) {
+        require(retried[i].created && gyldan::engine::InternIdCodec::to_external(retried[i].id) ==
+                    gyldan::engine::InternIdCodec::to_external(first) + i,
+                "failed intern_batch consumed an identity or left a cached placeholder");
+    }
+    tx->abort();
+    require(storage.latest().empty(), "aborted batch retry published intern mappings");
+}
 } // namespace
 
 int main() {
@@ -854,6 +893,7 @@ int main() {
         caller_authority_spans_multiple_replay_publications();
         native_head_keeps_journal_anchor_across_capacity_retries();
         intern_batch_survives_segment_rollover_and_detects_replay_mismatch();
+        failed_intern_batch_can_retry_and_abort();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

@@ -672,6 +672,11 @@ class NativeUnitStorage {
             if (miss_keys->empty()) {
                 return results;
             }
+            if (miss_keys->size() > ids.max_size() - ids.size()) {
+                throw std::length_error("intern cache capacity exhausted");
+            }
+            // Keep saved iterators valid through all placeholder insertions.
+            ids.reserve(ids.size() + miss_keys->size());
             std::vector<typename InternIds::iterator> inserted;
             inserted.reserve(miss_keys->size());
             try {
