@@ -727,6 +727,116 @@ void native_head_keeps_journal_anchor_across_capacity_retries() {
     require(root.head().anchor == anchor && text(*view.get(bytes("anchor-0"))) == payload,
             "later anchor staging changed a retained snapshot");
 }
+
+void intern_batch_survives_segment_rollover_and_detects_replay_mismatch() {
+    // 1. Rollover mid-intern_batch across small segments replays identically and commits cleanly.
+    {
+        Fixture fixture;
+        auto selected = specification(30);
+        fixture.create(selected);
+        Native storage(fixture.folder, selected);
+        auto tx = storage.begin();
+        const std::string pad(2048, 'k');
+        std::vector<std::string> storage_keys;
+        storage_keys.reserve(160);
+        for (unsigned i = 0; i < 160; ++i) {
+            storage_keys.push_back("batch-" + std::to_string(i) + "-" + pad);
+        }
+        std::vector<Native::KeyView> views;
+        views.reserve(storage_keys.size() + 1);
+        for (const auto &k : storage_keys) {
+            views.push_back(bytes(k));
+        }
+        // Repeat the first key at the end to verify within-batch dedup + created=false.
+        views.push_back(bytes(storage_keys.front()));
+        const auto res = tx->intern_batch(views);
+        require(res.size() == views.size(), "native intern_batch wrong result count");
+        require(res.front().created && !res.back().created && res.front().id == res.back().id,
+                "native intern_batch within-batch dedup wrong");
+        // Second call must hit cache with created=false and identical IDs.
+        const auto cached = tx->intern_batch(views);
+        for (std::size_t i = 0; i < res.size(); ++i) {
+            require(cached[i].id == res[i].id && !cached[i].created,
+                    "native intern_batch cache hit returned wrong id or created flag");
+        }
+        const auto published = tx->commit();
+        for (std::size_t i = 0; i < storage_keys.size(); ++i) {
+            require(published.find_intern(bytes(storage_keys[i])) == res[i].id,
+                    "committed native intern_batch mapping lost after rollover");
+        }
+    }
+
+    // 2. Injected replay InternId mismatch on intern_batch closes the writer without publication.
+    {
+        Fixture fixture;
+        const auto source = specification(31);
+        const auto replacement = specification(32);
+        fixture.create(source);
+        fixture.create(replacement);
+        Native original(fixture.folder, source);
+        Native alternate(fixture.folder, replacement);
+        const auto seed = [](Native &storage, const std::string &first_key,
+                             const std::string &second_key) {
+            auto tx = storage.begin();
+            static_cast<void>(tx->intern(bytes(first_key)));
+            static_cast<void>(tx->intern(bytes(second_key)));
+            static_cast<void>(tx->commit());
+            auto next = storage.begin();
+            const auto mark = next->allocation_mark();
+            next->abort();
+            return mark;
+        };
+        const auto mark_a = seed(original, "alpha-key", "beta-key");
+        const auto mark_b = seed(alternate, "beta-key", "alpha-key");
+        require(mark_a == mark_b, "intern_batch mismatch test marks differed");
+        const auto original_view = original.latest();
+        const auto alternate_view = alternate.latest();
+
+        Native::AuthorityType authority(fixture.folder);
+        const auto replacement_lease =
+            authority.unit(replacement.naming.handle.database, replacement.naming.handle.unit);
+        replacement_lease.proof_handle()->check_exclusive();
+        unsigned candidates = 0;
+        Native observed(fixture.folder, source, {}, {}, {}, m::Access::rebuilding,
+                        Native::PrivateSpaces{
+                            [&] { return Space::open(fixture.folder, source, m::Access::reader); },
+                            [&] {
+                                return Space::open(fixture.folder,
+                                                   ++candidates == 1 ? source : replacement,
+                                                   m::Access::writer);
+                            },
+                            [](const Space &) { return std::nullopt; }});
+        auto tx = observed.begin();
+        const std::string alpha_key = "alpha-key";
+        const std::string gamma_key = "gamma-key";
+        const std::array<Native::KeyView, 2> keys{bytes(alpha_key), bytes(gamma_key)};
+        const auto initial_res = tx->intern_batch(keys);
+        require(candidates == 1 && !initial_res[0].created && initial_res[1].created,
+                "initial intern_batch flags wrong");
+        bool mismatch = false;
+        try {
+            const std::string payload(48000, 'm');
+            for (unsigned index = 0; index < 6; ++index) {
+                tx->put(bytes("entry-" + std::to_string(index)), bytes(payload));
+            }
+        } catch (const b::Damaged &error) {
+            mismatch = error.reason() == b::Damage::inconsistent &&
+                       std::string_view(error.what()).find("native retry changed intern identity") !=
+                           std::string_view::npos;
+        }
+        require(candidates == 2 && mismatch, "intern_batch retry did not detect ID mismatch");
+        bool closed = false;
+        try {
+            static_cast<void>(tx->commit());
+        } catch (const gyldan::store::InvalidTransaction &) {
+            closed = true;
+        }
+        require(closed, "failed intern_batch replay left writer open");
+        require(original.latest().generation() == original_view.generation() &&
+                    alternate.latest().generation() == alternate_view.generation(),
+                "failed intern_batch replay published changes");
+    }
+}
 } // namespace
 
 int main() {
@@ -743,6 +853,7 @@ int main() {
         admission_failure_and_throwing_hook_do_not_publish();
         caller_authority_spans_multiple_replay_publications();
         native_head_keeps_journal_anchor_across_capacity_retries();
+        intern_batch_survives_segment_rollover_and_detects_replay_mismatch();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

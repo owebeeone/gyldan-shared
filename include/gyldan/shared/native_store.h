@@ -66,6 +66,7 @@ class NativeUnitStorage {
     using Base = generations::GenerationStore<Space, BorrowedProof>;
     using Backend = engine::ConfiguredUnitStorage<Base>;
     using InternId = typename Backend::InternId;
+    using InternResult = typename Backend::InternResult;
     using KeyView = typename Backend::KeyView;
     using Bytes = typename Backend::Bytes;
     using FreshRow = typename Backend::FreshRow;
@@ -210,7 +211,7 @@ class NativeUnitStorage {
   public:
     class Writer {
         friend class NativeUnitStorage;
-        enum class OperationKind { intern, put, put_fresh, erase, record };
+        enum class OperationKind { intern, intern_batch, put, put_fresh, erase, record };
 
         struct Operation {
             OperationKind kind;
@@ -219,6 +220,8 @@ class NativeUnitStorage {
             std::optional<InternId> intern;
             std::optional<engine::RecordNumber> record;
             std::unique_ptr<std::vector<FreshRow>> rows{};
+            std::unique_ptr<std::vector<std::vector<std::byte>>> intern_keys{};
+            std::unique_ptr<std::vector<InternId>> intern_results{};
         };
 
         struct InternKeyHash {
@@ -391,6 +394,26 @@ class NativeUnitStorage {
             case OperationKind::intern: {
                 return writer_->intern(operation.key);
             }
+            case OperationKind::intern_batch: {
+                std::vector<KeyView> views;
+                views.reserve(operation.intern_keys->size());
+                for (const auto &item : *operation.intern_keys) {
+                    views.emplace_back(item);
+                }
+                const auto replayed = writer_->intern_batch(views);
+                if (!operation.intern_results ||
+                    replayed.size() != operation.intern_results->size()) {
+                    throw base::Damaged(base::Damage::inconsistent,
+                                        "native retry changed intern identity");
+                }
+                for (std::size_t i = 0; i < replayed.size(); ++i) {
+                    if (replayed[i].id != (*operation.intern_results)[i]) {
+                        throw base::Damaged(base::Damage::inconsistent,
+                                            "native retry changed intern identity");
+                    }
+                }
+                return {};
+            }
             case OperationKind::put: {
                 writer_->put(operation.key, operation.value);
                 return {};
@@ -465,6 +488,43 @@ class NativeUnitStorage {
                     operation.intern = result;
                     operations_.push_back(std::move(operation));
                     return result;
+                } catch (const mapped::DatabaseRefused &error) {
+                    if (error.reason() != mapped::Refusal::preparation_required ||
+                        !error.segment()) {
+                        throw;
+                    }
+                    restore(error.segment());
+                }
+            }
+        }
+
+        std::vector<InternResult>
+        execute_intern_batch(std::unique_ptr<std::vector<std::vector<std::byte>>> keys) {
+            require_open();
+            if (operations_.size() == operations_.capacity()) {
+                const auto capacity = operations_.capacity();
+                const auto grown = capacity > operations_.max_size() / 2
+                                       ? operations_.max_size()
+                                       : std::max(first_operation_capacity, capacity * 2);
+                operations_.reserve(std::max(capacity + 1, grown));
+            }
+            std::vector<KeyView> views;
+            views.reserve(keys->size());
+            for (const auto &item : *keys) {
+                views.emplace_back(item);
+            }
+            auto recorded_ids = std::make_unique<std::vector<InternId>>();
+            recorded_ids->reserve(views.size());
+            for (;;) {
+                try {
+                    auto results = writer_->intern_batch(views);
+                    recorded_ids->clear();
+                    for (const auto &item : results) {
+                        recorded_ids->push_back(item.id);
+                    }
+                    operations_.push_back(Operation{OperationKind::intern_batch, {}, {}, {}, {}, {},
+                                                    std::move(keys), std::move(recorded_ids)});
+                    return results;
                 } catch (const mapped::DatabaseRefused &error) {
                     if (error.reason() != mapped::Refusal::preparation_required ||
                         !error.segment()) {
@@ -561,6 +621,78 @@ class NativeUnitStorage {
             } catch (...) {
                 if (!closed_) {
                     ids.erase(entry);
+                }
+                throw;
+            }
+        }
+
+        std::vector<InternResult> intern_batch(std::span<const KeyView> keys) {
+            require_open();
+            std::vector<InternResult> results;
+            results.reserve(keys.size());
+            if (keys.empty()) {
+                return results;
+            }
+            if (!intern_ids_) {
+                intern_ids_.emplace();
+            }
+            auto &ids = *intern_ids_;
+            const auto as_text = [](KeyView key) noexcept -> std::string_view {
+                return key.empty() ? std::string_view{}
+                                   : std::string_view(reinterpret_cast<const char *>(key.data()),
+                                                      key.size());
+            };
+            auto miss_keys = std::make_unique<std::vector<std::vector<std::byte>>>();
+            std::unordered_map<std::string_view, std::size_t, InternKeyHash, std::equal_to<>>
+                batch_index;
+            struct PendingSlot {
+                std::size_t result_index;
+                std::size_t miss_index;
+                bool first_in_batch;
+            };
+            std::vector<PendingSlot> pending_slots;
+            const auto placeholder = engine::InternIdCodec::from_external(1);
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                const auto key = keys[i];
+                const auto encoded = as_text(key);
+                if (const auto found = ids.find(encoded); found != ids.end()) {
+                    results.push_back({found->second.value(), false});
+                    continue;
+                }
+                results.push_back({placeholder, false});
+                if (const auto dup = batch_index.find(encoded); dup != batch_index.end()) {
+                    pending_slots.push_back({i, dup->second, false});
+                    continue;
+                }
+                const auto miss_idx = miss_keys->size();
+                miss_keys->emplace_back(key.begin(), key.end());
+                batch_index.emplace(encoded, miss_idx);
+                pending_slots.push_back({i, miss_idx, true});
+            }
+            if (miss_keys->empty()) {
+                return results;
+            }
+            std::vector<typename InternIds::iterator> inserted;
+            inserted.reserve(miss_keys->size());
+            try {
+                for (const auto &item : *miss_keys) {
+                    const auto encoded = as_text(item);
+                    inserted.push_back(ids.try_emplace(std::string(encoded), std::nullopt).first);
+                }
+                const auto resolved = execute_intern_batch(std::move(miss_keys));
+                for (std::size_t k = 0; k < inserted.size(); ++k) {
+                    inserted[k]->second = resolved[k].id;
+                }
+                for (const auto &slot : pending_slots) {
+                    const auto &res = resolved[slot.miss_index];
+                    results[slot.result_index] = {res.id, slot.first_in_batch && res.created};
+                }
+                return results;
+            } catch (...) {
+                if (!closed_) {
+                    for (const auto &entry : inserted) {
+                        ids.erase(entry);
+                    }
                 }
                 throw;
             }

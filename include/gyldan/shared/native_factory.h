@@ -284,6 +284,7 @@ class NativeFactory {
 
           public:
             using FreshRow = typename Native::FreshRow;
+            using InternResult = typename Native::InternResult;
 
             Writer(std::shared_ptr<State> owner, std::shared_ptr<Entry> entry,
                    std::unique_ptr<typename Native::Writer> native)
@@ -311,6 +312,10 @@ class NativeFactory {
 
             auto intern(KeyView key) {
                 return use([&] { return native_->intern(key); });
+            }
+
+            auto intern_batch(std::span<const KeyView> keys) {
+                return use([&] { return native_->intern_batch(keys); });
             }
 
             void put(KeyView key, Bytes value) {
