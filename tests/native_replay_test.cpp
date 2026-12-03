@@ -353,7 +353,7 @@ void decoding_refusals_and_limits() {
         auto limits = core::DecodeLimits{};
         limits.record_bytes = b::ByteCount::bytes(1);
         auto stream = Fixture::Stream::open(fixture.read_file(), owner(), {}, limits);
-        refused(s::Refusal::journal_invalid,
+        refused(s::Refusal::journal_decode_limit,
                 [&] { stream.for_each([](const auto &, const auto &) {}); });
     }
     {

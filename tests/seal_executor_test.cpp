@@ -11,9 +11,9 @@ namespace f = gyldan::files;
 namespace b = gyldan::base;
 namespace c = gyldan::catalog;
 namespace m = gyldan::mapped;
-const auto first = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000001"));
-const auto second = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000002"));
-const auto fixture_database_id = c::DatabaseId::from_uuid(first.uuid());
+const auto first_unit = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000001"));
+const auto second_unit = c::UnitId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000002"));
+const auto fixture_database_id = c::DatabaseId::from_uuid(first_unit.uuid());
 
 void require(bool value, const char *message) {
     if (!value) {
@@ -82,8 +82,8 @@ void tickets_gate_independent_publications() {
     Fixture fixture;
     Executor executor(fixture.folder, fixture_database_id, fixture.process);
     Space early, late;
-    auto first_ticket = executor.admit(first, early);
-    auto second_ticket = executor.admit(second, late);
+    auto first_ticket = executor.admit(first_unit, early);
+    auto second_ticket = executor.admit(second_unit, late);
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     require(early.job->visits == 0 && late.job->visits == 0,
             "staged unpublished work reached the worker");
@@ -101,9 +101,9 @@ void exclusion_replacement_and_faults_are_background_only() {
     Fixture fixture;
     Executor executor(fixture.folder, fixture_database_id, fixture.process);
     s::Authority<f::MemoryFolder, f::FixedProcess> authority(fixture.folder, *fixture.process);
-    auto exclusion = authority.unit(fixture_database_id, first, c::LockPurpose::seal_job);
+    auto exclusion = authority.unit(fixture_database_id, first_unit, c::LockPurpose::seal_job);
     Space delayed;
-    auto ticket = executor.admit(first, delayed);
+    auto ticket = executor.admit(first_unit, delayed);
     ticket->finished();
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     require(delayed.job->visits == 0, "worker ignored replacement's seal-job exclusion");
@@ -111,13 +111,13 @@ void exclusion_replacement_and_faults_are_background_only() {
     exclusion.release();
     Space retry;
     retry.job->fail_once = true;
-    auto recoverable = executor.admit(second, retry);
+    auto recoverable = executor.admit(second_unit, retry);
     recoverable->finished();
     eventually([&] { return retry.job->completed == 1; },
                "failed seal job was not retained for retry");
     require(delayed.job->visits == 0, "retired working set was sealed by an old job");
     const auto failures = executor.failures();
-    require(failures.size() == 1 && failures.front().unit == second &&
+    require(failures.size() == 1 && failures.front().unit == second_unit &&
                 failures.front().stage == s::SealingStage::body_or_seal,
             "background failure lost its independent unit/phase diagnostic");
     bool exact = false;
@@ -136,7 +136,7 @@ void every_idle_handoff_makes_progress_without_another_publication() {
     // publication is allowed to rescue a lost completion notification.
     for (unsigned handoff = 0; handoff != 128; ++handoff) {
         Space job;
-        auto ticket = executor.admit(first, job);
+        auto ticket = executor.admit(first_unit, job);
         std::thread completion([ticket] {
             ticket->finished();
             ticket->finished();
