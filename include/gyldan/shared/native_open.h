@@ -487,13 +487,32 @@ class NativeOpen {
             return ReplaySource(std::move(adapter), read);
         }
 
-        static std::optional<RecoveryAnchor> represented(typename Storage::View view) {
+        static std::optional<RecoveryAnchor> represented(const typename Storage::View &view) {
             if (const auto link = engine::ModelLayout<Storage>::publication(view)) {
                 const auto prior = JournalPublication::decode(link->prior);
                 return RecoveryAnchor{prior.before, prior.previous,
                                       journal::TransactionId::from_uuid(link->attempt)};
             }
             return {};
+        }
+
+        template <class Read> static decltype(auto) read_derived(Read &&read) {
+            try {
+                return std::forward<Read>(read)();
+            } catch (const base::Damaged &) {
+                throw DerivedRepair{};
+            } catch (const generations::InvalidPointer &) {
+                throw DerivedRepair{};
+            } catch (const store::InvalidReference &) {
+                throw DerivedRepair{};
+            } catch (const mapped::DatabaseRefused &error) {
+                if (error.reason() == mapped::Refusal::damaged ||
+                    error.reason() == mapped::Refusal::missing ||
+                    error.reason() == mapped::Refusal::wrong_length) {
+                    throw DerivedRepair{};
+                }
+                throw;
+            }
         }
 
         MigrationInspection inspect_migration_unit(UnitId unit,
@@ -512,12 +531,16 @@ class NativeOpen {
                 auto storage = existing ? *existing : typename Factory::Native(
                                      context.folder, admission.spec, *context.process,
                                      context.boot, context.uuids, mapped::Access::reader);
-                auto captured = storage.latest();
+                auto captured = storage.latest_checked();
                 const auto saved = represented(captured);
                 WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(),
                                                   saved);
                 verify_assessment_journal(admission.journal, saved);
                 return {std::move(admission), std::move(storage), std::move(captured)};
+            } catch (const generations::InvalidPointer &) {
+                std::throw_with_nested(core::StateError(core::StateFault::migration_scan_incomplete));
+            } catch (const store::InvalidReference &) {
+                std::throw_with_nested(core::StateError(core::StateFault::migration_scan_incomplete));
             } catch (const std::runtime_error &) {
                 // No recovery or loss-of-admission side effect is initiated by a scan.
                 std::throw_with_nested(core::StateError(core::StateFault::migration_scan_incomplete));
@@ -554,20 +577,35 @@ class NativeOpen {
             }
         }
 
-        Engine owner(UnitId unit, const Storage &storage) {
-            return owner(unit, storage, *factory);
-        }
-
-        Engine owner(UnitId unit, const Storage &storage, const Factory &binding) {
+        Engine owner(UnitId unit, const Storage &storage, const typename Storage::View &captured,
+                     const Factory &binding) {
             Engine result(context.database.uuid(), binding);
             auto root = unit == context.root ? storage : binding.open(context.root.uuid());
-            if (!root.latest().empty()) {
-                result.adopt(std::move(root));
+            auto root_view = unit == context.root ? captured : root.latest_checked();
+            if (!root_view.empty()) {
+                result.adopt(std::move(root), std::move(root_view));
             }
             if (unit != context.root) {
                 result.ensure_required_unit(unit.uuid());
             }
             return result;
+        }
+
+        std::pair<UnitAdmission, std::optional<Engine>> open_published(UnitId unit,
+                                                                      UnitAdmission admission) {
+            std::optional<Engine> engine;
+            try {
+                read_derived([&] {
+                    auto [storage, captured] = factory->admit_checked(admission);
+                    if (unit == context.root && !exposed) {
+                        engine.emplace(owner(unit, storage, captured, *factory));
+                    }
+                });
+            } catch (const DerivedRepair &) {
+                throw DatabaseRefused(Refusal::not_trusted, unit);
+            }
+            admitted.insert_or_assign(unit, admission);
+            return {std::move(admission), std::move(engine)};
         }
 
         Factory
@@ -617,9 +655,7 @@ class NativeOpen {
                     return spec.naming.handle.unit == selected ? overrides : std::nullopt;
                 };
             }
-            Factory result(std::move(supplied));
-            static_cast<void>(result.admit(std::move(admission)));
-            return result;
+            return Factory(std::move(supplied));
         }
 
         void borrow(UnitId unit, std::shared_ptr<Proof> proof) {
@@ -862,7 +898,15 @@ class NativeOpen {
         std::pair<UnitAdmission, std::optional<Engine>>
         open_unit_with_refusals(UnitId unit, std::shared_ptr<Proof> held) {
             try {
-                return open_unit_checked(unit, std::move(held));
+                try {
+                    return open_unit_checked(unit, std::move(held));
+                } catch (const DerivedRepair &) {
+                    if ((!exposed || !admitted.contains(unit)) &&
+                        context.access == Access::read_write) {
+                        return rebuild(unit);
+                    }
+                    throw DatabaseRefused(Refusal::not_trusted, unit);
+                }
             } catch (const detail::StorageReplaced &error) {
                 if (exposed && error.unit() && admitted.contains(*error.unit())) {
                     throw LostAdmission(error);
@@ -874,13 +918,11 @@ class NativeOpen {
                     throw LostAdmission(error);
                 }
                 throw;
-            } catch (const DerivedRepair &) {
-                if ((!exposed || !admitted.contains(unit)) &&
-                    context.access == Access::read_write) {
-                    return rebuild(unit);
-                }
-                throw DatabaseRefused(Refusal::not_trusted, unit);
             } catch (const base::Damaged &) {
+                throw DatabaseRefused(Refusal::not_trusted, unit);
+            } catch (const generations::InvalidPointer &) {
+                throw DatabaseRefused(Refusal::not_trusted, unit);
+            } catch (const store::InvalidReference &) {
                 throw DatabaseRefused(Refusal::not_trusted, unit);
             } catch (const mapped::DatabaseRefused &error) {
                 if (error.reason() == mapped::Refusal::replaced) {
@@ -920,9 +962,7 @@ class NativeOpen {
                 inspected.selection, inspected.selected(), inspected.choice, context.boot.current(),
                 context.access == Access::read_only ? Opened::as_published : Opened::as_found);
             if (context.access == Access::read_only) {
-                static_cast<void>(factory->admit(admission));
-                admitted.insert_or_assign(unit, admission);
-                return {std::move(admission), {}};
+                return open_published(unit, std::move(admission));
             }
             std::optional<Lease> local;
             if (!held) {
@@ -931,9 +971,7 @@ class NativeOpen {
                     held = local->proof_handle();
                 } catch (const core::WriterBusy &) {
                     admission.opened = Opened::as_published;
-                    static_cast<void>(factory->admit(admission));
-                    admitted.insert_or_assign(unit, admission);
-                    return {std::move(admission), {}};
+                    return open_published(unit, std::move(admission));
                 }
                 inspected = catalog.inspect(unit, context.access, admitted_root_journal());
                 require_admitted_chain(inspected.selection, unit);
@@ -948,33 +986,28 @@ class NativeOpen {
                 admission = WorkingBinding::admission(inspected.selection, inspected.selected(),
                                                       inspected.choice, context.boot.current());
             }
-            std::optional<Storage> opened_storage;
-            std::optional<typename Storage::View> opened_view;
-            std::optional<RecoveryAnchor> saved;
             std::optional<Factory> initial_probe;
-            try {
+            auto [storage, captured] = read_derived([&] {
                 if (admitted.contains(unit)) {
-                    opened_storage.emplace(factory->admit(admission));
-                } else {
-                    initial_probe.emplace(private_factory(admission));
-                    auto private_admission = admission;
-                    private_admission.access = mapped::Access::rebuilding;
-                    opened_storage.emplace(initial_probe->admit(std::move(private_admission)));
+                    return factory->admit_checked(admission);
                 }
-                opened_view.emplace(opened_storage->latest());
-                saved = represented(*opened_view);
-            } catch (const base::Damaged &) {
-                throw DerivedRepair{};
-            } catch (const mapped::DatabaseRefused &error) {
-                if (error.reason() == mapped::Refusal::damaged ||
-                    error.reason() == mapped::Refusal::missing ||
-                    error.reason() == mapped::Refusal::wrong_length) {
-                    throw DerivedRepair{};
+                initial_probe.emplace(private_factory(admission));
+                auto private_admission = admission;
+                private_admission.access = mapped::Access::rebuilding;
+                return initial_probe->admit_checked(std::move(private_admission));
+            });
+            const auto saved = read_derived([&] { return represented(captured); });
+            const auto finish_current = [&] {
+                std::optional<Engine> engine;
+                if (unit == context.root && !exposed) {
+                    read_derived([&] {
+                        auto root = factory->admit(admission);
+                        engine.emplace(owner(unit, root, captured, *factory));
+                    });
                 }
-                throw;
-            }
-            auto storage = std::move(*opened_storage);
-            auto captured = std::move(*opened_view);
+                admitted.insert_or_assign(unit, admission);
+                return std::pair(std::move(admission), std::move(engine));
+            };
             WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(), saved);
             auto rescan = JournalRescan::available;
             auto input = source(admission.journal, held, saved, &rescan);
@@ -996,11 +1029,10 @@ class NativeOpen {
                     // committed parent registry and exact recorded birth view.
                     // It reads immutable published state, taking no parent
                     // writer lock and scanning no parent journal records.
-                    static_cast<void>(
-                        owner(unit, storage, initial_probe ? *initial_probe : *factory));
+                    static_cast<void>(owner(unit, storage, captured,
+                                            initial_probe ? *initial_probe : *factory));
                 }
-                admitted.insert_or_assign(unit, admission);
-                return {std::move(admission), {}};
+                return finish_current();
             }
             if (saved) {
                 const auto tail = journal::JournalReader<File>::beyond(file, input.position());
@@ -1008,8 +1040,7 @@ class NativeOpen {
                     WorkingBinding::journal_state(input, inspected.selected(),
                                                   captured.generation(),
                                                   saved) == MappedJournalState::current) {
-                    admitted.insert_or_assign(unit, admission);
-                    return {std::move(admission), {}};
+                    return finish_current();
                 }
             }
             auto source_selection = Discovery(context.folder)
@@ -1051,7 +1082,7 @@ class NativeOpen {
             const auto mode =
                 captured.empty() ? Engine::ReplayMode::fresh : Engine::ReplayMode::catch_up;
             {
-                Receiver checking(owner(unit, storage), storage, captured, unit,
+                Receiver checking(owner(unit, storage, captured, *factory), storage, captured, unit,
                                   {saved ? saved->before : input.beginning_position(),
                                    saved ? saved->previous : std::nullopt},
                                   mode);
@@ -1089,8 +1120,8 @@ class NativeOpen {
             private_admission.access = mapped::Access::rebuilding;
             auto private_storage = isolated.admit(std::move(private_admission));
             auto borrowing = isolated.borrow_writing(unit.uuid(), held);
-            Receiver receiver(owner(unit, private_storage, isolated), private_storage, captured,
-                              unit,
+            Receiver receiver(owner(unit, private_storage, captured, isolated), private_storage,
+                              captured, unit,
                               {saved ? saved->before : input.beginning_position(),
                                saved ? saved->previous : std::nullopt},
                               mode, Engine::ChildReplayPolicy::adoption_only,
@@ -1256,8 +1287,7 @@ class NativeOpen {
             UnitAdmission admission{selected.unit_spec(naming), chain.front().journal,
                                     Opened::rebuilt, mapped::Access::rebuilding};
             auto isolated = private_factory(admission);
-            auto storage = isolated.admit(admission);
-            auto captured = storage.latest();
+            auto captured = read_derived([&] { return isolated.admit_checked(admission).second; });
             const auto saved = represented(captured);
             WorkingBinding::verify_checkpoint(selected, captured.generation(), saved);
             auto input = source(admission.journal, proof, saved);
@@ -1380,7 +1410,7 @@ class NativeOpen {
                         throw DatabaseRefused(Refusal::lineage_mismatch, unit);
                     }
                     auto parent = factory->open(observed->common().parents.front().uuid());
-                    auto parent_view = parent.latest();
+                    auto parent_view = parent.latest_checked();
                     birth =
                         engine::UnitMetadata<Storage>::child_definition(parent_view, unit.uuid());
                     if (!birth) {
@@ -1416,8 +1446,7 @@ class NativeOpen {
                 UnitAdmission admission{observed->unit_spec(naming), chain.front().journal,
                                         Opened::rebuilt, mapped::Access::rebuilding};
                 auto isolated = private_factory(admission, std::move(spaces));
-                auto storage = isolated.admit(admission);
-                auto before = storage.latest();
+                auto [storage, before] = isolated.admit_checked(admission);
                 const auto represented_before = represented(before);
                 if ((represented_before ? std::optional(mapped_replay_anchor(*represented_before))
                                         : std::nullopt) != origin.represented) {
@@ -1460,7 +1489,7 @@ class NativeOpen {
                                             : engine::UnitMetadata<Storage>::read(before);
                 if (descriptor && descriptor->definition.parent) {
                     auto parent = factory->open(*descriptor->definition.parent);
-                    auto parent_view = parent.latest();
+                    auto parent_view = parent.latest_checked();
                     const auto adopted =
                         engine::UnitMetadata<Storage>::child_definition(parent_view, unit.uuid());
                     if (!adopted) {
@@ -1505,11 +1534,12 @@ class NativeOpen {
                 };
                 const auto make_owner = [&] {
                     if (!genesis) {
-                        return owner(unit, storage, isolated);
+                        return owner(unit, storage, before, isolated);
                     }
                     Engine database(context.database.uuid(), isolated);
                     auto root_storage = isolated.open(context.root.uuid());
-                    database.adopt(std::move(root_storage));
+                    auto root_view = root_storage.latest_checked();
+                    database.adopt(std::move(root_storage), std::move(root_view));
                     if (*birth->parent != context.root.uuid()) {
                         database.ensure_required_unit(*birth->parent);
                     }
@@ -1649,8 +1679,8 @@ class NativeOpen {
                             [bound] { return bound; }, [bound] { return bound; },
                             [final](const Space &) { return std::optional(final); }};
                         initialise(std::pair{unit, std::move(returning)});
-                        auto restored = factory->admit(admission);
-                        auto engine = owner(unit, restored, *factory);
+                        auto [restored, captured] = factory->admit_checked(admission);
+                        auto engine = owner(unit, restored, captured, *factory);
                         admitted.insert_or_assign(unit, admission);
                         if (factory->promote_current(unit.uuid(), Opened::rebuilt) !=
                             Factory::Promotion::made_current) {
@@ -1781,8 +1811,8 @@ class NativeOpen {
                 Engine database(context.database.uuid(), *factory);
                 if (selected_unit != context.root) {
                     const auto root_admission = catalog.current(context.root, Access::read_only);
-                    auto root_storage = factory->admit(root_admission);
-                    database.adopt(std::move(root_storage));
+                    auto [root_storage, root_view] = factory->admit_checked(root_admission);
+                    database.adopt(std::move(root_storage), std::move(root_view));
                     const auto &child = plan.child_proof(selected_unit);
                     if (!child) {
                         throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit);
@@ -1796,7 +1826,7 @@ class NativeOpen {
                 if (selected_unit != context.root) {
                     const auto &child = *plan.child_proof(selected_unit);
                     auto parent = factory->open(child.parent.uuid());
-                    auto parent_view = parent.latest();
+                    auto parent_view = parent.latest_checked();
                     const auto parent_metadata = engine::UnitMetadata<Storage>::require(parent_view);
                     const auto children =
                         engine::UnitMetadata<Storage>::children_metadata(parent_view).children;
@@ -1945,12 +1975,19 @@ class NativeOpen {
         }
         state->initialise();
         auto opened = state->open_unit(state->context.root, {});
-        auto root = state->factory->admit(opened.first);
-        auto engine = opened.second ? std::move(*opened.second)
-                                    : Engine(state->context.database.uuid(), *state->factory);
-        if (!opened.second && !root.latest().empty()) {
-            engine.adopt(std::move(root));
-        }
+        auto engine = [&] {
+            if (opened.second) {
+                return std::move(*opened.second);
+            }
+            try {
+                return State::read_derived([&] {
+                    auto [root, captured] = state->factory->admit_checked(opened.first);
+                    return state->owner(state->context.root, root, captured, *state->factory);
+                });
+            } catch (const typename State::DerivedRepair &) {
+                throw DatabaseRefused(Refusal::not_trusted, state->context.root);
+            }
+        }();
         state->exposed = true;
         return {*state->factory, std::move(engine), opened.first.opened, std::move(resources)};
     }

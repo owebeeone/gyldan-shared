@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <gyldan/engine/configured_storage.h>
 #include <gyldan/mapped/mapped.h>
@@ -72,7 +73,81 @@ class NativeUnitStorage {
     using FreshRow = typename Backend::FreshRow;
     using Row = typename Backend::Row;
     using Record = typename Backend::Record;
-    using View = typename Backend::View;
+
+  private:
+    using CheckedBase = generations::GenerationStore<Space, BorrowedProof, store::Checking::checked>;
+    using CheckedBackend = engine::ConfiguredUnitStorage<CheckedBase, store::Checking::checked>;
+
+  public:
+    // Admission snapshots retain their checked provider through history traversal.
+    class View {
+        friend class NativeUnitStorage;
+        std::variant<typename Backend::View, typename CheckedBackend::View> view_;
+
+        template <std::size_t Index, class Captured>
+        View(std::in_place_index_t<Index> index, Captured captured)
+            : view_(index, std::move(captured)) {}
+
+        template <class Read> decltype(auto) read(Read &&action) const {
+            return std::visit(std::forward<Read>(action), view_);
+        }
+
+      public:
+        explicit View(typename Backend::View captured)
+            : View(std::in_place_index<0>, std::move(captured)) {}
+
+        bool empty() const noexcept {
+            return read([](const auto &view) { return view.empty(); });
+        }
+
+        base::ByteCount payload_limit() const noexcept {
+            return read([](const auto &view) { return view.payload_limit(); });
+        }
+
+        auto generation() const {
+            return read([](const auto &view) { return view.generation(); });
+        }
+
+        std::optional<View> previous() const {
+            if (const auto *checked = std::get_if<1>(&view_)) {
+                auto previous = checked->previous();
+                return previous ? std::optional(View(std::in_place_index<1>, std::move(*previous)))
+                                : std::nullopt;
+            }
+            auto previous = std::get<0>(view_).previous();
+            return previous ? std::optional(View(std::move(*previous))) : std::nullopt;
+        }
+
+        std::optional<InternId> find_intern(KeyView key) const {
+            return read([key](const auto &view) { return view.find_intern(key); });
+        }
+
+        KeyView interned(InternId id) const {
+            return read([id](const auto &view) { return view.interned(id); });
+        }
+
+        std::optional<Bytes> get(KeyView key) const {
+            return read([key](const auto &view) { return view.get(key); });
+        }
+
+        std::optional<Row> first_at_or_after(KeyView key) const {
+            return read([key](const auto &view) -> std::optional<Row> {
+                const auto row = view.first_at_or_after(key);
+                return row ? std::optional(Row{row->key, row->value}) : std::nullopt;
+            });
+        }
+
+        template <class Visit> void for_prefix(KeyView key, Visit &&visit) const {
+            read([&](const auto &view) { view.for_prefix(key, std::forward<Visit>(visit)); });
+        }
+
+        std::optional<Record> history_at_or_before(engine::RecordNumber cutoff) const {
+            return read([cutoff](const auto &view) -> std::optional<Record> {
+                const auto record = view.history_at_or_before(cutoff);
+                return record ? std::optional(Record{record->number, record->value}) : std::nullopt;
+            });
+        }
+    };
 
     static bool layout_fits(base::TreeLayout layout, generations::SegmentSize capacity) {
         return mapped::tree_layout_fits_segment(layout, capacity) &&
@@ -198,11 +273,12 @@ class NativeUnitStorage {
             }
         }
 
-        static std::shared_ptr<Base> make_base(Space space, std::shared_ptr<BorrowedProof> proof) {
+        template <class Provider = Base>
+        static std::shared_ptr<Provider> make_base(Space space, std::shared_ptr<BorrowedProof> proof) {
             // Base borrows a stable proof object. Captured views pin Base and
             // therefore this object even after its actual Files lease is gone.
-            auto *value = new Base(std::move(space), *proof);
-            return std::shared_ptr<Base>(value, [proof](Base *owned) { delete owned; });
+            auto *value = new Provider(std::move(space), *proof);
+            return std::shared_ptr<Provider>(value, [proof](Provider *owned) { delete owned; });
         }
     };
 
@@ -778,7 +854,7 @@ class NativeUnitStorage {
                     writer_.reset();
                     lease_.reset();
                     presence_.reset();
-                    return retained ? std::move(*retained) : std::move(result);
+                    return retained ? std::move(*retained) : View(std::move(result));
                 } catch (const mapped::DatabaseRefused &error) {
                     if (retained_reader) {
                         context_->retire_reader(retained_reader);
@@ -834,14 +910,28 @@ class NativeUnitStorage {
                                              std::move(process), std::move(boot), std::move(uuids),
                                              access, std::move(overrides))) {}
 
-    View latest() const {
+  private:
+    template <bool Checked> View capture_latest() const {
+        const auto checked_view = [&](Space space, const std::optional<generations::Checkpoint> &checkpoint) {
+            CheckedBackend reader(Context::template make_base<CheckedBase>(
+                                      std::move(space), context_->reader_proof),
+                                  context_->spec.tree_layout);
+            return View(std::in_place_index<1>,
+                        checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest());
+        };
         context_->check_current();
         if (context_->private_spaces) {
             auto space = context_->private_spaces->latest();
             const auto checkpoint = context_->private_spaces->checkpoint(space);
-            Backend reader(Context::make_base(std::move(space), context_->reader_proof),
-                           context_->spec.tree_layout);
-            auto view = checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest();
+            auto view = [&] {
+                if constexpr (Checked) {
+                    return checked_view(std::move(space), checkpoint);
+                } else {
+                    Backend reader(Context::make_base(std::move(space), context_->reader_proof),
+                                   context_->spec.tree_layout);
+                    return View(checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest());
+                }
+            }();
             context_->check_current();
             return view;
         }
@@ -851,7 +941,13 @@ class NativeUnitStorage {
                                     .load(std::memory_order_acquire);
             const auto reader = context_->capture_reader();
             try {
-                auto view = reader->backend.latest();
+                auto view = [&] {
+                    if constexpr (Checked) {
+                        return checked_view(reader->base->space(), std::nullopt);
+                    } else {
+                        return View(reader->backend.latest());
+                    }
+                }();
                 context_->check_current();
                 const auto after = Space::publication(context_->reader_space.context_handle())
                                        .load(std::memory_order_acquire);
@@ -868,6 +964,15 @@ class NativeUnitStorage {
                 // by another writer. Retry through the fresh reader instead.
             }
         }
+    }
+
+  public:
+    View latest() const {
+        return capture_latest<false>();
+    }
+
+    View latest_checked() const {
+        return capture_latest<store::default_check != store::Checking::checked>();
     }
 
     // The controller calls this only at its final no-throw activation boundary.

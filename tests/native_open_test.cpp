@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <thread>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <sstream>
+#include <tuple>
 #include <gyldan/shared/native_open.h>
 #include "support/native_read_fence.h"
 
@@ -407,6 +409,111 @@ void incompatible_working_header_rebuilds_exclusively(c::FileRole incompatible_r
 
 auto journal_info(Fixture &fixture) {
     return s::Discovery(fixture.folder).select().root_journal();
+}
+
+void damaged_model_anchor_rebuilds_same_boot_from_valid_journal() {
+    namespace g = gyldan::generations;
+    namespace m = gyldan::mapped;
+    using Space = Open::Space;
+    constexpr auto checked = g::Checking::checked;
+
+    Fixture fixture;
+    const auto supplied = fixture.context();
+    fixture_phase = "seed same-boot anchor recovery";
+    const auto [historical, expected] = [&] {
+        auto found = Open::open(supplied);
+        auto session = found.engine.open(b::CountingUuidSource{}, router(found.factory));
+        auto root = session->get_handle("main");
+        root.start_transaction();
+        root.set_store("payload", core::Key::none(), core::Value::string("previous"));
+        root.commit();
+        auto before = root.version();
+        root.start_transaction();
+        root.set_store("payload", core::Key::none(), core::Value::string("committed"));
+        root.commit();
+        return std::pair{std::move(before), root.version()};
+    }();
+
+    const auto read_journal = [&] {
+        auto file = fixture.folder.open(journal_info(fixture).name, {f::FileAccess::read_only});
+        return file.read(b::ByteOffset::zero(), file.length());
+    };
+    const auto journal_before = read_journal();
+    auto inspected = s::UnitCatalog(fixture.folder, supplied.database, f::SystemBoot{})
+                         .inspect(supplied.root);
+    const auto &selected = inspected.selected();
+    require(inspected.choice.action == s::WorkingAction::use_current &&
+                selected.boot_trust(supplied.boot.current()) == m::Trust::trusted,
+            "fixture did not start with a same-boot current working set");
+
+    fixture_phase = "damage the current descriptor's model anchor reference";
+    const auto [segment, offset, descriptor] = [&] {
+        auto space = Space::open(fixture.folder, selected.unit_spec(
+            {supplied.stem, {supplied.database, supplied.root, selected.common().parents}}));
+        const auto head = g::Snapshot<Space, checked>::latest(space);
+        const auto location = head.descriptor();
+        auto changed = *location;
+        auto roots = changed.roots<Space, checked>(space.context_handle());
+        const auto slot = g::RootSlot::at(0);
+        const auto anchor = roots.at(slot);
+        require(anchor && space.view(location.segment()).sealing() == g::Sealing::unsealed,
+                "fixture had no unsealed descriptor with a model anchor");
+        // Keep the original segment, but point well past the file's mapped bytes.
+        roots.set(slot, g::SegmentPtr<std::byte, Space, checked>::at(
+                            space, anchor.segment(), b::ByteOffset::at(std::uint64_t{1} << 40)));
+        changed.initialize(head.generation(),
+                           changed.previous<Space, checked>(space.context_handle()),
+                           head.allocation_mark(), roots);
+        return std::tuple{location.segment(), location.offset(), changed};
+    }();
+    const auto &files = inspected.selection.database().files();
+    const auto target = std::ranges::find_if(files, [&](const auto &known) {
+        const auto &header = known.header;
+        return header.unit == supplied.root &&
+               header.coordinates.working_set() == selected.identity().set &&
+               header.coordinates.segment_number().value_or(c::SegmentNumber::of(0)) ==
+                   c::SegmentNumber::of(b::NumberAccess::raw(segment));
+    });
+    require(target != files.end(), "fixture could not locate the descriptor file");
+    {
+        auto file = fixture.folder.open(target->name);
+        require(file.physical() == target->physical, "descriptor file identity changed");
+        file.write_at(offset, b::ByteView(reinterpret_cast<const std::uint8_t *>(&descriptor),
+                                         sizeof(descriptor)));
+        file.sync();
+    }
+
+    const auto damaged_files = fixture.folder.entries();
+    const auto expect_refusal = [&](Open::Context context) {
+        try {
+            static_cast<void>(Open::open(std::move(context)));
+            throw std::runtime_error("published open accepted a damaged model anchor");
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::not_trusted,
+                    "damaged model anchor received the wrong refusal");
+        }
+        require_inventory(damaged_files, fixture.folder.entries(), "damaged anchor refusal");
+        require(read_journal() == journal_before, "damaged anchor refusal rewrote the journal");
+    };
+    fixture_phase = "refuse damaged model anchor read-only";
+    expect_refusal(fixture.context(s::Access::read_only));
+    fixture_phase = "refuse damaged model anchor with a writer present";
+    {
+        Open::AuthorityType authority(fixture.folder, *fixture.process);
+        auto held = authority.unit(supplied.database, supplied.root);
+        expect_refusal(supplied);
+    }
+
+    fixture_phase = "rebuild same-boot working set after a damaged model anchor";
+    auto rebuilt = Open::open(supplied);
+    require(rebuilt.opened == s::Opened::rebuilt, "damaged anchor was admitted as found");
+    auto session = rebuilt.engine.open(b::CountingUuidSource{}, router(rebuilt.factory));
+    const auto recovered = session->get_handle("main");
+    require(recovered.uuid() == root_uuid && recovered.version() == expected &&
+                recovered.try_get_store("payload") == core::Value::string("committed") &&
+                recovered.at(historical).try_get_store("payload") == core::Value::string("previous"),
+            "anchor recovery changed the committed identity, version, or values");
+    require(read_journal() == journal_before, "anchor recovery rewrote the valid journal");
 }
 
 void append_unpublished(Fixture &fixture, const core::Version &base, bool invalid = false,
@@ -1027,6 +1134,7 @@ int main() {
     try {
         empty_bootstrap_reopen_readonly_and_busy_publication();
         journals_alone_rebuild_without_changing_logical_history();
+        damaged_model_anchor_rebuilds_same_boot_from_valid_journal();
         incompatible_working_header_rebuilds_exclusively(c::FileRole::unit_root);
         incompatible_working_header_rebuilds_exclusively(c::FileRole::unit_segment);
         durable_unpublished_tail_catches_up_and_preflight_precedes_repair();

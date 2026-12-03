@@ -162,8 +162,19 @@ class NativeFactory {
         return admit_entry(std::move(selected));
     }
 
+    static typename Native::View admission_view(const Native &native) {
+        auto view = native.latest_checked();
+        static_cast<void>(view.generation());
+        static_cast<void>(engine::ModelLayout<Native>::publication(view));
+        if (!view.empty()) {
+            static_cast<void>(engine::UnitMetadata<Native>::read(view));
+        }
+        return view;
+    }
+
     std::shared_ptr<Entry> admit_entry(UnitAdmission admitted,
-                                       std::optional<Native> verified_reader = {}) const {
+                                       std::optional<Native> verified_reader = {},
+                                       std::optional<typename Native::View> *captured = nullptr) const {
         state_->context.session->check_new_handle();
         if (state_->context.session->access() == Access::read_only &&
             admitted.access != mapped::Access::reader) {
@@ -171,19 +182,26 @@ class NativeFactory {
         }
         validate(admitted);
         const auto unit = admitted.spec.naming.handle.unit.uuid();
-        if (auto existing = find(unit)) {
+        const auto checked_existing = [&](std::shared_ptr<Entry> existing,
+                                          const catalog::KnownFile &journal) {
             if (existing->native.spec().set != admitted.spec.set) {
                 throw DatabaseRefused(Refusal::files_replaced, admitted.spec.naming.handle.unit);
             }
             if (existing->native.spec().tree_layout != admitted.spec.tree_layout) {
                 throw DatabaseRefused(Refusal::journal_mismatch, admitted.spec.naming.handle.unit);
             }
-            if (existing->journal.physical != admitted.journal.physical ||
-                existing->journal.header.file != admitted.journal.header.file) {
+            if (existing->journal.physical != journal.physical ||
+                existing->journal.header.file != journal.header.file) {
                 throw detail::StorageReplaced(admitted.spec.naming.handle.unit,
-                                              admitted.journal.header.file);
+                                              journal.header.file);
+            }
+            if (captured) {
+                captured->emplace(admission_view(existing->native));
             }
             return existing;
+        };
+        if (auto existing = find(unit)) {
+            return checked_existing(std::move(existing), admitted.journal);
         }
         auto &supplied = state_->context;
         auto native = verified_reader
@@ -192,11 +210,19 @@ class NativeFactory {
                                    supplied.uuids, admitted.access,
                                    supplied.private_spaces ? supplied.private_spaces(admitted.spec)
                                                            : std::nullopt);
+        if (captured) {
+            captured->emplace(admission_view(native));
+        }
         auto entry = std::make_shared<Entry>(std::move(native), std::move(admitted.journal),
                                              admitted.opened);
-        std::lock_guard held(state_->mutex);
+        std::unique_lock held(state_->mutex);
         auto [where, inserted] = state_->units.emplace(unit, entry);
-        if (inserted && entry->native.spec().naming.handle.parents.empty()) {
+        if (!inserted) {
+            auto existing = where->second;
+            held.unlock();
+            return checked_existing(std::move(existing), entry->journal);
+        }
+        if (entry->native.spec().naming.handle.parents.empty()) {
             if (supplied.root_unit && *supplied.root_unit != catalog::UnitId::from_uuid(unit)) {
                 state_->units.erase(where);
                 throw DatabaseRefused(Refusal::role_conflict, catalog::UnitId::from_uuid(unit));
@@ -207,7 +233,7 @@ class NativeFactory {
     }
 
     auto descriptor(const std::shared_ptr<Entry> &entry) const {
-        auto view = entry->native.latest();
+        auto view = entry->native.latest_checked();
         auto found = engine::UnitMetadata<Native>::read(view);
         if (!found || found->database_uuid != state_->context.database.uuid() ||
             found->definition.id != entry->native.spec().naming.handle.unit.uuid()) {
@@ -239,7 +265,7 @@ class NativeFactory {
         }
         auto parent = ensure(*definition.parent);
         require_adopted(parent, visited);
-        auto parent_view = parent->native.latest();
+        auto parent_view = parent->native.latest_checked();
         const auto adopted = engine::UnitMetadata<Native>::children_metadata(parent_view);
         if (std::ranges::find(adopted.children, definition.id) == adopted.children.end()) {
             throw core::KeyError(core::KeyFault::unknown_instance);
@@ -404,6 +430,11 @@ class NativeFactory {
         View latest() const {
             owner_->context.session->check_read();
             return assessment_ ? *assessment_ : entry_->native.latest();
+        }
+
+        View latest_checked() const {
+            owner_->context.session->check_read();
+            return assessment_ ? *assessment_ : entry_->native.latest_checked();
         }
 
         std::unique_ptr<Writer> begin() {
@@ -596,6 +627,14 @@ class NativeFactory {
         return Storage(state_, admit_entry(std::move(selected)));
     }
 
+  private:
+    std::pair<Storage, typename Native::View> admit_checked(UnitAdmission selected) const {
+        std::optional<typename Native::View> captured;
+        auto entry = admit_entry(std::move(selected), {}, &captured);
+        return {Storage(state_, std::move(entry)), std::move(*captured)};
+    }
+
+  public:
     Storage prepare(const engine::UnitDefinition &definition,
                     std::optional<base::TreeLayout> layout = {}) const {
         state_->context.session->check_write();
@@ -615,7 +654,7 @@ class NativeFactory {
                 throw DatabaseRefused(Refusal::lineage_mismatch,
                                       catalog::UnitId::from_uuid(definition.id));
             }
-            auto view = existing->native.latest();
+            auto view = existing->native.latest_checked();
             const auto metadata = engine::UnitMetadata<Native>::read(view);
             if ((existing->prepared && *existing->prepared != definition) ||
                 (metadata && metadata->definition != definition)) {
@@ -718,7 +757,7 @@ class NativeFactory {
             }
             entry = ensure(root->uuid());
         }
-        auto view = entry->native.latest();
+        auto view = entry->native.latest_checked();
         const auto metadata = engine::UnitMetadata<Native>::read(view);
         if (!metadata) {
             return std::nullopt;
@@ -750,7 +789,7 @@ class NativeFactory {
         if (!entry) {
             throw core::StateError(core::StateFault::migration_scan_incomplete);
         }
-        return Storage(state_, entry->native.latest());
+        return Storage(state_, entry->native.latest_checked());
     }
 
     Binding journal_binding(core::Uuid unit) const {

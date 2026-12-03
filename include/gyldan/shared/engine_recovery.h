@@ -53,6 +53,14 @@ template <class Factory> class EngineRecoveryReceiver {
 
     std::map<core::Uuid, Frontier> frontiers_;
 
+    template <class Provider> static View recovery_view(const Provider &provider) {
+        if constexpr (requires { provider.latest_checked(); }) {
+            return provider.latest_checked();
+        } else {
+            return provider.latest();
+        }
+    }
+
     [[noreturn]] void mismatch() const {
         throw RecoveryRefused(RecoveryFault::journal_mismatch, cursor_.before);
     }
@@ -102,9 +110,9 @@ template <class Factory> class EngineRecoveryReceiver {
                 // Internal publication classification uses the already-owned
                 // native reader even if its facade just became stale.
                 if constexpr (requires { storage_.native().latest(); }) {
-                    return storage_.native().latest();
+                    return recovery_view(storage_.native());
                 } else {
-                    return storage_.latest();
+                    return recovery_view(storage_);
                 }
             }();
             const auto link = engine::ModelLayout<Storage>::publication(current);
@@ -207,7 +215,7 @@ template <class Factory> class EngineRecoveryReceiver {
         if (!represented_ || *represented_ != anchor || !descriptor_) {
             mismatch();
         }
-        const auto current = storage_.latest();
+        const auto current = recovery_view(storage_);
         if (current.generation() != captured_.generation()) {
             mismatch();
         }
@@ -265,7 +273,7 @@ template <class Factory> class EngineRecoveryReceiver {
                       const RecoveryAnchor &anchor) {
         const auto change = decode_change(transaction, unit_, {anchor.before, anchor.previous},
                                           limits_);
-        return {engine::validate_change(change), anchor, storage_.latest(), {}, false, false};
+        return {engine::validate_change(change), anchor, recovery_view(storage_), {}, false, false};
     }
 
     void apply(Candidate &candidate, const journal::CommittedTransaction &transaction) {
