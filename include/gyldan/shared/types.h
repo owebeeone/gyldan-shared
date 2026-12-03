@@ -48,6 +48,7 @@ struct Options {
     std::map<UnitId, base::TreeLayout> replay_tree_layouts{};
     std::optional<base::TreeLayout> default_tree_layout{};
     core::DecodeLimits replay_decode_limits{};
+    journal::PendingLimits journal_pending_limits{};
 };
 
 enum class CreationWarningCode { refs_directory_durability_unconfirmed };

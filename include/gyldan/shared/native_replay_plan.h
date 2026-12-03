@@ -24,6 +24,7 @@ template <files::File File> struct NativeReplayInput {
     catalog::KnownFile journal;
     File file;
     core::DecodeLimits limits{};
+    journal::PendingLimits pending_limits{};
 };
 
 struct NativeChildProof {
@@ -227,7 +228,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         auto captured =
             Stream::open(std::move(input.file), unit,
                          seed == seeds_.end() ? std::nullopt : std::optional(seed->second.before),
-                         input.limits);
+                         input.limits, input.pending_limits);
         auto entry = std::make_unique<Entry>(std::move(input.journal), std::move(captured));
         if (seed != seeds_.end()) {
             entry->seed = seed->second;

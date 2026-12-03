@@ -296,6 +296,16 @@ void journals_alone_rebuild_without_changing_logical_history() {
             fixture.folder.remove(item.name);
         }
     }
+    fixture_phase = "apply configured pending records limit during rebuild";
+    auto constrained = fixture.context();
+    constrained.options.journal_pending_limits.record_bytes = 0;
+    bool refused = false;
+    try {
+        static_cast<void>(Open::open(std::move(constrained)));
+    } catch (const gyldan::journal::JournalLimit &error) {
+        refused = error.fault() == gyldan::journal::LimitFault::pending_records;
+    }
+    require(refused, "journal-only rebuild ignored its pending record limit");
     fixture_phase = "rebuild from journals";
     auto rebuilt = Open::open(fixture.context());
     require(rebuilt.opened == s::Opened::rebuilt, "journal-only opening did not report rebuild");

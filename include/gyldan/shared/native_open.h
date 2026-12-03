@@ -361,7 +361,8 @@ class NativeOpen {
             require_admitted_journal(known);
             auto file = ObservedJournalReopen{context.folder, known, rescan}.open(
                 files::FileAccess::read_only);
-            return {std::move(known), std::move(file), context.options.replay_decode_limits};
+            return {std::move(known), std::move(file), context.options.replay_decode_limits,
+                    context.options.journal_pending_limits};
         }
 
         auto source(const catalog::KnownFile &known, const std::shared_ptr<Proof> &proof,
@@ -371,10 +372,12 @@ class NativeOpen {
             const auto reopen = ObservedJournalReopen{context.folder, known, rescan};
             const auto read = [reopen] { return reopen.open(files::FileAccess::read_only); };
             const auto sink = SessionJournalSink<Control>{context.control};
+            const auto pending_limits = context.options.journal_pending_limits;
+            const journal::WriterOptions options{.pending_limits = pending_limits};
             try {
                 auto adapter = Adapter::open(reopen(), *proof, *context.process, reopen,
-                                             known.header.unit.uuid(), {}, sink);
-                return ReplaySource(std::move(adapter), read);
+                                             known.header.unit.uuid(), options, sink);
+                return ReplaySource(std::move(adapter), read, pending_limits);
             } catch (const journal::JournalRecoveryRefused &error) {
                 if (error.fault() != journal::RecoveryFault::untrusted_commit_boundary) {
                     throw;
@@ -435,7 +438,7 @@ class NativeOpen {
                             throw RecoveryRefused(RecoveryFault::missing_dependencies);
                         }
                         auto reader = journal::JournalReader<File>::open(
-                            open.open(files::FileAccess::read_only));
+                            open.open(files::FileAccess::read_only), pending_limits);
                         reader.verify_position(prefix->end, prefix->own);
                     }
                     auto file = open();
@@ -443,7 +446,7 @@ class NativeOpen {
                 }
             }
             proof->check_exclusive();
-            auto reader = journal::JournalReader<File>::open(read());
+            auto reader = journal::JournalReader<File>::open(read(), pending_limits);
             if (repair_seed) {
                 reader.verify_position(repair_seed->before, repair_seed->previous);
             } else if (saved) {
@@ -483,8 +486,8 @@ class NativeOpen {
             }
             auto adapter =
                 Adapter::recover_open(reopen(), *proof, *context.process, reopen,
-                                      known.header.unit.uuid(), std::move(input), {}, sink);
-            return ReplaySource(std::move(adapter), read);
+                                      known.header.unit.uuid(), std::move(input), options, sink);
+            return ReplaySource(std::move(adapter), read, pending_limits);
         }
 
         static std::optional<RecoveryAnchor> represented(const typename Storage::View &view) {
@@ -552,8 +555,9 @@ class NativeOpen {
             using Reader = journal::JournalReader<File>;
             const ObservedJournalReopen open{context.folder, known, nullptr};
             auto file = open.open(files::FileAccess::read_only);
-            auto reader = saved ? Reader::open_from(std::move(file), saved->before)
-                                : Reader::open(std::move(file));
+            const auto pending_limits = context.options.journal_pending_limits;
+            auto reader = saved ? Reader::open_from(std::move(file), saved->before, pending_limits)
+                                : Reader::open(std::move(file), pending_limits);
             const auto refuse = [&] { throw DatabaseRefused(Refusal::not_trusted, known.header.unit); };
             if (reader.protection() != journal::Protection::trusted) {
                 refuse();
@@ -1103,7 +1107,8 @@ class NativeOpen {
                         throw RecoveryRefused(RecoveryFault::missing_dependencies);
                     }
                     auto proof_reader =
-                        journal::JournalReader<File>::open(open.open(files::FileAccess::read_only));
+                        journal::JournalReader<File>::open(open.open(files::FileAccess::read_only),
+                                                           context.options.journal_pending_limits);
                     proof_reader.verify_position(prefix->end, prefix->own);
                 }
                 auto durable = open();
@@ -1454,8 +1459,10 @@ class NativeOpen {
                 }
                 const auto boundary =
                     origin.replay ? std::optional(recovery_anchor(*origin.replay)) : std::nullopt;
+                const auto pending_limits = context.options.journal_pending_limits;
                 auto reader = journal::JournalReader<File>::open(
-                    context.folder.open(admission.journal.name, {files::FileAccess::read_only}));
+                    context.folder.open(admission.journal.name, {files::FileAccess::read_only}),
+                    pending_limits);
                 const JournalPublication cut{boundary ? boundary->before
                                                       : reader.beginning_position(),
                                              boundary ? boundary->previous : std::nullopt};
@@ -1463,7 +1470,7 @@ class NativeOpen {
                 if (boundary) {
                     auto exact = journal::JournalReader<File>::open_from(
                         context.folder.open(admission.journal.name, {files::FileAccess::read_only}),
-                        boundary->before);
+                        boundary->before, pending_limits);
                     bool own_found = false;
                     const auto checked = exact.for_each_committed_prefix(
                         [&](const journal::CommittedTransaction &transaction) {
@@ -1562,11 +1569,13 @@ class NativeOpen {
                     return result;
                 };
                 const auto lookup = [folder = context.folder, selection = fresh.selection,
-                                     limits = context.options.replay_decode_limits](UnitId wanted) mutable {
+                                     limits = context.options.replay_decode_limits,
+                                     pending_limits](UnitId wanted) mutable {
                     auto required = selection.journal_chain(wanted);
                     auto journal = required.front().journal;
                     auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                    return NativeReplayInput<File>{std::move(journal), std::move(file), limits};
+                    return NativeReplayInput<File>{std::move(journal), std::move(file), limits,
+                                                   pending_limits};
                 };
                 const std::array requested{unit};
                 NativeReplayPlan plan(context.root,
@@ -1588,7 +1597,8 @@ class NativeOpen {
                             throw RecoveryRefused(RecoveryFault::missing_dependencies);
                         }
                         auto proof_reader = journal::JournalReader<File>::open(
-                            context.folder.open(known.name, {files::FileAccess::read_only}));
+                            context.folder.open(known.name, {files::FileAccess::read_only}),
+                            pending_limits);
                         proof_reader.verify_position(prefix->end, prefix->own);
                     }
                     auto durable = context.folder.open(known.name, {files::FileAccess::read_write});
@@ -1723,12 +1733,15 @@ class NativeOpen {
             }
             auto selected =
                 Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
+            const auto pending_limits = context.options.journal_pending_limits;
             const auto lookup = [folder = context.folder, selected,
-                                 limits = context.options.replay_decode_limits](UnitId unit) mutable {
+                                 limits = context.options.replay_decode_limits,
+                                 pending_limits](UnitId unit) mutable {
                 auto chain = selected.journal_chain(unit);
                 auto journal = chain.front().journal;
                 auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                return NativeReplayInput<File>{std::move(journal), std::move(file), limits};
+                return NativeReplayInput<File>{std::move(journal), std::move(file), limits,
+                                               pending_limits};
             };
             Engine validation_owner(context.database.uuid(), *factory);
             RawReceiver validation(validation_owner, NativeMarkEncoding{},
@@ -1779,7 +1792,8 @@ class NativeOpen {
                         throw RecoveryRefused(RecoveryFault::missing_dependencies);
                     }
                     auto reader = journal::JournalReader<File>::open(
-                        context.folder.open(known.name, {files::FileAccess::read_only}));
+                        context.folder.open(known.name, {files::FileAccess::read_only}),
+                        pending_limits);
                     reader.verify_position(prefix->end, prefix->own);
                     auto durable = context.folder.open(known.name, {files::FileAccess::read_write});
                     if (durable.physical() != known.physical) {

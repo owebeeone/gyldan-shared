@@ -13,10 +13,11 @@ namespace gyldan::shared {
 template <class Adapter, class ReaderFactory> class ReplaySource {
     Adapter adapter_;
     ReaderFactory read_;
+    journal::PendingLimits pending_limits_;
 
   public:
-    ReplaySource(Adapter adapter, ReaderFactory reader)
-        : adapter_(std::move(adapter)), read_(std::move(reader)) {}
+    ReplaySource(Adapter adapter, ReaderFactory reader, journal::PendingLimits pending_limits = {})
+        : adapter_(std::move(adapter)), read_(std::move(reader)), pending_limits_(pending_limits) {}
 
     void prepare() {
         adapter_.prepare();
@@ -33,8 +34,9 @@ template <class Adapter, class ReaderFactory> class ReplaySource {
     auto capture(std::optional<journal::JournalPosition> after = {}) {
         using File = decltype(read_());
         auto file = read_();
-        return after ? journal::JournalReader<File>::open_from(std::move(file), *after)
-                     : journal::JournalReader<File>::open(std::move(file));
+        return after ? journal::JournalReader<File>::open_from(std::move(file), *after,
+                                                              pending_limits_)
+                     : journal::JournalReader<File>::open(std::move(file), pending_limits_);
     }
 
     journal::JournalPosition beginning_position() {
@@ -58,6 +60,7 @@ template <class Adapter, class ReaderFactory> class ReplaySource {
 };
 
 template <class Adapter, class ReaderFactory>
-ReplaySource(Adapter, ReaderFactory) -> ReplaySource<Adapter, ReaderFactory>;
+ReplaySource(Adapter, ReaderFactory, journal::PendingLimits = {})
+    -> ReplaySource<Adapter, ReaderFactory>;
 
 } // namespace gyldan::shared

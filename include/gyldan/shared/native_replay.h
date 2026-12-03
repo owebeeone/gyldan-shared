@@ -171,9 +171,10 @@ template <files::File File> class NativeReplayStream {
   public:
     static NativeReplayStream open(File file, UnitId owner,
                                    std::optional<JournalPublication> start = {},
-                                   const core::DecodeLimits &limits = {}) {
-        auto reader = start ? Reader::open_from(std::move(file), start->before)
-                            : Reader::open(std::move(file));
+                                   const core::DecodeLimits &limits = {},
+                                   journal::PendingLimits pending_limits = {}) {
+        auto reader = start ? Reader::open_from(std::move(file), start->before, pending_limits)
+                            : Reader::open(std::move(file), pending_limits);
         constexpr auto encoding = core::NumericCodec::to_external(core::record_encoding_version);
         static_assert(encoding <= std::numeric_limits<std::uint32_t>::max());
         if (reader.header().records !=

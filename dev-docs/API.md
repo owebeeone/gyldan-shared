@@ -64,6 +64,14 @@ layout, the readable predecessor's layout, or the built-in B+ size 14 and
 radix size 32, in that order. Existing working copies and prepared copies
 being activated keep the layout recorded in their version 4 root. Journal
 headers remain version 1.0.
+
+`Options::journal_pending_limits` configures the Journal transaction and
+record-byte budgets used by the opened session's writers, journal replay,
+recovery, and transaction outcome lookup. The default `journal::PendingLimits`
+allows 1,000,000 pending transactions and 2 GiB of charged records per journal.
+The record charge adds 64 bytes to each encoded record's size. A breached
+budget raises `journal::JournalLimit` with the applicable resource as its fault.
+
 `Opened` and `UnitOpened` describe how an opened unit was obtained.
 
 A read-write open automatically rebuilds a working copy with incompatible

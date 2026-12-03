@@ -465,7 +465,9 @@ class NativeFactory {
                     // recovery and child writers follow ordinary admission.
                     const bool retain = owner_->context.retain_root_writer &&
                                         entry_->native.spec().naming.handle.parents.empty();
-                    auto retained = retain ? entry_->native.take_retained_writer(lease.held_lock())
+                    auto retained = retain ? entry_->native.take_retained_writer(
+                                                 lease.held_lock(),
+                                                 owner_->context.options.journal_pending_limits)
                                            : std::nullopt;
                     if (!retained && owner_->context.before_write) {
                         owner_->context.before_write(unit.uuid(), lease.proof_handle());

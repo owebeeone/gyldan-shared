@@ -252,6 +252,43 @@ void read_only_open_needs_the_lock_file_a_writable_session_makes() {
             "readonly open after a writable session read the wrong value");
 }
 
+void public_pending_journal_limits_apply_to_outcomes_and_writes() {
+    Fixture fixture;
+    const auto attempt = fixture.numbered_attempt(third_change);
+    {
+        fixture_phase = "public pending transaction limit";
+        s::Options options;
+        options.journal_pending_limits.transactions = 0;
+        auto opened = s::open(fixture.place.path, s::Access::read_only, options);
+        bool refused = false;
+        try {
+            static_cast<void>(opened.storage->transaction_outcome(fixture.root_id, attempt));
+        } catch (const j::JournalLimit &error) {
+            refused = error.fault() == j::LimitFault::pending_transactions;
+        }
+        require(refused, "public outcome lookup ignored its pending transaction limit");
+    }
+
+    fixture_phase = "public pending record limit";
+    s::Options options;
+    options.journal_pending_limits.record_bytes = 4 * 1024;
+    auto opened = s::open(fixture.place.path, s::Access::read_write, options);
+    auto root = opened.storage->get_handle("main");
+    root.start_transaction();
+    bool refused = false;
+    try {
+        root.set(fixture.item, "payload", core::Key::none(),
+                 core::Value::string(std::string(8 * 1024, 'x')));
+    } catch (const j::JournalLimit &error) {
+        refused = error.fault() == j::LimitFault::pending_records;
+    }
+    require(refused, "public writer ignored its pending record limit");
+    root.set(fixture.item, "payload", core::Key::none(), core::Value::string("smaller"));
+    root.commit();
+    require(root.get(fixture.item, "payload") == core::Value::string("smaller"),
+            "pending record refusal prevented a smaller write in the same transaction");
+}
+
 void independent_open_writers_live_refresh_and_fixed_snapshots() {
     Fixture fixture;
     fixture_phase = "two public native opens";
@@ -511,6 +548,7 @@ int main() {
          read_only_public_model_query_history_and_native_outcomes},
         {"readonly open needs the open-lock file",
          read_only_open_needs_the_lock_file_a_writable_session_makes},
+        {"public journal pending limits", public_pending_journal_limits_apply_to_outcomes_and_writes},
         {"writer exclusion/live snapshots",
          independent_open_writers_live_refresh_and_fixed_snapshots},
         {"readonly alias policy", catalog_root_journal_aliases_keep_named_access_policy},

@@ -129,6 +129,7 @@ class OutcomeResolver {
     files::ProcessIdentity born_;
     std::shared_ptr<const core::ViewGuard> guard_;
     core::DecodeLimits limits_;
+    journal::PendingLimits pending_limits_;
 
     static files::ProcessIdentity identity(const std::shared_ptr<const Process> &process) {
         if (!process) {
@@ -142,9 +143,9 @@ class OutcomeResolver {
         DiscoverySelection<Folder> selected,
         std::shared_ptr<const Process> process = std::make_shared<const Process>(),
         std::shared_ptr<const core::ViewGuard> guard = {},
-        core::DecodeLimits limits = {})
+        core::DecodeLimits limits = {}, journal::PendingLimits pending_limits = {})
         : selected_(std::move(selected)), process_(std::move(process)), born_(identity(process_)),
-          guard_(std::move(guard)), limits_(limits) {}
+          guard_(std::move(guard)), limits_(limits), pending_limits_(pending_limits) {}
 
     core::TransactionOutcome transaction_outcome(const core::Uuid &handle,
                                                  const core::Uuid &transaction) const {
@@ -192,7 +193,7 @@ class OutcomeResolver {
         // Catalog opens read-only and verifies the original physical/common
         // identity before the native reader captures its bounded end.
         using Reader = journal::JournalReader<typename Folder::file>;
-        auto reader = Reader::open(std::move(lookup.opened->file));
+        auto reader = Reader::open(std::move(lookup.opened->file), pending_limits_);
         return resolve_outcome(std::move(reader), owner,
                                journal::TransactionId::from_uuid(transaction), limits_);
     }

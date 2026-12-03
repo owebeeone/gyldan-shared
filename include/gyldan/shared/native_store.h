@@ -1011,7 +1011,8 @@ class NativeUnitStorage {
         context_->retained_writer.reset();
     }
 
-    std::optional<RetainedWriter> take_retained_writer(const Proof &proof) {
+    std::optional<RetainedWriter> take_retained_writer(const Proof &proof,
+                                                      journal::PendingLimits pending_limits = {}) {
         context_->check_process();
         proof.check_exclusive();
         if (proof.database() != context_->spec.naming.handle.database ||
@@ -1041,7 +1042,7 @@ class NativeUnitStorage {
                     const auto previous = preceding
                         ? std::optional(journal::TransactionId::from_uuid(*preceding))
                         : std::nullopt;
-                    auto reader = journal::JournalReader<File>::open(file.pin());
+                    auto reader = journal::JournalReader<File>::open(file.pin(), pending_limits);
                     if (reader.latest_commit_follows(
                             journal::JournalPosition::decode(anchor.before()), previous,
                             journal::TransactionId::from_uuid(anchor.own()),
