@@ -19,8 +19,9 @@ inline journal::JournalHeader application_journal_header() {
 
 inline bool is_previous_journal_encoding(const journal::JournalHeader &header) {
     const auto current = application_journal_header();
-    return header.frames == current.frames && header.records == journal::RecordEncoding::of(1) &&
-           header.records != current.records;
+    return header.frames == current.frames &&
+           (header.records == journal::RecordEncoding::of(1) ||
+            header.records == journal::RecordEncoding::of(2));
 }
 
 template <files::Folder Folder>

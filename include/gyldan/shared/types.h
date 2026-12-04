@@ -166,7 +166,7 @@ class DatabaseRefused : public std::runtime_error {
                              std::optional<FileId> file = {},
                              std::optional<JournalPosition> position = {})
         : std::runtime_error(reason == Refusal::journal_upgrade_required
-                                 ? "Journal record format 1 requires an upgrade. Run gyldan-journal-upgrade."
+                                 ? "Journal record format requires an upgrade. Run gyldan-journal-upgrade."
                                  : "shared database refused"),
           reason_(reason), unit_(unit), file_(file),
           position_(std::move(position)) {}
