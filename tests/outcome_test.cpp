@@ -103,7 +103,8 @@ struct Fixture {
     static void change(Writer &writer, unsigned transaction = 201) {
         auto tx = writer.begin(attempt(transaction));
         tx.add(core::encode(core::Records::begin(
-            unit().uuid(), core::Version({{unit().uuid(), core::ChangeNumber::before_first()}}))));
+            unit().uuid(),
+            core::Version::compose({unit().uuid(), core::ChangeNumber::before_first()}))));
         tx.add(core::encode(
             core::Records::set_store("setting", core::Key::none(), core::Value::null())));
         const auto body = core::Commits::make(
@@ -119,9 +120,9 @@ void committed_lifecycle_numbered_and_child_ownership() {
     Fixture::root(writer);
     Fixture::change(writer);
     auto child = writer.begin(attempt(202));
-    child.add(core::encode(
-        core::Records::child(id(11), unit().uuid(), core::HandleMode::overlay,
-                             core::Version({{unit().uuid(), core::ChangeNumber::first()}}))));
+    child.add(core::encode(core::Records::child(
+        id(11), {{unit().uuid(), core::HandleMode::overlay,
+                  core::Version::compose({unit().uuid(), core::ChangeNumber::first()})}})));
     child.commit(core::encode(Fixture::lifecycle(core::ChangeNumber::first())));
     const auto names = fixture.folder.entries();
     auto resolver = fixture.resolver();

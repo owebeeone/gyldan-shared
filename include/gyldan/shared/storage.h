@@ -9,6 +9,7 @@
 #include <gyldan/core/storage.h>
 #include <gyldan/engine/journal.h>
 #include <gyldan/engine/read_index.h>
+#include <gyldan/engine/structural_audit.h>
 #include <gyldan/shared/sealing_failure.h>
 #include <gyldan/shared/logging.h>
 #include <gyldan/shared/types.h>
@@ -54,6 +55,7 @@ class Storage {
         // The engine's process-private read index for this open database
         // (ENG-48): its switch and counters.
         std::shared_ptr<engine::read_index::ReadIndex> read_index{};
+        std::function<engine::StructuralAudit(const std::vector<Uuid> &)> audit{};
     };
 
   private:
@@ -161,6 +163,14 @@ class Storage {
     TransactionOutcome transaction_outcome(const Uuid &handle, const Uuid &attempt) const {
         require_owner();
         return core_->transaction_outcome(handle, attempt);
+    }
+
+    engine::StructuralAudit audit_structural_bindings(const std::vector<Uuid> &scope = {}) const {
+        check_access();
+        if (!services_->audit) {
+            throw StateError(core::StateFault::no_provider);
+        }
+        return services_->audit(scope);
     }
 
     std::vector<UnitOpened> opened() const {

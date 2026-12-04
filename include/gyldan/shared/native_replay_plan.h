@@ -14,6 +14,7 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <gyldan/engine/capture/graph.h>
 #include <gyldan/engine/unit_metadata.h>
 #include <gyldan/shared/native_replay.h>
 #include <gyldan/shared/recovery.h>
@@ -30,8 +31,7 @@ template <files::File File> struct NativeReplayInput {
 struct NativeChildProof {
     UnitId child;
     UnitId parent;
-    core::HandleMode mode;
-    core::Version birth;
+    std::vector<core::ParentLink> links;
     journal::TransactionId transaction;
     JournalPublication before;
 };
@@ -51,6 +51,10 @@ struct NativeReplaySeeds {
     // A lazy lookup against that admitted checkpoint model. A definition is
     // distinct from a streamed Child proof: it invents no native attempt ID.
     std::function<std::optional<engine::UnitDefinition>(UnitId)> adopted;
+    // An older revision of a seeded unit is witnessed by retained checkpoints.
+    std::function<std::optional<core::Version>(UnitId, core::ChangeNumber)> checkpoint{};
+    std::function<std::optional<engine::capture::Frontier>(UnitId, core::ChangeNumber)>
+        observations{};
 };
 enum class NativeReplayCut { full_tail, required_prefix };
 
@@ -93,6 +97,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
 
     struct Adoption {
         UnitId parent;
+        std::vector<core::ParentLink> links;
         journal::TransactionId transaction;
     };
 
@@ -107,6 +112,16 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     Dependencies dependencies_;
     std::map<UnitId, NativeReplaySeed> seeds_;
     std::function<std::optional<engine::UnitDefinition>(UnitId)> adopted_;
+    std::function<std::optional<core::Version>(UnitId, core::ChangeNumber)> checkpoint_;
+    // Pin only numbered, non-root publications named by recorded graphs. Their
+    // own observed overlay bounds must survive later advances of the same unit.
+    using Coordinate = std::pair<UnitId, core::ChangeNumber>;
+    std::map<Coordinate, std::optional<core::Version>> bounds_;
+    using Frontier = engine::capture::Frontier;
+    std::function<std::optional<Frontier>(UnitId, core::ChangeNumber)> checkpoint_frontier_;
+    std::set<Coordinate> observation_pins_;
+    std::map<Coordinate, Frontier> observed_;
+    bool needs_observations_ = false;
     std::map<UnitId, engine::UnitDefinition> checkpoint_adoptions_;
     std::optional<DatabaseId> database_;
     std::map<UnitId, std::unique_ptr<Entry>> entries_;
@@ -129,13 +144,72 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         }
     }
 
+    bool rooted(const core::Version &capture) const {
+        const auto &nodes = capture.graph().nodes;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            if (nodes[i].links.empty() != (capture.layer(i).handle == root_.uuid())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool same_parents(const std::vector<core::ParentLink> &links,
+                             const std::vector<UnitId> &parents) {
+        return std::ranges::equal(links, parents, {}, &core::ParentLink::parent, &UnitId::uuid);
+    }
+
+    // Even a zero-change secondary occurrence needs the owner's committed
+    // adoption. Its own journal can still be absent for adoption-only replay.
+    void require_capture(const core::Version &capture, UnitId reading) {
+        if (!rooted(capture)) {
+            throw DatabaseRefused(Refusal::lineage_mismatch, reading);
+        }
+        const auto &nodes = capture.graph().nodes;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const auto point = capture.layer(i);
+            const auto unit = UnitId::from_uuid(point.handle);
+            if (unit != reading || i + 1 < nodes.size()) {
+                observation_pins_.emplace(unit, point.change);
+            }
+            if (unit != root_ && point.change != core::ChangeNumber::before_first()) {
+                bounds_.try_emplace({unit, point.change});
+            }
+            if (unit == reading) {
+                continue;
+            }
+            if (point.change != core::ChangeNumber::before_first() || unit == root_) {
+                require_change(unit, point.change);
+            } else {
+                const auto owner =
+                    UnitId::from_uuid(capture.layer(nodes[i].links.front().target).handle);
+                if (!checkpoint_adoption(unit, owner)) {
+                    require_birth(unit, owner);
+                }
+            }
+        }
+    }
+
+    template <class Visit> static void captures(const Header &header, Visit &&visit) {
+        if (header.kind == engine::ReplayKind::child) {
+            for (const auto &link : header.links) {
+                visit(link.capture);
+            }
+        } else if (header.base) {
+            visit(*header.base);
+        }
+        if (header.source) {
+            visit(*header.source);
+        }
+    }
+
     bool checkpoint_adoption(UnitId unit, std::optional<UnitId> expected_parent = {}) {
         if (unit == root_ || !adopted_) {
             return false;
         }
         auto found = checkpoint_adoptions_.find(unit);
         if (found != checkpoint_adoptions_.end()) {
-            if (expected_parent && found->second.parent != expected_parent->uuid()) {
+            if (expected_parent && found->second.links.front().parent != expected_parent->uuid()) {
                 throw DatabaseRefused(Refusal::lineage_mismatch, unit);
             }
             return true;
@@ -148,40 +222,25 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             initial != seeds_.end() && initial->second.initial_root) {
             throw DatabaseRefused(Refusal::lineage_mismatch, unit);
         }
-        if (definition->id != unit.uuid() || !definition->parent ||
-            *definition->parent == unit.uuid() ||
-            (expected_parent && *definition->parent != expected_parent->uuid()) ||
-            (definition->mode != core::HandleMode::overlay &&
-             definition->mode != core::HandleMode::cow) ||
-            definition->creation_version.empty() ||
-            definition->creation_version.front().handle != *definition->parent ||
-            definition->creation_version.back().handle != root_.uuid() ||
-            std::ranges::any_of(definition->creation_version,
-                                [&](const auto point) { return point.handle == unit.uuid(); })) {
+        if (definition->id != unit.uuid() || definition->links.empty() ||
+            (expected_parent && definition->links.front().parent != expected_parent->uuid())) {
             throw DatabaseRefused(Refusal::lineage_mismatch, unit);
         }
-        static_cast<void>(core::Version(definition->creation_version));
-        const auto birth = definition->creation_version;
-        checkpoint_adoptions_.emplace(unit, std::move(*definition));
-        std::set<UnitId> walked;
-        auto current = unit;
-        for (;;) {
-            if (!walked.insert(current).second) {
-                throw DatabaseRefused(Refusal::lineage_cycle, unit);
+        std::set<core::Uuid> parents;
+        for (const auto &link : definition->links) {
+            if (!parents.insert(link.parent).second ||
+                link.capture.layers().front().handle != link.parent ||
+                (link.mode != core::HandleMode::overlay && link.mode != core::HandleMode::cow) ||
+                std::ranges::any_of(link.capture.layers(), [&](const auto point) {
+                    return point.handle == unit.uuid();
+                })) {
+                throw DatabaseRefused(Refusal::lineage_mismatch, unit);
             }
-            const auto known = checkpoint_adoptions_.find(current);
-            if (known == checkpoint_adoptions_.end()) {
-                break;
-            }
-            current = UnitId::from_uuid(*known->second.parent);
         }
-        for (const auto point : birth) {
-            const auto dependency = UnitId::from_uuid(point.handle);
-            if (point.change != core::ChangeNumber::before_first()) {
-                require_change(dependency, point.change);
-            } else {
-                static_cast<void>(checkpoint_adoption(dependency));
-            }
+        const auto &adopted =
+            checkpoint_adoptions_.emplace(unit, std::move(*definition)).first->second;
+        for (const auto &link : adopted.links) {
+            require_capture(link.capture, unit);
         }
         return true;
     }
@@ -189,9 +248,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     bool matches_checkpoint_adoption(const Header &header) const {
         const auto found = checkpoint_adoptions_.find(UnitId::from_uuid(header.handle));
         return found != checkpoint_adoptions_.end() && header.kind == engine::ReplayKind::child &&
-               found->second.parent == header.journal_handle &&
-               header.child_mode == found->second.mode && header.base &&
-               header.base->layers() == found->second.creation_version;
+               found->second.links == header.links;
     }
 
     Entry &ensure(UnitId unit) {
@@ -206,7 +263,11 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         if (common.unit != unit || common.kind != catalog::FileKind::journal() ||
             common.role != (unit == root_ ? catalog::FileRole::root_journal
                                           : catalog::FileRole::unit_journal) ||
-            (unit == root_ ? !common.parents.empty() : common.parents.size() != 1)) {
+            (unit == root_ ? !common.parents.empty() : common.parents.empty())) {
+            throw DatabaseRefused(Refusal::lineage_mismatch, unit, common.file);
+        }
+        if (auto birth = adoptions_.find(unit);
+            birth != adoptions_.end() && !same_parents(birth->second.links, common.parents)) {
             throw DatabaseRefused(Refusal::lineage_mismatch, unit, common.file);
         }
         if (database_ && *database_ != common.database) {
@@ -236,16 +297,20 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         auto *result = entry.get();
         entries_.emplace(unit, std::move(entry));
         opening_.insert(unit);
-        for (const auto parent : result->file.header.parents) {
-            const bool proved = checkpoint_adoption(unit, parent);
-            auto &ancestor = ensure(parent);
-            if (!proved && ancestor.required_births.insert(unit).second &&
-                ancestor.cut == NativeReplayCut::required_prefix) {
-                ancestor.parsed = false;
-            }
+        const auto &parents = result->file.header.parents;
+        if (!parents.empty() && !checkpoint_adoption(unit, parents.front())) {
+            require_birth(unit, parents.front());
         }
         opening_.erase(unit);
         return *result;
+    }
+
+    void require_birth(UnitId child, UnitId owner) {
+        auto &ancestor = ensure(owner);
+        if (ancestor.required_births.insert(child).second &&
+            ancestor.cut == NativeReplayCut::required_prefix) {
+            ancestor.parsed = false;
+        }
     }
 
     void require_full(UnitId unit) {
@@ -283,16 +348,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         }
         for (const auto &[unit, seed] : seeds_) {
             require_full(unit);
-            for (const auto point : seed.base.layers()) {
-                if (point.handle == unit.uuid()) {
-                    continue;
-                }
-                if (point.change != core::ChangeNumber::before_first()) {
-                    require_change(UnitId::from_uuid(point.handle), point.change);
-                } else {
-                    static_cast<void>(checkpoint_adoption(UnitId::from_uuid(point.handle)));
-                }
-            }
+            require_capture(seed.base, unit);
         }
         for (;;) {
             const auto unparsed = std::ranges::find_if(
@@ -321,7 +377,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                         const auto child = UnitId::from_uuid(header.handle);
                         const auto parent = UnitId::from_uuid(header.journal_handle);
                         const auto [position, added] = adoptions_.emplace(
-                            child, Adoption{parent,
+                            child, Adoption{parent, header.links,
                                             journal::TransactionId::from_uuid(header.transaction)});
                         if (child == root_ || (!added && (position->second.parent != parent ||
                                                           position->second.transaction.uuid() !=
@@ -332,8 +388,23 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                             !matches_checkpoint_adoption(header)) {
                             throw DatabaseRefused(Refusal::lineage_mismatch, child);
                         }
+                        if (auto opened = entries_.find(child);
+                            opened != entries_.end() &&
+                            !same_parents(header.links, opened->second->file.header.parents)) {
+                            throw DatabaseRefused(Refusal::lineage_mismatch, child);
+                        }
                         births_seen.insert(child);
                     }
+                    if (header.source && !header.legacy_no_source_evidence) {
+                        needs_observations_ = true;
+                        for (const auto point : header.source->layers()) {
+                            observation_pins_.emplace(UnitId::from_uuid(point.handle),
+                                                      point.change);
+                        }
+                    }
+                    captures(header, [&](const auto &capture) {
+                        require_capture(capture, entry.file.header.unit);
+                    });
                     for (const auto coordinate : std::invoke(dependencies_, header)) {
                         const auto dependency = UnitId::from_uuid(coordinate.handle);
                         // A child's zero state is established by its parent's
@@ -370,15 +441,15 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 continue;
             }
             if (checkpoint_adoptions_.contains(unit)) {
-                if (checkpoint_adoptions_.at(unit).parent !=
-                    entry->file.header.parents.front().uuid()) {
+                if (!same_parents(checkpoint_adoptions_.at(unit).links,
+                                  entry->file.header.parents)) {
                     throw DatabaseRefused(Refusal::lineage_mismatch, unit, entry->file.header.file);
                 }
                 continue;
             }
             const auto adoption = adoptions_.find(unit);
             if (adoption == adoptions_.end() ||
-                adoption->second.parent != entry->file.header.parents.front()) {
+                !same_parents(adoption->second.links, entry->file.header.parents)) {
                 throw DatabaseRefused(Refusal::lineage_mismatch, unit, entry->file.header.file);
             }
             auto &parent = *entries_.at(adoption->second.parent);
@@ -391,12 +462,12 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                         const auto plan = engine::validate_change(change);
                         const auto &header = plan.header();
                         if (header.kind != engine::ReplayKind::child ||
-                            header.handle != unit.uuid() || !header.base || !header.child_mode) {
+                            header.handle != unit.uuid() || header.links.empty()) {
                             throw DatabaseRefused(Refusal::lineage_mismatch, unit);
                         }
-                        entry->child = NativeChildProof{
-                            unit,         adoption->second.parent,      *header.child_mode,
-                            *header.base, adoption->second.transaction, change.before};
+                        entry->child =
+                            NativeChildProof{unit, adoption->second.parent, header.links,
+                                             adoption->second.transaction, change.before};
                         throw RequiredPrefixReached{};
                     });
                 require_readable(ended);
@@ -453,6 +524,98 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         }
     }
 
+    void capture_publication_bounds() {
+        for (const auto &[id, entry] : entries_) {
+            const auto first = bounds_.lower_bound({id, core::ChangeNumber::before_first()});
+            if (first == bounds_.end() || first->first.first != id) {
+                continue;
+            }
+            if (entry->seed) {
+                const auto change = entry->seed->base.layers().front().change;
+                for (auto it = first;
+                     it != bounds_.end() && it->first.first == id && it->first.second <= change;
+                     ++it) {
+                    if (it->first.second == change) {
+                        it->second = entry->seed->base;
+                    } else if (checkpoint_) {
+                        it->second = checkpoint_(id, it->first.second);
+                    }
+                }
+            }
+            if (entry->prefix_count == 0) {
+                continue;
+            }
+            std::size_t seen = 0;
+            try {
+                const auto ended =
+                    scan(*entry, [&](const NativeChangeRecords &change, const auto &) {
+                        const auto plan = engine::validate_change(change);
+                        const auto &header = plan.header();
+                        if (header.change && header.base) {
+                            const auto point = bounds_.find({id, *header.change});
+                            if (point != bounds_.end()) {
+                                point->second =
+                                    engine::capture::at_change(*header.base, *header.change);
+                            }
+                        }
+                        if (++seen == entry->prefix_count) {
+                            throw RequiredPrefixReached{};
+                        }
+                    });
+                require_readable(ended);
+            } catch (const RequiredPrefixReached &) {
+            }
+        }
+        for (const auto &[coordinate, bound] : bounds_) {
+            if (!bound || bound->layers().front() !=
+                              core::LayerChange{coordinate.first.uuid(), coordinate.second}) {
+                throw RecoveryRefused(RecoveryFault::missing_dependencies);
+            }
+        }
+    }
+
+    void verify_topology(const core::Version &capture) const {
+        const auto &nodes = capture.graph().nodes;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const auto unit = UnitId::from_uuid(capture.layer(i).handle);
+            if (unit == root_) {
+                if (!nodes[i].links.empty()) {
+                    throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+                }
+                continue;
+            }
+            const auto adopted = adoptions_.find(unit);
+            const auto checkpoint = checkpoint_adoptions_.find(unit);
+            if (adopted == adoptions_.end() && checkpoint == checkpoint_adoptions_.end()) {
+                throw RecoveryRefused(RecoveryFault::missing_dependencies);
+            }
+            const auto &links =
+                adopted != adoptions_.end() ? adopted->second.links : checkpoint->second.links;
+            const auto coordinate = capture.layer(i);
+            if (coordinate.change != core::ChangeNumber::before_first()) {
+                const auto &lower = bounds_.at({unit, coordinate.change});
+                if (!engine::capture::at_least(capture.subview(i), *lower)) {
+                    throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+                }
+            }
+            if (links.size() != nodes[i].links.size()) {
+                throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+            }
+            for (std::size_t j = 0; j < links.size(); ++j) {
+                const auto edge = nodes[i].links[j];
+                const auto target = static_cast<std::size_t>(edge.target);
+                const auto parent = capture.layer(target);
+                if (parent.handle != links[j].parent ||
+                    edge.mode != static_cast<long long>(links[j].mode) ||
+                    (links[j].mode == core::HandleMode::cow
+                         ? capture.subview(target) != links[j].capture
+                         : !engine::capture::at_least(capture.subview(target), links[j].capture))) {
+                    throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+                }
+            }
+        }
+    }
+
     bool eligible(const Header &header, const std::map<core::Uuid, Progress> &progress) const {
         const auto existing = progress.find(header.handle);
         if (header.kind == engine::ReplayKind::root) {
@@ -473,11 +636,31 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 throw DatabaseRefused(Refusal::lineage_mismatch, UnitId::from_uuid(header.handle));
             }
         }
-        for (const auto point : std::invoke(dependencies_, header)) {
-            const auto found = progress.find(point.handle);
-            if (found == progress.end() || point.change > found->second.latest) {
-                return false;
+        if (header.kind == engine::ReplayKind::merge) {
+            const auto &source = *header.source;
+            const auto &links = source.graph().nodes.back().links;
+            if (std::ranges::none_of(links, [&](const auto &edge) {
+                    return source.layer(static_cast<std::size_t>(edge.target)).handle ==
+                           header.journal_handle;
+                })) {
+                throw DatabaseRefused(Refusal::lineage_mismatch,
+                                      UnitId::from_uuid(header.journal_handle));
             }
+        }
+        const auto available = [&](const auto point) {
+            const auto found = progress.find(point.handle);
+            return found != progress.end() && point.change <= found->second.latest;
+        };
+        if (!std::ranges::all_of(std::invoke(dependencies_, header), available)) {
+            return false;
+        }
+        bool ready = true;
+        captures(header, [&](const auto &capture) {
+            ready = ready && std::ranges::all_of(capture.layers(), available);
+            verify_topology(capture);
+        });
+        if (!ready) {
+            return false;
         }
         return true;
     }
@@ -490,15 +673,82 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 if (progress.contains(unit.uuid())) {
                     continue;
                 }
-                if (std::ranges::all_of(definition.creation_version, [&](const auto point) {
-                        const auto found = progress.find(point.handle);
-                        return found != progress.end() && point.change <= found->second.latest;
+                if (std::ranges::all_of(definition.links, [&](const auto &link) {
+                        return std::ranges::all_of(link.capture.layers(), [&](const auto point) {
+                            const auto found = progress.find(point.handle);
+                            return found != progress.end() && point.change <= found->second.latest;
+                        });
                     })) {
                     progress.emplace(unit.uuid(), Progress{core::ChangeNumber::before_first()});
                     added = true;
                 }
             }
         } while (added);
+    }
+
+    using Latest = std::map<UnitId, std::pair<core::ChangeNumber, Frontier>>;
+
+    Frontier layer_observations(const Coordinate &point, const Latest &latest) const {
+        if (const auto prior = observed_.find(point); prior != observed_.end()) {
+            return prior->second;
+        }
+        const auto &[unit, revision] = point;
+        if (const auto found = latest.find(unit);
+            found != latest.end() && found->second.first == revision) {
+            return found->second.second;
+        }
+        if (checkpoint_frontier_) {
+            if (auto stored = checkpoint_frontier_(unit, revision)) {
+                return *stored;
+            }
+        }
+        if (revision == core::ChangeNumber::before_first()) {
+            if (unit == root_) {
+                return {};
+            }
+            if (const auto adopted = checkpoint_adoptions_.find(unit);
+                adopted != checkpoint_adoptions_.end()) {
+                Frontier result;
+                for (const auto &link : adopted->second.links) {
+                    include_observations(result, link.capture, latest);
+                }
+                return result;
+            }
+        }
+        throw RecoveryRefused(RecoveryFault::missing_dependencies);
+    }
+
+    void include_observations(Frontier &result, const core::Version &capture,
+                              const Latest &latest) const {
+        for (const auto point : capture.layers()) {
+            engine::capture::observe(result, point);
+            engine::capture::observe(
+                result,
+                layer_observations({UnitId::from_uuid(point.handle), point.change}, latest));
+        }
+    }
+
+    void publication_observations(const Header &header, Latest &latest) {
+        if (!needs_observations_ || header.kind == engine::ReplayKind::close) {
+            return;
+        }
+        const auto unit = UnitId::from_uuid(header.handle);
+        Frontier result;
+        if (header.kind == engine::ReplayKind::child) {
+            for (const auto &link : header.links) {
+                include_observations(result, link.capture, latest);
+            }
+        } else if (header.base) {
+            include_observations(result, *header.base, latest);
+        }
+        if (header.source && !header.legacy_no_source_evidence) {
+            include_observations(result, *header.source, latest);
+        }
+        const auto revision = header.change.value_or(core::ChangeNumber::before_first());
+        if (observation_pins_.contains({unit, revision})) {
+            observed_.emplace(Coordinate{unit, revision}, result);
+        }
+        latest.insert_or_assign(unit, std::pair{revision, std::move(result)});
     }
 
     template <class Visit> void schedule(Visit &&visit) {
@@ -535,7 +785,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 throw RecoveryRefused(RecoveryFault::missing_dependencies);
             }
             const auto &header = selected->next->header();
-            std::invoke(visit, selected->next->recorded_change(), *selected->next_end);
+            std::invoke(visit, header, selected->next->recorded_change(), *selected->next_end);
             if (header.kind == engine::ReplayKind::root ||
                 header.kind == engine::ReplayKind::child) {
                 progress.emplace(header.handle, Progress{core::ChangeNumber::before_first()});
@@ -566,9 +816,10 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             throw DatabaseRefused(Refusal::lineage_mismatch, root);
         }
         adopted_ = std::move(seeds.adopted);
+        checkpoint_ = std::move(seeds.checkpoint);
+        checkpoint_frontier_ = std::move(seeds.observations);
         for (auto &seed : seeds.units) {
-            if (seed.base.layers().front().handle != seed.owner.uuid() ||
-                seed.base.layers().back().handle != root_.uuid() ||
+            if (seed.base.layers().front().handle != seed.owner.uuid() || !rooted(seed.base) ||
                 (seed.initial_root &&
                  (seed.owner != root_ || seed.base.layers().size() != 1 || seed.before.previous ||
                   seed.base.layers().front().change != core::ChangeNumber::before_first())) ||
@@ -600,7 +851,19 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         state_ = State::validating;
         try {
             discover();
-            schedule([](const auto &, const auto &) {});
+            capture_publication_bounds();
+            for (const auto &[unit, seed] : seeds_) {
+                verify_topology(seed.base);
+            }
+            for (const auto &[unit, definition] : checkpoint_adoptions_) {
+                for (const auto &link : definition.links) {
+                    verify_topology(link.capture);
+                }
+            }
+            Latest latest;
+            schedule([&](const Header &header, const auto &, const auto &) {
+                publication_observations(header, latest);
+            });
             state_ = State::validated;
         } catch (...) {
             state_ = State::failed;
@@ -659,9 +922,18 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         return found == checkpoint_adoptions_.end() ? std::nullopt : std::optional(found->second);
     }
 
+    Frontier replay_frontier(const core::Version &capture) const {
+        require_validated();
+        Frontier result;
+        include_observations(result, capture, {});
+        return result;
+    }
+
     template <class Visit> void for_each(Visit &&visit) {
         require_validated();
-        schedule(std::forward<Visit>(visit));
+        schedule([&](const Header &, const auto &change, const auto &end) {
+            std::invoke(visit, change, end);
+        });
     }
 };
 template <class Lookup, class Dependencies>

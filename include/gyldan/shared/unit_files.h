@@ -19,10 +19,26 @@ inline journal::JournalHeader application_journal_header() {
 
 inline bool is_previous_journal_encoding(const journal::JournalHeader &header) {
     const auto current = application_journal_header();
-    return header.frames == current.frames &&
+    return header.frames == current.frames && header.records != current.records &&
            (header.records == journal::RecordEncoding::of(1) ||
-            header.records == journal::RecordEncoding::of(2));
+            header.records == journal::RecordEncoding::of(2) ||
+            header.records == journal::RecordEncoding::of(3));
 }
+
+class JournalUpgradeRequired : public DatabaseRefused {
+    std::string message_;
+
+  public:
+    JournalUpgradeRequired(const journal::JournalHeader &format, const catalog::KnownFile &known)
+        : DatabaseRefused(Refusal::journal_upgrade_required, known.header.unit, known.header.file),
+          message_("Journal frames " + std::to_string(base::NumberAccess::raw(format.frames)) +
+                   ", records " + std::to_string(base::NumberAccess::raw(format.records)) +
+                   " require an upgrade. Run gyldan-journal-upgrade.") {}
+
+    const char *what() const noexcept override {
+        return message_.c_str();
+    }
+};
 
 template <files::Folder Folder>
 void verify_journal_header(Folder &folder, const catalog::KnownFile &known) {
@@ -35,7 +51,7 @@ void verify_journal_header(Folder &folder, const catalog::KnownFile &known) {
         throw DatabaseRefused(Refusal::journal_mismatch, known.header.unit, known.header.file);
     }
     if (is_previous_journal_encoding(format)) {
-        throw DatabaseRefused(Refusal::journal_upgrade_required, known.header.unit, known.header.file);
+        throw JournalUpgradeRequired(format, known);
     }
     const auto current = application_journal_header();
     if (format.frames != current.frames || format.records != current.records) {

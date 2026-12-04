@@ -236,6 +236,17 @@ class Authority {
             throw AuthorityRefused(AuthorityFault::released);
         }
 
+        Lease take(catalog::UnitId unit) {
+            const auto found = std::ranges::find_if(
+                leases_, [&](const Lease &lease) { return lease.proof().unit() == unit; });
+            if (found == leases_.end()) {
+                throw AuthorityRefused(AuthorityFault::wrong_purpose);
+            }
+            Lease result = std::move(*found);
+            leases_.erase(found);
+            return result;
+        }
+
         void release() {
             for (auto at = leases_.rbegin(); at != leases_.rend(); ++at) {
                 at->release();
@@ -258,7 +269,7 @@ class Authority {
                 std::make_unique<Lock>(typename Lock::name_type(folder, filename), options);
         } catch (const files::LockBusy &) {
             if (purpose == AuthorityPurpose::unit_writer) {
-                throw core::WriterBusy();
+                throw core::WriterBusy(unit->uuid());
             }
             throw DatabaseRefused(Refusal::busy, unit);
         }

@@ -100,6 +100,13 @@ class NativeUnitStorage {
             return read([](const auto &view) { return view.empty(); });
         }
 
+        View empty_model() const {
+            if (const auto *checked = std::get_if<1>(&view_)) {
+                return View(std::in_place_index<1>, checked->empty_model());
+            }
+            return View(std::get<0>(view_).empty_model());
+        }
+
         base::ByteCount payload_limit() const noexcept {
             return read([](const auto &view) { return view.payload_limit(); });
         }

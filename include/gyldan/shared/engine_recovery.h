@@ -203,7 +203,7 @@ template <class Factory> class EngineRecoveryReceiver {
         if (captured_.empty() && mode_ == Database::ReplayMode::fresh) {
             return;
         }
-        if (descriptor_ && descriptor_->definition.parent &&
+        if (descriptor_ && !descriptor_->definition.links.empty() &&
             descriptor_->change == core::ChangeNumber::before_first() &&
             mode_ == Database::ReplayMode::catch_up) {
             return;

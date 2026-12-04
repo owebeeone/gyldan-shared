@@ -172,8 +172,11 @@ void prepared_unadopted_candidate_is_not_openable() {
     fixture_phase = "unadopted native candidate";
     Fixture fixture;
     Factory factory(fixture.context());
-    auto abandoned =
-        factory.prepare({abandoned_id, fixture_database, core::HandleMode::overlay, "orphan", {}});
+    auto abandoned = factory.prepare(
+        {abandoned_id,
+         {{fixture_database, core::HandleMode::overlay,
+           core::Version::compose({fixture_database, core::ChangeNumber::before_first()})}},
+         "orphan"});
     bool refused = false;
     try {
         static_cast<void>(factory.open(abandoned_id));
@@ -210,7 +213,7 @@ void catch_up_borrows_one_lease_and_retirement_preserves_read_pins() {
                 "replay publication released caller's retained lease");
     };
     factory.emplace(std::move(context));
-    prepared = factory->prepare({fixture_database, {}, core::HandleMode::overlay, "main", {}});
+    prepared = factory->prepare({fixture_database, {}, "main"});
     auto writing = prepared->begin();
     require(calls == 1 && writing->proof_handle() == observed,
             "outer begin reacquired or recursively recovered authority");
@@ -251,9 +254,12 @@ void publication_tickets_are_per_candidate_and_complete_after_cleanup() {
         return ticket;
     };
     Factory factory(std::move(context));
-    auto root = factory.prepare({fixture_database, {}, core::HandleMode::overlay, "main", {}});
-    auto child =
-        factory.prepare({abandoned_id, fixture_database, core::HandleMode::overlay, "child", {}});
+    auto root = factory.prepare({fixture_database, {}, "main"});
+    auto child = factory.prepare(
+        {abandoned_id,
+         {{fixture_database, core::HandleMode::overlay,
+           core::Version::compose({fixture_database, core::ChangeNumber::before_first()})}},
+         "child"});
     const std::string key = "work";
     const std::string value = "retained mapped context";
     const auto bytes = [](const std::string &text) {
@@ -330,7 +336,7 @@ void inherited_recovery_borrowing_does_not_clear_parent_authority() {
         {},
         {}};
     ProcessFactory factory(std::move(context));
-    auto storage = factory.prepare({fixture_database, {}, core::HandleMode::overlay, "main", {}});
+    auto storage = factory.prepare({fixture_database, {}, "main"});
     auto writer = storage.begin();
     auto proof = writer->proof_handle();
     std::optional<ProcessFactory::Borrowing> borrowed(

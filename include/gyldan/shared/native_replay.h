@@ -144,7 +144,7 @@ inline NativeChangeRecords decode_change(const journal::CommittedTransaction &tr
         }
         case core::RecordKind::Child: {
             // The parent journal owns child-creation's attempt and prior mark.
-            owner = core::RecordFields::uuid(first.child->parents.front());
+            owner = core::RecordFields::uuid(first.child->links.front().parent);
             break;
         }
         case core::RecordKind::Close: {

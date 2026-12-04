@@ -190,7 +190,7 @@ struct Target {
 
     explicit Target(Folder &from) {
         Factory creating(files.context());
-        auto empty = creating.prepare({fixture_root, {}, core::HandleMode::overlay, "main", {}});
+        auto empty = creating.prepare({fixture_root, {}, "main"});
         const auto spec = empty.native().spec();
         {
             auto release_creation = empty.begin();
@@ -296,10 +296,13 @@ void missing_external_ancestry_refuses_before_any_model_mutation() {
                       Reopen{&live.files.folder, info.name}, fixture_root);
     auto attempt = adapter.begin(fixture_root, fixture_invalid);
     attempt.add(core::Records::child(
-        b::Uuid::parse("00000000-0000-4000-8000-000000000998"), fixture_root,
-        core::HandleMode::overlay,
-        core::Version({{fixture_root, core::ChangeNumber::first().next()},
-                       {fixture_invalid, core::ChangeNumber::before_first()}})));
+        b::Uuid::parse("00000000-0000-4000-8000-000000000998"),
+        {{fixture_root, core::HandleMode::overlay,
+          core::Version::compose(
+              {fixture_root, core::ChangeNumber::first().next()},
+              {{core::HandleMode::overlay,
+                core::Version::compose(
+                    {fixture_invalid, core::ChangeNumber::before_first()})}})}}));
     attempt.make_durable(
         core::Commits::make(std::nullopt, core::ChangeNumber::first().next(), {}, {}));
     Target target(live.files);
@@ -390,7 +393,7 @@ void visible_publication_failure_is_never_rolled_back() {
     Target target(live.files);
     auto fail = std::make_shared<std::optional<c::UnitId>>(c::UnitId::from_uuid(fixture_root));
     auto factory = fault_factory(target, fail);
-    auto storage = factory.prepare({fixture_root, {}, core::HandleMode::overlay, "main", {}});
+    auto storage = factory.prepare({fixture_root, {}, "main"});
     auto lease =
         s::Authority(target.files.folder)
             .unit(c::DatabaseId::from_uuid(fixture_database), c::UnitId::from_uuid(fixture_root));
@@ -431,7 +434,7 @@ void child_initial_failure_does_not_claim_parent_attempt_visibility() {
     Target target(live.files);
     auto fail = std::make_shared<std::optional<c::UnitId>>(c::UnitId::from_uuid(child_id));
     auto factory = fault_factory(target, fail);
-    auto storage = factory.prepare({fixture_root, {}, core::HandleMode::overlay, "main", {}});
+    auto storage = factory.prepare({fixture_root, {}, "main"});
     auto lease =
         s::Authority(target.files.folder)
             .unit(c::DatabaseId::from_uuid(fixture_database), c::UnitId::from_uuid(fixture_root));

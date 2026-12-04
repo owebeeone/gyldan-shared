@@ -110,7 +110,7 @@ struct Fixture {
         auto tx = writer.begin(attempt(transaction));
         tx.add(core::encode(core::Records::begin(
             owner().uuid(),
-            core::Version({{owner().uuid(), core::ChangeNumber::before_first()}}))));
+            core::Version::compose({owner().uuid(), core::ChangeNumber::before_first()}))));
         tx.add(core::encode(
             core::Records::set_store("setting", core::Key::none(), core::Value::string("value"))));
         const auto body = core::Commits::make(
@@ -121,9 +121,9 @@ struct Fixture {
 
     static j::JournalPosition child(Writer &writer, unsigned transaction = 202) {
         auto tx = writer.begin(attempt(transaction));
-        tx.add(core::encode(
-            core::Records::child(id(11), owner().uuid(), core::HandleMode::overlay,
-                                 core::Version({{owner().uuid(), core::ChangeNumber::first()}}))));
+        tx.add(core::encode(core::Records::child(
+            id(11), {{owner().uuid(), core::HandleMode::overlay,
+                      core::Version::compose({owner().uuid(), core::ChangeNumber::first()})}})));
         return tx.commit(core::encode(lifecycle(core::ChangeNumber::first())));
     }
 };
@@ -321,7 +321,7 @@ void decoding_refusals_and_limits() {
         auto tx = writer.begin(attempt(214));
         tx.add(core::encode(core::Records::begin(
             owner().uuid(),
-            core::Version({{owner().uuid(), core::ChangeNumber::before_first()}}))));
+            core::Version::compose({owner().uuid(), core::ChangeNumber::before_first()}))));
         tx.add(
             core::encode(core::Records::set_store("same", core::Key::none(), core::Value::null())));
         tx.add(
@@ -360,9 +360,9 @@ void decoding_refusals_and_limits() {
         Fixture fixture;
         auto writer = fixture.writer();
         auto tx = writer.begin(attempt(213));
-        tx.add(core::encode(
-            core::Records::child(id(11), owner().uuid(), core::HandleMode::cow,
-                                 core::Version({{owner().uuid(), core::ChangeNumber::first()}}))));
+        tx.add(core::encode(core::Records::child(
+            id(11), {{owner().uuid(), core::HandleMode::cow,
+                      core::Version::compose({owner().uuid(), core::ChangeNumber::first()})}})));
         tx.commit(core::encode(Fixture::lifecycle()));
         auto stream = fixture.stream();
         refused(s::Refusal::journal_invalid,

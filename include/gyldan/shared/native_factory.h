@@ -17,6 +17,7 @@
 #include <gyldan/shared/journal_router.h>
 #include <gyldan/shared/native_store.h>
 #include <gyldan/shared/publication_work.h>
+#include <gyldan/shared/recovery.h>
 #include <gyldan/shared/unit_files.h>
 
 namespace gyldan::shared {
@@ -59,6 +60,7 @@ class NativeFactory {
         Options options{};
         Observer observer{};
         std::optional<catalog::UnitId> root_unit{};
+        std::function<engine::capture::Frontier(const core::Version &)> replay_observations{};
         std::function<UnitAdmission(core::Uuid)> admission{};
         std::function<void(core::Uuid, std::shared_ptr<Proof>)> before_write{};
         std::function<void()> retirement{};
@@ -240,9 +242,8 @@ class NativeFactory {
             throw DatabaseRefused(Refusal::not_trusted, entry->native.spec().naming.handle.unit);
         }
         const auto &parents = entry->native.spec().naming.handle.parents;
-        if ((found->definition.parent &&
-             (parents.size() != 1 || parents.front().uuid() != *found->definition.parent)) ||
-            (!found->definition.parent && !parents.empty())) {
+        if (!std::ranges::equal(parents, found->definition.links, {}, &catalog::UnitId::uuid,
+                                &core::ParentLink::parent)) {
             throw DatabaseRefused(Refusal::lineage_mismatch,
                                   entry->native.spec().naming.handle.unit);
         }
@@ -255,7 +256,7 @@ class NativeFactory {
             throw DatabaseRefused(Refusal::lineage_cycle,
                                   catalog::UnitId::from_uuid(definition.id));
         }
-        if (!definition.parent) {
+        if (definition.links.empty()) {
             if (!state_->context.root_unit ||
                 *state_->context.root_unit != catalog::UnitId::from_uuid(definition.id)) {
                 throw DatabaseRefused(Refusal::lineage_mismatch,
@@ -263,12 +264,17 @@ class NativeFactory {
             }
             return;
         }
-        auto parent = ensure(*definition.parent);
+        auto parent = ensure(definition.links.front().parent);
         require_adopted(parent, visited);
         auto parent_view = parent->native.latest_checked();
-        const auto adopted = engine::UnitMetadata<Native>::children_metadata(parent_view);
-        if (std::ranges::find(adopted.children, definition.id) == adopted.children.end()) {
+        const auto adopted =
+            engine::UnitMetadata<Native>::child_definition(parent_view, definition.id);
+        if (!adopted) {
             throw core::KeyError(core::KeyFault::unknown_instance);
+        }
+        if (*adopted != definition) {
+            throw DatabaseRefused(Refusal::lineage_mismatch,
+                                  catalog::UnitId::from_uuid(definition.id));
         }
     }
 
@@ -438,6 +444,11 @@ class NativeFactory {
         }
 
         std::unique_ptr<Writer> begin() {
+            return begin_admitted({});
+        }
+
+      private:
+        std::unique_ptr<Writer> begin_admitted(std::optional<Lease> admitted) {
             core::require_outside_migration_callback();
             if (assessment_) {
                 throw core::StateError(core::StateFault::read_only);
@@ -446,11 +457,14 @@ class NativeFactory {
             try {
                 auto native = [&]() -> std::unique_ptr<typename Native::Writer> {
                     std::unique_lock held(entry_->mutex);
-                    if (auto borrowed = entry_->borrowed_writer.lock()) {
+                    if (auto borrowed = entry_->borrowed_writer.lock(); borrowed && !admitted) {
                         held.unlock();
                         return entry_->native.begin_borrowing(std::move(borrowed));
                     }
                     auto lease = [&] {
+                        if (admitted) {
+                            return std::move(*admitted);
+                        }
                         if (entry_->creation_lease) {
                             auto lease = std::move(*entry_->creation_lease);
                             entry_->creation_lease.reset();
@@ -481,6 +495,7 @@ class NativeFactory {
             }
         }
 
+      public:
         Native native() const {
             if (assessment_) {
                 throw core::StateError(core::StateFault::read_only);
@@ -532,6 +547,13 @@ class NativeFactory {
             ids.push_back(catalog::UnitId::from_uuid(unit));
         }
         return state_->authority.units_ordered(state_->context.database, ids);
+    }
+
+    auto begin_birth(core::Uuid owner, std::span<const core::Uuid> units) const {
+        auto storage = open(owner);
+        auto leases = reserve_migration_units(units);
+        auto writer = storage.begin_admitted(leases.take(catalog::UnitId::from_uuid(owner)));
+        return std::pair(std::move(writer), std::move(leases));
     }
 
     void check_new_handle() const {
@@ -643,7 +665,7 @@ class NativeFactory {
         if (layout && !layout->valid()) {
             throw core::ValueError(core::ValueFault::invalid_tree_layout);
         }
-        if (!definition.parent) {
+        if (definition.links.empty()) {
             std::lock_guard held(state_->mutex);
             if (state_->context.root_unit && state_->context.root_unit->uuid() != definition.id) {
                 throw DatabaseRefused(Refusal::lineage_mismatch,
@@ -652,7 +674,9 @@ class NativeFactory {
         }
         if (auto existing = find(definition.id)) {
             std::lock_guard held(existing->mutex);
-            if (layout && *layout != existing->native.spec().tree_layout) {
+            if ((layout && *layout != existing->native.spec().tree_layout) ||
+                !std::ranges::equal(definition.links, existing->native.spec().naming.handle.parents,
+                                    {}, &core::ParentLink::parent, &catalog::UnitId::uuid)) {
                 throw DatabaseRefused(Refusal::lineage_mismatch,
                                       catalog::UnitId::from_uuid(definition.id));
             }
@@ -685,8 +709,8 @@ class NativeFactory {
             }
         }
         std::vector<catalog::UnitId> parents;
-        if (definition.parent) {
-            parents.push_back(catalog::UnitId::from_uuid(*definition.parent));
+        for (const auto &link : definition.links) {
+            parents.push_back(catalog::UnitId::from_uuid(link.parent));
         }
         const catalog::NamingContext naming{
             context.stem,
@@ -725,9 +749,9 @@ class NativeFactory {
             std::lock_guard held(state_->mutex);
             auto [where, inserted] = state_->units.emplace(definition.id, entry);
             if (!inserted) {
-                throw core::WriterBusy();
+                throw core::WriterBusy(definition.id);
             }
-            if (!definition.parent) {
+            if (definition.links.empty()) {
                 context.root_unit = naming.handle.unit;
             }
             return Storage(state_, where->second);
@@ -765,7 +789,7 @@ class NativeFactory {
             return std::nullopt;
         }
         const auto known = descriptor(entry);
-        if (known.definition.parent || known.definition.label != name) {
+        if (!known.definition.links.empty() || known.definition.label != name) {
             throw core::KeyError(core::KeyFault::unknown_instance);
         }
         return Storage(state_, entry);
@@ -792,6 +816,13 @@ class NativeFactory {
             throw core::StateError(core::StateFault::migration_scan_incomplete);
         }
         return Storage(state_, entry->native.latest_checked());
+    }
+
+    engine::capture::Frontier replay_frontier(const core::Version &capture) const {
+        if (!state_->context.replay_observations) {
+            throw RecoveryRefused(RecoveryFault::missing_dependencies);
+        }
+        return state_->context.replay_observations(capture);
     }
 
     Binding journal_binding(core::Uuid unit) const {

@@ -96,7 +96,12 @@ void ordered_all_or_release_and_open_downgrade() {
     {
         auto high = authority.unit(db(), unit(9));
         const std::vector wanted{unit(9), unit(2), unit(9)};
-        busy([&] { static_cast<void>(authority.units_ordered(db(), wanted)); });
+        try {
+            static_cast<void>(authority.units_ordered(db(), wanted));
+            throw std::runtime_error("busy ancestor admitted");
+        } catch (const core::WriterBusy &error) {
+            require(error.unit() == unit(9).uuid(), "busy ancestor identity was lost");
+        }
         auto low = authority.unit(db(), unit(2));
         low.proof().check();
     }
@@ -106,7 +111,10 @@ void ordered_all_or_release_and_open_downgrade() {
         const auto proofs = held.proofs();
         require(proofs.size() == 2 && proofs[0].unit() == unit(2) && proofs[1].unit() == unit(9),
                 "multiunit order or dedup wrong");
+        auto owner = held.take(unit(9));
         held.release();
+        require(owner.proof().unit() == unit(9) && proofs.back().status() == f::LockStatus::held,
+                "transferred creation writer lost its reserved lease");
         require(proofs.front().status() == f::LockStatus::released,
                 "ordered release left proof valid");
     }

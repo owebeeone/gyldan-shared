@@ -124,10 +124,13 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto read_index = engine.read_index_owner();
         auto core = engine.open(std::move(uuids), std::move(router),
                                 factory.control()->guard(ViewUse::retained));
-        auto storage = std::make_unique<Storage>(
-            std::move(core),
+        auto supported =
             services(factory, std::move(folder), database, std::move(authority), std::move(process),
-                     std::move(sealing), std::move(logging), std::move(read_index), options));
+                     std::move(sealing), std::move(logging), std::move(read_index), options);
+        supported.audit = [engine = std::move(engine)](const std::vector<Uuid> &scope) {
+            return engine.audit_structural_bindings(scope);
+        };
+        auto storage = std::make_unique<Storage>(std::move(core), std::move(supported));
         return {std::move(storage), disposition, database};
     }
 

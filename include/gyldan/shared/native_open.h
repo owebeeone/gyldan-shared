@@ -193,6 +193,7 @@ class NativeOpen {
         std::optional<UnitId> replay_unit;
         std::unique_ptr<SealExecutor<Space, Folder, Process>> executor;
         std::atomic<bool> replaying{false};
+        std::function<engine::capture::Frontier(const core::Version &)> replay_observations;
         std::exception_ptr open_loss;
         bool rebuilding = false;
         bool exposed = false;
@@ -249,6 +250,13 @@ class NativeOpen {
                                                .options = context.options,
                                                .observer = context.observer,
                                                .root_unit = context.root};
+            supplied.replay_observations = [weak](const core::Version &capture) {
+                const auto state = weak.lock();
+                if (!state || !state->replay_observations) {
+                    throw RecoveryRefused(RecoveryFault::missing_dependencies);
+                }
+                return state->replay_observations(capture);
+            };
             supplied.admission = [weak](core::Uuid unit) {
                 const auto state = weak.lock();
                 if (!state) {
@@ -628,6 +636,13 @@ class NativeOpen {
                                                .options = context.options,
                                                .observer = context.observer,
                                                .root_unit = context.root};
+            supplied.replay_observations = [weak](const core::Version &capture) {
+                const auto state = weak.lock();
+                if (!state || !state->replay_observations) {
+                    throw RecoveryRefused(RecoveryFault::missing_dependencies);
+                }
+                return state->replay_observations(capture);
+            };
             supplied.admission = [weak, selected, admission](core::Uuid unit) {
                 if (unit == selected.uuid()) {
                     return admission;
@@ -682,6 +697,7 @@ class NativeOpen {
                 borrowings.clear();
                 proofs.clear();
                 extra_leases.clear();
+                replay_observations = {};
                 replaying.store(false, std::memory_order_release);
                 rebuilding = false;
                 candidates.clear();
@@ -696,7 +712,11 @@ class NativeOpen {
         struct ReplayScope {
             State &state;
 
-            ReplayScope(State &owner, UnitId unit) : state(owner) {
+            template <class Plan>
+            ReplayScope(State &owner, UnitId unit, const Plan &plan) : state(owner) {
+                state.replay_observations = [&plan](const core::Version &capture) {
+                    return plan.replay_frontier(capture);
+                };
                 std::lock_guard held(state.seal_mutex);
                 state.replay_unit = unit;
                 state.replaying.store(true, std::memory_order_release);
@@ -1023,7 +1043,7 @@ class NativeOpen {
             if (!saved && !input.latest_transaction() && beyond == journal::Beyond::nothing_more) {
                 if (!captured.empty()) {
                     const auto descriptor = engine::UnitMetadata<Storage>::require(captured);
-                    if (!descriptor.definition.parent ||
+                    if (descriptor.definition.links.empty() ||
                         descriptor.change != core::ChangeNumber::before_first() ||
                         descriptor.closed || descriptor.database_uuid != context.database.uuid() ||
                         descriptor.definition.id != unit.uuid()) {
@@ -1116,7 +1136,7 @@ class NativeOpen {
             }
             auto seal_exclusion =
                 authority.unit(context.database, unit, catalog::LockPurpose::seal_job);
-            ReplayScope replay(*this, unit);
+            ReplayScope replay(*this, unit, sources);
             auto replay_space = Space::open(context.folder, admission.spec, mapped::Access::writer,
                                             context.boot, context.uuids);
             auto replay_token = replay_space.begin_current_replay(inspected.selected());
@@ -1235,8 +1255,8 @@ class NativeOpen {
                 }
             }
             std::vector<UnitId> parents;
-            if (definition.parent) {
-                parents.push_back(UnitId::from_uuid(*definition.parent));
+            for (const auto &link : definition.links) {
+                parents.push_back(UnitId::from_uuid(link.parent));
             }
             mapped::UnitSpec spec{{context.stem, {context.database, unit, std::move(parents)}},
                                   WorkingSetId::from_uuid(context.uuids.next()),
@@ -1411,7 +1431,7 @@ class NativeOpen {
                 }
                 std::optional<engine::UnitDefinition> birth;
                 if (genesis) {
-                    if (observed->common().parents.size() != 1) {
+                    if (observed->common().parents.empty()) {
                         throw DatabaseRefused(Refusal::lineage_mismatch, unit);
                     }
                     auto parent = factory->open(observed->common().parents.front().uuid());
@@ -1420,6 +1440,10 @@ class NativeOpen {
                         engine::UnitMetadata<Storage>::child_definition(parent_view, unit.uuid());
                     if (!birth) {
                         return {};
+                    }
+                    if (!std::ranges::equal(birth->links, observed->common().parents, {},
+                                            &core::ParentLink::parent, &UnitId::uuid)) {
+                        throw DatabaseRefused(Refusal::lineage_mismatch, unit);
                     }
                 }
                 ExclusiveOpen upgrade(*this);
@@ -1494,8 +1518,8 @@ class NativeOpen {
                 const auto descriptor = before.empty()
                                             ? std::optional<engine::UnitDescriptor>{}
                                             : engine::UnitMetadata<Storage>::read(before);
-                if (descriptor && descriptor->definition.parent) {
-                    auto parent = factory->open(*descriptor->definition.parent);
+                if (descriptor && !descriptor->definition.links.empty()) {
+                    auto parent = factory->open(descriptor->definition.links.front().parent);
                     auto parent_view = parent.latest_checked();
                     const auto adopted =
                         engine::UnitMetadata<Storage>::child_definition(parent_view, unit.uuid());
@@ -1506,18 +1530,47 @@ class NativeOpen {
                         throw DatabaseRefused(Refusal::lineage_mismatch, unit);
                     }
                 }
-                std::vector<core::LayerChange> version{
-                    {unit.uuid(),
-                     descriptor ? descriptor->change : core::ChangeNumber::before_first()}};
-                if (descriptor) {
-                    version.insert(version.end(), descriptor->base.begin(), descriptor->base.end());
-                } else if (birth) {
-                    version.insert(version.end(), birth->creation_version.begin(),
-                                   birth->creation_version.end());
-                }
+                const auto version =
+                    descriptor ? descriptor->version()
+                    : birth
+                        ? birth->birth()
+                        : core::Version::compose({unit.uuid(), core::ChangeNumber::before_first()});
                 NativeReplaySeeds seeds;
-                seeds.units.push_back({unit, cut, core::Version(std::move(version)),
-                                       before.empty() && unit == context.root});
+                seeds.units.push_back({unit, cut, version, before.empty() && unit == context.root});
+                const auto checkpoint =
+                    [unit,
+                     before](UnitId requested,
+                             core::ChangeNumber revision) -> std::optional<typename Storage::View> {
+                    if (requested == unit) {
+                        auto current = std::optional(before);
+                        while (current && !current->empty()) {
+                            const auto row = engine::UnitMetadata<Storage>::require(*current);
+                            if (row.change == revision) {
+                                return current;
+                            }
+                            if (row.change < revision) {
+                                break;
+                            }
+                            current = current->previous();
+                        }
+                    }
+                    return {};
+                };
+                seeds.checkpoint =
+                    [checkpoint](UnitId requested,
+                                 core::ChangeNumber revision) -> std::optional<core::Version> {
+                    if (auto view = checkpoint(requested, revision)) {
+                        return engine::UnitMetadata<Storage>::require(*view).version();
+                    }
+                    return {};
+                };
+                seeds.observations = [checkpoint](UnitId requested, core::ChangeNumber revision)
+                    -> std::optional<engine::capture::Frontier> {
+                    if (auto view = checkpoint(requested, revision)) {
+                        return engine::UnitMetadata<Storage>::frontier(*view);
+                    }
+                    return {};
+                };
                 seeds.adopted = [before, descriptor, birth, unit](
                                     UnitId child) mutable -> std::optional<engine::UnitDefinition> {
                     if (child == unit && descriptor) {
@@ -1547,8 +1600,8 @@ class NativeOpen {
                     auto root_storage = isolated.open(context.root.uuid());
                     auto root_view = root_storage.latest_checked();
                     database.adopt(std::move(root_storage), std::move(root_view));
-                    if (*birth->parent != context.root.uuid()) {
-                        database.ensure_required_unit(*birth->parent);
+                    for (const auto &link : birth->links) {
+                        database.ensure_required_unit(link.parent);
                     }
                     return database;
                 };
@@ -1615,7 +1668,7 @@ class NativeOpen {
                 GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::rebuild_started, "handle",
                                 (unit).uuid().text());
                 context.observer.reached(Point::rebuild_started, unit);
-                ReplayScope replay_scope(*this, unit);
+                ReplayScope replay_scope(*this, unit, plan);
                 auto borrowed = isolated.borrow_writing(unit.uuid(), proof);
                 RawReceiver receiver(make_owner(), NativeMarkEncoding{},
                                      before.empty() && !genesis ? Engine::ReplayMode::fresh
@@ -1713,7 +1766,53 @@ class NativeOpen {
             }
         }
 
+        auto full_replay_plan(UnitId selected_unit, const DiscoverySelection<Folder> &selected) {
+            const auto pending_limits = context.options.journal_pending_limits;
+            const auto lookup = [folder = context.folder, selected,
+                                 limits = context.options.replay_decode_limits,
+                                 pending_limits](UnitId unit) mutable {
+                auto chain = selected.journal_chain(unit);
+                auto journal = chain.front().journal;
+                auto file = folder.open(journal.name, {files::FileAccess::read_only});
+                return NativeReplayInput<File>{std::move(journal), std::move(file), limits,
+                                               pending_limits};
+            };
+            auto receiver = std::make_shared<RawReceiver>(
+                Engine(context.database.uuid(), *factory), NativeMarkEncoding{},
+                Engine::ReplayMode::fresh, Engine::ChildReplayPolicy::adoption_only);
+            const auto dependencies = [receiver](const auto &header) {
+                return receiver->required_dependencies(header);
+            };
+            const std::array requested{selected_unit};
+            NativeReplayPlan plan(context.root,
+                                  selected_unit == context.root
+                                      ? std::span<const UnitId>{}
+                                      : std::span<const UnitId>(requested),
+                                  lookup, dependencies);
+            plan.validate();
+            return plan;
+        }
+
         std::pair<UnitAdmission, std::optional<Engine>> rebuild(UnitId selected_unit) {
+            if (selected_unit != context.root) {
+                const auto selection =
+                    Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
+                const auto journal = selection.journal_chain(selected_unit).front().journal;
+                std::vector<UnitId> missing;
+                for (const auto parent : journal.header.parents) {
+                    if (catalog.inspect(parent).choice.action != WorkingAction::use_current) {
+                        missing.push_back(parent);
+                    }
+                }
+                if (!missing.empty()) {
+                    // Validate the selected child's adoption and all required revisions before
+                    // rebuilding a parent. Each parent rebuild owns its own namespace exclusion.
+                    static_cast<void>(full_replay_plan(selected_unit, selection));
+                    for (const auto parent : missing) {
+                        static_cast<void>(open_unit(parent, {}));
+                    }
+                }
+            }
             for (;;) {
                 try {
                     if (auto recovered = frozen_restart(selected_unit)) {
@@ -1734,40 +1833,7 @@ class NativeOpen {
             auto selected =
                 Discovery(context.folder).select(DatabaseSelector::by_id(context.database));
             const auto pending_limits = context.options.journal_pending_limits;
-            const auto lookup = [folder = context.folder, selected,
-                                 limits = context.options.replay_decode_limits,
-                                 pending_limits](UnitId unit) mutable {
-                auto chain = selected.journal_chain(unit);
-                auto journal = chain.front().journal;
-                auto file = folder.open(journal.name, {files::FileAccess::read_only});
-                return NativeReplayInput<File>{std::move(journal), std::move(file), limits,
-                                               pending_limits};
-            };
-            Engine validation_owner(context.database.uuid(), *factory);
-            RawReceiver validation(validation_owner, NativeMarkEncoding{},
-                                   Engine::ReplayMode::fresh,
-                                   Engine::ChildReplayPolicy::adoption_only);
-            const auto dependencies = [&validation](const auto &header) {
-                auto result = validation.required_dependencies(header);
-                // Adoption-only Engine replay consumes resolved merge facts;
-                // Shared still proves every recorded source coordinate from
-                // its own required journal, without loading that source model.
-                if (header.source) {
-                    for (const auto point : header.source->layers()) {
-                        if (std::ranges::find(result, point) == result.end()) {
-                            result.push_back(point);
-                        }
-                    }
-                }
-                return result;
-            };
-            const std::array requested{selected_unit};
-            NativeReplayPlan plan(context.root,
-                                  selected_unit == context.root
-                                      ? std::span<const UnitId>{}
-                                      : std::span<const UnitId>(requested),
-                                  lookup, dependencies);
-            plan.validate();
+            auto plan = full_replay_plan(selected_unit, selected);
             auto units = plan.units();
             auto locks = authority.units_ordered(context.database, units);
             std::vector<Lease> maintenance;
@@ -1808,7 +1874,7 @@ class NativeOpen {
             }
             initialise();
             admitted.clear();
-            ReplayScope replay(*this, selected_unit);
+            ReplayScope replay(*this, selected_unit, plan);
             rebuilding = true;
             for (const auto unit : units) {
                 proofs.emplace(unit, std::make_shared<Proof>(locks.for_unit(unit)));
@@ -1817,8 +1883,7 @@ class NativeOpen {
                 if (selected_unit == context.root && !plan.prefix(selected_unit)) {
                     // A validated empty journal can rebuild its physical
                     // working set without publishing model initialization.
-                    const engine::UnitDefinition empty{
-                        selected_unit.uuid(), {}, core::HandleMode::overlay, {}, {}};
+                    const engine::UnitDefinition empty{selected_unit.uuid(), {}, {}};
                     static_cast<void>(prepare_replay(empty));
                     return std::nullopt;
                 }
@@ -1831,7 +1896,9 @@ class NativeOpen {
                     if (!child) {
                         throw DatabaseRefused(Refusal::lineage_mismatch, selected_unit);
                     }
-                    database.ensure_required_unit(child->parent.uuid());
+                    for (const auto &link : child->links) {
+                        database.ensure_required_unit(link.parent);
+                    }
                 }
                 RawReceiver receiver(database, NativeMarkEncoding{},
                                      selected_unit == context.root ? Engine::ReplayMode::fresh
@@ -1850,12 +1917,9 @@ class NativeOpen {
                     }
                     const auto ordinal =
                         static_cast<std::size_t>(std::distance(children.begin(), found)) + 1;
-                    const engine::UnitDefinition definition{
-                        selected_unit.uuid(),
-                        child.parent.uuid(),
-                        child.mode,
-                        parent_metadata.definition.label + "." + std::to_string(ordinal),
-                        {child.birth.layers().begin(), child.birth.layers().end()}};
+                    const engine::UnitDefinition definition{selected_unit.uuid(), child.links,
+                                                            parent_metadata.definition.label + "." +
+                                                                std::to_string(ordinal)};
                     receiver.initialize_required_unit(definition);
                 }
                 plan.for_each([&](const NativeChangeRecords &change, const auto &) {

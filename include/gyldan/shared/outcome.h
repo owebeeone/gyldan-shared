@@ -41,9 +41,12 @@ committed_change(const journal::CommittedTransaction &transaction, UnitId owner,
     }
     case core::RecordKind::Child: {
         // Child creation is an unnumbered operation in its parent's journal.
-        recorded_owner = core::RecordFields::uuid(first.child->parents.front());
+        recorded_owner = core::RecordFields::uuid(first.child->links.front().parent);
         if (core::RecordFields::change(body.after_change) !=
-            core::RecordFields::version(first.child->version).layers().front().change) {
+            core::RecordFields::version(first.child->links.front().capture)
+                .layers()
+                .front()
+                .change) {
             throw base::Damaged(base::Damage::invalid_value);
         }
         break;

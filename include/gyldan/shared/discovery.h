@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -164,12 +165,17 @@ template <files::Folder Folder> class DiscoverySelection {
 
     // Selected unit first, then ancestors. Missing or damaged child/sibling
     // journals are examined only when that unit is actually requested.
-    std::vector<JournalDependency> journal_chain(catalog::UnitId unit) const {
+    std::vector<JournalDependency> journal_chain(catalog::UnitId selected) const {
         const auto &db = database();
         const auto root = root_journal();
         std::vector<JournalDependency> result;
-        for (;;) {
-            if (std::ranges::any_of(result, [&](const auto &item) { return item.unit == unit; })) {
+        std::set<catalog::UnitId> visiting;
+        std::set<catalog::UnitId> complete;
+        const auto visit = [&](auto &&self, catalog::UnitId unit) -> void {
+            if (complete.contains(unit)) {
+                return;
+            }
+            if (!visiting.insert(unit).second) {
                 throw DatabaseRefused(Refusal::lineage_cycle, unit);
             }
             const auto ancestry = db.parents_of(unit);
@@ -180,7 +186,7 @@ template <files::Folder Folder> class DiscoverySelection {
                 throw DatabaseRefused(Refusal::lineage_mismatch, unit);
             }
             const auto &parents = ancestry.lists.front();
-            if (parents.size() > 1 || std::ranges::find(parents, unit) != parents.end()) {
+            if (std::ranges::find(parents, unit) != parents.end()) {
                 throw DatabaseRefused(Refusal::lineage_mismatch, unit);
             }
             auto candidates = journals(unit);
@@ -215,9 +221,7 @@ template <files::Folder Folder> class DiscoverySelection {
                 case catalog::ProblemKind::missing_parent_handle:
                 case catalog::ProblemKind::foreign_parent_handle:
                 case catalog::ProblemKind::parent_list_conflict:
-                case catalog::ProblemKind::repeated_parent:
-                case catalog::ProblemKind::noncanonical_parent_order:
-                case catalog::ProblemKind::unsupported_parent_count: {
+                case catalog::ProblemKind::repeated_parent: {
                     throw DatabaseRefused(Refusal::lineage_mismatch, unit, entry.header.file);
                 }
                 case catalog::ProblemKind::self_parent:
@@ -240,17 +244,16 @@ template <files::Folder Folder> class DiscoverySelection {
                 }
             }
             result.push_back({unit, std::move(entry)});
-            if (parents.empty()) {
-                if (unit != root.header.unit) {
-                    throw DatabaseRefused(Refusal::lineage_mismatch, unit);
-                }
-                break;
-            }
-            if (unit == root.header.unit) {
+            if (parents.empty() != (unit == root.header.unit)) {
                 throw DatabaseRefused(Refusal::lineage_mismatch, unit);
             }
-            unit = parents.front();
-        }
+            for (const auto parent : parents) {
+                self(self, parent);
+            }
+            visiting.erase(unit);
+            complete.insert(unit);
+        };
+        visit(visit, selected);
         return result;
     }
 };

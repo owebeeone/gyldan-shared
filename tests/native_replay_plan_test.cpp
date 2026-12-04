@@ -49,6 +49,14 @@ const auto fixture_root = owner(10), fixture_child = owner(11), fixture_grandchi
 const auto zero = core::ChangeNumber::before_first(), one = core::ChangeNumber::first();
 const char *replay_plan_case = "unseeded";
 
+core::Version overlay_chain(const std::vector<core::LayerChange> &points) {
+    auto result = core::Version::compose(points.back());
+    for (std::size_t i = points.size() - 1; i > 0; --i) {
+        result = core::Version::compose(points[i - 1], {{core::HandleMode::overlay, result}});
+    }
+    return result;
+}
+
 struct NativeReadFence {
     b::ByteOffset first;
     b::ByteOffset last;
@@ -111,17 +119,20 @@ struct World {
     }
 
     void add(c::UnitId unit, std::optional<c::UnitId> parent = {}) {
+        add(unit, parent ? std::vector{*parent} : std::vector<c::UnitId>{});
+    }
+
+    void add(c::UnitId unit, std::vector<c::UnitId> parents) {
         c::Catalog<c::CatalogTraits<f::MemoryFolder>> catalog(folder, j::kind_readers());
         const auto file = c::FileId::from_uuid(id(++file_number));
-        const std::vector<c::UnitId> parents =
-            parent ? std::vector{*parent} : std::vector<c::UnitId>{};
         const c::CommonHeader common{c::FileKind::journal(),
                                      gyldan::journal::format_version,
                                      c::CommonVersion::current(),
                                      c::DatabaseId::from_uuid(id(1)),
                                      file,
                                      unit,
-                                     parent ? c::FileRole::unit_journal : c::FileRole::root_journal,
+                                     parents.empty() ? c::FileRole::root_journal
+                                                     : c::FileRole::unit_journal,
                                      c::Coordinates::none(),
                                      parents,
                                      {}};
@@ -174,7 +185,7 @@ struct World {
         std::vector<core::LayerChange> base{{unit.uuid(), after}};
         base.insert(base.end(), ancestors.begin(), ancestors.end());
         return commit(unit,
-                      {core::Records::begin(unit.uuid(), core::Version(std::move(base))),
+                      {core::Records::begin(unit.uuid(), overlay_chain(std::move(base))),
                        core::Records::set_store("value", core::Key::none(), core::Value::null())},
                       core::Commits::make(
                           after.next(), after,
@@ -186,8 +197,8 @@ struct World {
         std::vector<core::LayerChange> base{{parent.uuid(), after}};
         base.insert(base.end(), ancestors.begin(), ancestors.end());
         return commit(parent,
-                      {core::Records::child(unit.uuid(), parent.uuid(), core::HandleMode::overlay,
-                                            core::Version(std::move(base)))},
+                      {core::Records::child(unit.uuid(), {{parent.uuid(), core::HandleMode::overlay,
+                                                           overlay_chain(base)}})},
                       core::Commits::make({}, after, {}, {}));
     }
 
@@ -196,15 +207,54 @@ struct World {
         return commit(
             fixture_root,
             {core::Records::merge(source_unit.uuid(), fixture_root.uuid(),
-                                  core::Version({{source_unit.uuid(), source_change},
+                                  overlay_chain({{source_unit.uuid(), source_change},
                                                  {fixture_root.uuid(), destination_change}}),
-                                  core::Version({{fixture_root.uuid(), destination_change}})),
+                                  overlay_chain({{fixture_root.uuid(), destination_change}})),
              core::Records::set_store("value", core::Key::none(), core::Value::null())},
             core::Commits::make(destination_change.next(), destination_change,
                                 {{core::OperationNumber::first(), core::ReplayEffect::effective}},
                                 {}));
     }
 };
+
+std::vector<core::ParentLink> mixed_links(core::ChangeNumber root, core::ChangeNumber child) {
+    return {{fixture_root.uuid(), core::HandleMode::overlay,
+             core::Version::compose({fixture_root.uuid(), root})},
+            {fixture_child.uuid(), core::HandleMode::overlay,
+             overlay_chain({{fixture_child.uuid(), child}, {fixture_root.uuid(), one}})}};
+}
+
+core::Version mixed_capture(core::ChangeNumber local, core::ChangeNumber root,
+                            core::ChangeNumber child) {
+    const auto links = mixed_links(root, child);
+    return core::Version::compose(
+        {fixture_grandchild.uuid(), local},
+        {{links[0].mode, links[0].capture}, {links[1].mode, links[1].capture}});
+}
+
+b::Uuid mixed_birth(World &world) {
+    return world.commit(fixture_root,
+                        {core::Records::child(fixture_grandchild.uuid(), mixed_links(one, zero))},
+                        core::Commits::make({}, one, {}, {}));
+}
+
+void merge_mixed_and_write_dependency(World &world) {
+    world.commit(
+        fixture_root,
+        {core::Records::merge(fixture_grandchild.uuid(), fixture_root.uuid(),
+                              mixed_capture(one, one.next(), one.next()),
+                              core::Version::compose({fixture_root.uuid(), one.next()})),
+         core::Records::set_store("value", core::Key::none(), core::Value::null())},
+        core::Commits::make(one.next().next(), one.next(),
+                            {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+    world.commit(
+        fixture_grandchild,
+        {core::Records::begin(fixture_grandchild.uuid(),
+                              mixed_capture(zero, one.next(), one.next())),
+         core::Records::set_store("value", core::Key::none(), core::Value::null())},
+        core::Commits::make(one, zero,
+                            {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+}
 
 template <class Call> void refused(s::Refusal wanted, Call &&call) {
     try {
@@ -250,7 +300,7 @@ void adopting_child_does_not_require_its_journal() {
             "actual required child damage was ignored");
 }
 
-void resolved_parent_merge_policy_does_not_require_source_journal() {
+void adopted_merge_still_requires_its_source_journal() {
     World world;
     world.root();
     world.set(fixture_root, zero);
@@ -258,12 +308,7 @@ void resolved_parent_merge_policy_does_not_require_source_journal() {
     world.merge(fixture_child, one, one);
     s::NativeReplayPlan plan(fixture_root, world.source(),
                              Dependencies{PreflightDatabase::ChildReplayPolicy::adoption_only});
-    plan.validate();
-    unsigned count = 0;
-    plan.for_each([&](const auto &, const auto &) { ++count; });
-    require(count == 4 && plan.units() == std::vector{fixture_root} &&
-                world.lookups[fixture_child] == 0,
-            "resolved parent merge reconstructed an unnecessary child source");
+    refused(s::Refusal::journal_missing, [&] { plan.validate(); });
 }
 
 void explicit_child_and_parent_birth_proof() {
@@ -281,7 +326,8 @@ void explicit_child_and_parent_birth_proof() {
     const auto proof = plan.child_proof(fixture_child);
     require(proof && proof->child == fixture_child && proof->parent == fixture_root &&
                 proof->transaction.uuid() == birth &&
-                proof->birth.layers() == std::vector<core::LayerChange>{{fixture_root.uuid(), one}},
+                proof->links.front().capture.layers() ==
+                    std::vector<core::LayerChange>{{fixture_root.uuid(), one}},
             "selected child lacked its committed parent birth proof");
     world.child(fixture_grandchild, fixture_child, zero, {{fixture_root.uuid(), one}});
     malformed_record(world, fixture_child);
@@ -355,13 +401,7 @@ void needed_missing_child_or_unadopted_unit_refuses_without_mutation() {
         world.add(fixture_child, fixture_root);
         world.set(fixture_child, zero, {{fixture_root.uuid(), one}});
         s::NativeReplayPlan plan(fixture_root, world.source(), Dependencies{});
-        bool cycle = false;
-        try {
-            plan.validate();
-        } catch (const s::RecoveryRefused &error) {
-            cycle = error.fault() == s::RecoveryFault::missing_dependencies;
-        }
-        require(cycle, "future/cyclic source dependency was treated as available");
+        refused(s::Refusal::lineage_mismatch, [&] { plan.validate(); });
     }
 }
 
@@ -410,7 +450,7 @@ void repeated_attempt_identity_refuses_without_history_index() {
     auto transaction =
         world.entries.at(fixture_root)->writer->begin(j::TransactionId::from_uuid(repeated));
     transaction.add(core::encode(
-        core::Records::begin(fixture_root.uuid(), core::Version({{fixture_root.uuid(), one}}))));
+        core::Records::begin(fixture_root.uuid(), overlay_chain({{fixture_root.uuid(), one}}))));
     transaction.add(
         core::encode(core::Records::set_store("value", core::Key::none(), core::Value::null())));
     transaction.commit(core::encode(core::Commits::make(
@@ -535,22 +575,13 @@ void needed_prefix_extends_without_recapturing_eof() {
     world.set(fixture_root, zero);
     world.child(fixture_child, fixture_root, one);
     world.add(fixture_child, fixture_root);
-    world.child(fixture_grandchild, fixture_root, one);
-    world.add(fixture_grandchild, fixture_root);
+    mixed_birth(world);
+    world.add(fixture_grandchild, std::vector{fixture_root, fixture_child});
     world.set(fixture_child, zero, {{fixture_root.uuid(), one}});
     world.set(fixture_child, one, {{fixture_root.uuid(), one}});
     malformed_record(world, fixture_child);
     world.merge(fixture_child, one, one);
-    world.merge(fixture_grandchild, one, one.next());
-    world.commit(
-        fixture_grandchild,
-        {core::Records::merge(
-             fixture_child.uuid(), fixture_grandchild.uuid(),
-             core::Version({{fixture_child.uuid(), one.next()}, {fixture_root.uuid(), one}}),
-             core::Version({{fixture_grandchild.uuid(), zero}, {fixture_root.uuid(), one.next()}})),
-         core::Records::set_store("value", core::Key::none(), core::Value::null())},
-        core::Commits::make(one, zero,
-                            {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+    merge_mixed_and_write_dependency(world);
     s::NativeReplayPlan plan(fixture_root, world.source(), Dependencies{});
     plan.validate();
     require(plan.prefix(fixture_child)->change == one.next() && world.lookups[fixture_child] == 1,
@@ -567,20 +598,11 @@ void prefix_extension_cannot_admit_frames_after_its_capture() {
     world.set(fixture_root, zero);
     world.child(fixture_child, fixture_root, one);
     world.add(fixture_child, fixture_root);
-    world.child(fixture_grandchild, fixture_root, one);
-    world.add(fixture_grandchild, fixture_root);
+    mixed_birth(world);
+    world.add(fixture_grandchild, std::vector{fixture_root, fixture_child});
     world.set(fixture_child, zero, {{fixture_root.uuid(), one}});
     world.merge(fixture_child, one, one);
-    world.merge(fixture_grandchild, one, one.next());
-    world.commit(
-        fixture_grandchild,
-        {core::Records::merge(
-             fixture_child.uuid(), fixture_grandchild.uuid(),
-             core::Version({{fixture_child.uuid(), one.next()}, {fixture_root.uuid(), one}}),
-             core::Version({{fixture_grandchild.uuid(), zero}, {fixture_root.uuid(), one.next()}})),
-         core::Records::set_store("value", core::Key::none(), core::Value::null())},
-        core::Commits::make(one, zero,
-                            {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+    merge_mixed_and_write_dependency(world);
     bool grew = false;
     auto lookup = [&](c::UnitId unit) {
         auto input = world.lookup(unit);
@@ -603,16 +625,26 @@ void prefix_extension_cannot_admit_frames_after_its_capture() {
 
 e::UnitDefinition checkpoint_child(c::UnitId unit = fixture_child, c::UnitId parent = fixture_root,
                                    core::ChangeNumber birth = one) {
-    return {
-        unit.uuid(), parent.uuid(), core::HandleMode::overlay, "main.1", {{parent.uuid(), birth}}};
+    return {unit.uuid(),
+            {{parent.uuid(), core::HandleMode::overlay,
+              core::Version::compose({parent.uuid(), birth})}},
+            "main.1"};
 }
 
 s::NativeReplaySeeds
 checkpoint_seed(c::UnitId unit, const j::JournalPosition &before, b::Uuid previous,
                 core::Version base,
                 std::function<std::optional<e::UnitDefinition>(c::UnitId)> adopted = {}) {
+    const auto observed = [unit](c::UnitId requested, core::ChangeNumber revision)
+        -> std::optional<e::capture::Frontier> {
+        if (requested == unit && unit == fixture_root && revision == one) {
+            // These fixtures publish root change one directly after genesis.
+            return e::capture::Frontier{{unit.uuid(), zero}};
+        }
+        return {};
+    };
     return {{{unit, {before, j::TransactionId::from_uuid(previous)}, std::move(base)}},
-            std::move(adopted)};
+            std::move(adopted), {}, observed};
 }
 
 void seeded_source_never_decodes_earlier_records_and_keeps_fixed_tail() {
@@ -629,7 +661,7 @@ void seeded_source_never_decodes_earlier_records_and_keeps_fixed_tail() {
     file.append(b::Bytes{1});
     const auto untouched = file.read(b::ByteOffset::zero(), file.length());
     auto seeds =
-        checkpoint_seed(fixture_root, start, prior, core::Version({{fixture_root.uuid(), one}}));
+        checkpoint_seed(fixture_root, start, prior, overlay_chain({{fixture_root.uuid(), one}}));
     auto fence = std::make_shared<NativeReadFence>(NativeReadFence{first, last});
     auto lookup = [&](c::UnitId unit) {
         auto input = world.lookup(unit);
@@ -681,7 +713,7 @@ void seeded_child_adoption_is_lazy_distinct_and_supports_historical_sources() {
     };
     s::NativeReplayPlan plan(fixture_root, world.source(), Dependencies{},
                              checkpoint_seed(fixture_root, start, last,
-                                             core::Version({{fixture_root.uuid(), one}}), adopted));
+                                             overlay_chain({{fixture_root.uuid(), one}}), adopted));
     plan.validate();
     require(plan.units() == std::vector{fixture_root, fixture_child} &&
                 world.lookups[fixture_grandchild] == 0 && definitions[fixture_grandchild] == 0,
@@ -698,11 +730,11 @@ void seeded_child_adoption_is_lazy_distinct_and_supports_historical_sources() {
             "seeded scheduler did not start from checkpoint progress");
     s::NativeReplayPlan missing_proof(
         fixture_root, world.source(), Dependencies{},
-        checkpoint_seed(fixture_root, start, last, core::Version({{fixture_root.uuid(), one}})));
+        checkpoint_seed(fixture_root, start, last, overlay_chain({{fixture_root.uuid(), one}})));
     refused(s::Refusal::lineage_mismatch, [&] { missing_proof.validate(); });
     s::NativeReplayPlan wrong_proof(
         fixture_root, world.source(), Dependencies{},
-        checkpoint_seed(fixture_root, start, last, core::Version({{fixture_root.uuid(), one}}),
+        checkpoint_seed(fixture_root, start, last, overlay_chain({{fixture_root.uuid(), one}}),
                         [&](c::UnitId unit) -> std::optional<e::UnitDefinition> {
                             return unit == fixture_child ? std::optional(checkpoint_child(
                                                                fixture_child, fixture_grandchild))
@@ -721,7 +753,7 @@ void seeded_zero_child_requires_no_child_journal_and_child_owner_starts_at_its_s
         const auto merge = world.merge(fixture_child, zero, one);
         s::NativeReplayPlan plan(
             fixture_root, world.source(), Dependencies{},
-            checkpoint_seed(fixture_root, start, prior, core::Version({{fixture_root.uuid(), one}}),
+            checkpoint_seed(fixture_root, start, prior, overlay_chain({{fixture_root.uuid(), one}}),
                             [](c::UnitId unit) -> std::optional<e::UnitDefinition> {
                                 return unit == fixture_child ? std::optional(checkpoint_child())
                                                              : std::nullopt;
@@ -751,7 +783,7 @@ void seeded_zero_child_requires_no_child_journal_and_child_owner_starts_at_its_s
             fixture_root, std::span<const c::UnitId>(requested), world.source(), Dependencies{},
             checkpoint_seed(
                 fixture_child, start, prior,
-                core::Version({{fixture_child.uuid(), one}, {fixture_root.uuid(), one}}),
+                overlay_chain({{fixture_child.uuid(), one}, {fixture_root.uuid(), one}}),
                 [](c::UnitId unit) -> std::optional<e::UnitDefinition> {
                     return unit == fixture_child ? std::optional(checkpoint_child()) : std::nullopt;
                 }));
@@ -778,12 +810,12 @@ void seeded_boundary_counter_damage_and_forward_closure_are_validated() {
         s::NativeReplayPlan wrong_base(
             fixture_root, world.source(), Dependencies{},
             checkpoint_seed(fixture_root, start, prior,
-                            core::Version({{fixture_root.uuid(), zero}})));
+                            overlay_chain({{fixture_root.uuid(), zero}})));
         refused(s::Refusal::journal_mismatch, [&] { wrong_base.validate(); });
         s::NativeReplayPlan wrong_previous(
             fixture_root, world.source(), Dependencies{},
             checkpoint_seed(fixture_root, start, id(999),
-                            core::Version({{fixture_root.uuid(), one}})));
+                            overlay_chain({{fixture_root.uuid(), one}})));
         bool refused_previous = false;
         try {
             wrong_previous.validate();
@@ -798,7 +830,7 @@ void seeded_boundary_counter_damage_and_forward_closure_are_validated() {
         file.write_at(last, b::Bytes{static_cast<std::uint8_t>(original.front() ^ 1U)});
         s::NativeReplayPlan damaged(fixture_root, world.source(), Dependencies{},
                                     checkpoint_seed(fixture_root, start, prior,
-                                                    core::Version({{fixture_root.uuid(), one}})));
+                                                    overlay_chain({{fixture_root.uuid(), one}})));
         bool damaged_tail = false;
         try {
             damaged.validate();
@@ -812,23 +844,13 @@ void seeded_boundary_counter_damage_and_forward_closure_are_validated() {
         world.root();
         world.set(fixture_root, zero);
         world.child(fixture_child, fixture_root, one);
-        const auto prior = world.child(fixture_grandchild, fixture_root, one);
+        const auto prior = mixed_birth(world);
         const auto start = world.entries.at(fixture_root)->writer->position();
         world.add(fixture_child, fixture_root);
-        world.add(fixture_grandchild, fixture_root);
+        world.add(fixture_grandchild, std::vector{fixture_root, fixture_child});
         world.set(fixture_child, zero, {{fixture_root.uuid(), one}});
         world.merge(fixture_child, one, one);
-        world.merge(fixture_grandchild, one, one.next());
-        world.commit(
-            fixture_grandchild,
-            {core::Records::merge(
-                 fixture_child.uuid(), fixture_grandchild.uuid(),
-                 core::Version({{fixture_child.uuid(), one.next()}, {fixture_root.uuid(), one}}),
-                 core::Version(
-                     {{fixture_grandchild.uuid(), zero}, {fixture_root.uuid(), one.next()}})),
-             core::Records::set_store("value", core::Key::none(), core::Value::null())},
-            core::Commits::make(
-                one, zero, {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+        merge_mixed_and_write_dependency(world);
         bool grew = false;
         auto lookup = [&](c::UnitId unit) {
             auto input = world.lookup(unit);
@@ -840,9 +862,13 @@ void seeded_boundary_counter_damage_and_forward_closure_are_validated() {
         };
         s::NativeReplayPlan plan(
             fixture_root, lookup, Dependencies{},
-            checkpoint_seed(fixture_root, start, prior, core::Version({{fixture_root.uuid(), one}}),
+            checkpoint_seed(fixture_root, start, prior, overlay_chain({{fixture_root.uuid(), one}}),
                             [](c::UnitId unit) -> std::optional<e::UnitDefinition> {
-                                if (unit == fixture_child || unit == fixture_grandchild) {
+                                if (unit == fixture_grandchild) {
+                                    return e::UnitDefinition{unit.uuid(), mixed_links(one, zero),
+                                                             "main.2"};
+                                }
+                                if (unit == fixture_child) {
                                     return checkpoint_child(unit);
                                 }
                                 return std::nullopt;
@@ -858,13 +884,115 @@ void seeded_boundary_counter_damage_and_forward_closure_are_validated() {
     }
 }
 
+void mixed_birth_checks_order_and_frozen_occurrences() {
+    World world;
+    world.root();
+    world.set(fixture_root, zero);
+    world.child(fixture_child, fixture_root, one);
+    world.add(fixture_child, fixture_root);
+    const auto frozen = overlay_chain({{fixture_child.uuid(), zero}, {fixture_root.uuid(), one}});
+    auto links = mixed_links(one, zero);
+    links[1].mode = core::HandleMode::cow;
+    world.commit(fixture_root, {core::Records::child(fixture_grandchild.uuid(), links)},
+                 core::Commits::make({}, one, {}, {}));
+    world.add(fixture_grandchild, std::vector{fixture_root, fixture_child});
+    world.set(fixture_root, one);
+    const auto root = core::Version::compose({fixture_root.uuid(), one.next()});
+    const auto publish = [&](core::ChangeNumber after, const core::Version &secondary) {
+        const auto version = core::Version::compose(
+            {fixture_grandchild.uuid(), after},
+            {{core::HandleMode::overlay, root}, {core::HandleMode::cow, secondary}});
+        world.commit(fixture_grandchild,
+                     {core::Records::begin(fixture_grandchild.uuid(), version),
+                      core::Records::set_store("value", core::Key::none(), core::Value::null())},
+                     core::Commits::make(
+                         after.next(), after,
+                         {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+    };
+    publish(zero, frozen);
+    const std::array requested{fixture_grandchild};
+    const auto plan_for_child = [&] {
+        return s::NativeReplayPlan(fixture_root, std::span<const c::UnitId>(requested),
+                                   world.source(), Dependencies{});
+    };
+    auto valid = plan_for_child();
+    valid.validate();
+    require(valid.child_proof(fixture_grandchild)->links == links, "mixed birth proof changed");
+    const auto swapped = [&](c::UnitId unit) {
+        auto entry = world.lookup(unit);
+        if (unit == fixture_grandchild) {
+            std::ranges::reverse(entry.journal.header.parents);
+        }
+        return entry;
+    };
+    s::NativeReplayPlan wrong_order(fixture_root, std::span<const c::UnitId>(requested), swapped,
+                                    Dependencies{});
+    refused(s::Refusal::lineage_mismatch, [&] { wrong_order.validate(); });
+    // Same secondary UUID and local revision, but a different root pin.
+    publish(one, overlay_chain({{fixture_child.uuid(), zero}, {fixture_root.uuid(), one.next()}}));
+    auto drifted = plan_for_child();
+    refused(s::Refusal::lineage_mismatch, [&] { drifted.validate(); });
+}
+
+void merge_frontier_retains_only_proven_transitive_sources() {
+    for (const auto legacy : {false, true}) {
+        World world;
+        world.root();
+        world.set(fixture_root, zero);
+        world.child(fixture_child, fixture_root, one);
+        world.add(fixture_child, fixture_root);
+        world.child(fixture_grandchild, fixture_child, zero, {{fixture_root.uuid(), one}});
+        world.add(fixture_grandchild, fixture_child);
+        world.set(fixture_grandchild, zero, {{fixture_child.uuid(), zero}, {fixture_root.uuid(), one}});
+        const auto before = overlay_chain({{fixture_child.uuid(), zero}, {fixture_root.uuid(), one}});
+        const auto source = overlay_chain({{fixture_grandchild.uuid(), one}, {fixture_child.uuid(), zero},
+                                           {fixture_root.uuid(), one}});
+        const auto merge = core::Records::merge(fixture_grandchild.uuid(), fixture_child.uuid(), source, before);
+        auto wire = merge.wire();
+        if (legacy) {
+            wire.merge->legacy_no_source_evidence = true;
+        }
+        world.commit(fixture_child,
+                     {core::Record::from_wire(wire),
+                      core::Records::set_store("value", core::Key::none(), core::Value::null())},
+                     core::Commits::make(one, zero,
+                         {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}));
+        world.merge(fixture_child, one, one);
+        s::NativeReplayPlan plan(fixture_root, world.source(), Dependencies{});
+        plan.validate();
+        const auto selected = overlay_chain({{fixture_child.uuid(), one}, {fixture_root.uuid(), one}});
+        const auto observations = plan.replay_frontier(selected);
+        require(observations.at(fixture_child.uuid()) == one &&
+                observations.at(fixture_root.uuid()) == one,
+                "source coordinates were lost");
+        require(legacy ? !observations.contains(fixture_grandchild.uuid())
+                       : observations.at(fixture_grandchild.uuid()) == one,
+                "replayed transitive merge evidence changed");
+    }
+}
+
+void numbered_overlay_cannot_rewind_its_observed_parent() {
+    World world;
+    world.root();
+    world.set(fixture_root, zero);
+    world.child(fixture_child, fixture_root, one);
+    world.add(fixture_child, std::vector{fixture_root});
+    world.set(fixture_root, one);
+    world.set(fixture_child, zero, {{fixture_root.uuid(), one.next()}});
+    world.set(fixture_child, one, {{fixture_root.uuid(), one}});
+    const std::array requested{fixture_child};
+    s::NativeReplayPlan plan(fixture_root, std::span<const c::UnitId>(requested), world.source(),
+                             Dependencies{});
+    refused(s::Refusal::lineage_mismatch, [&] { plan.validate(); });
+}
+
 void genesis_seed_does_not_invent_an_existing_root() {
     World world;
     const auto beginning = world.entries.at(fixture_root)->writer->position();
     const auto root = world.root();
     const auto first = world.set(fixture_root, zero);
     const s::NativeReplaySeeds initial{
-        {{fixture_root, {beginning, {}}, core::Version({{fixture_root.uuid(), zero}}), true}}, {}};
+        {{fixture_root, {beginning, {}}, overlay_chain({{fixture_root.uuid(), zero}}), true}}, {}};
     s::NativeReplayPlan plan(fixture_root, world.source(), Dependencies{}, initial);
     plan.validate();
     std::vector<b::Uuid> order;
@@ -880,27 +1008,51 @@ void genesis_seed_does_not_invent_an_existing_root() {
 
 int main() {
     try {
+        replay_plan_case = "adopting_child_does_not_require_its_journal";
         adopting_child_does_not_require_its_journal();
-        resolved_parent_merge_policy_does_not_require_source_journal();
+        replay_plan_case = "adopted_merge_still_requires_its_source_journal";
+        adopted_merge_still_requires_its_source_journal();
+        replay_plan_case = "explicit_child_and_parent_birth_proof";
         explicit_child_and_parent_birth_proof();
+        replay_plan_case = "causal_merge_reads_only_required_sources_and_keeps_fixed_eof";
         causal_merge_reads_only_required_sources_and_keeps_fixed_eof();
+        replay_plan_case = "needed_missing_child_or_unadopted_unit_refuses_without_mutation";
         needed_missing_child_or_unadopted_unit_refuses_without_mutation();
+        replay_plan_case = "preflight_is_read_only_and_reports_native_end";
         preflight_is_read_only_and_reports_native_end();
+        replay_plan_case = "repeated_attempt_identity_refuses_without_history_index";
         repeated_attempt_identity_refuses_without_history_index();
+        replay_plan_case = "historical_dependency_ignores_later_logical_records_and_closure";
         historical_dependency_ignores_later_logical_records_and_closure();
+        replay_plan_case = "historical_prefix_survives_later_protected_native_truncation";
         historical_prefix_survives_later_protected_native_truncation();
+        replay_plan_case = "historical_prefix_still_refuses_damage_in_required_frames";
         historical_prefix_still_refuses_damage_in_required_frames();
+        replay_plan_case = "needed_prefix_extends_without_recapturing_eof";
         needed_prefix_extends_without_recapturing_eof();
+        replay_plan_case = "prefix_extension_cannot_admit_frames_after_its_capture";
         prefix_extension_cannot_admit_frames_after_its_capture();
         replay_plan_case = "seeded fixed-tail source";
+        replay_plan_case = "seeded_source_never_decodes_earlier_records_and_keeps_fixed_tail";
         seeded_source_never_decodes_earlier_records_and_keeps_fixed_tail();
         replay_plan_case = "seeded adoption";
+        replay_plan_case = "seeded_child_adoption_is_lazy_distinct_and_supports_historical_sources";
         seeded_child_adoption_is_lazy_distinct_and_supports_historical_sources();
         replay_plan_case = "seeded zero/child owner";
+        replay_plan_case =
+            "seeded_zero_child_requires_no_child_journal_and_child_owner_starts_at_its_seed";
         seeded_zero_child_requires_no_child_journal_and_child_owner_starts_at_its_seed();
         replay_plan_case = "seeded boundary/closure";
+        replay_plan_case = "seeded_boundary_counter_damage_and_forward_closure_are_validated";
         seeded_boundary_counter_damage_and_forward_closure_are_validated();
         replay_plan_case = "genesis seed";
+        replay_plan_case = "merge_frontier_retains_only_proven_transitive_sources";
+        merge_frontier_retains_only_proven_transitive_sources();
+        replay_plan_case = "numbered_overlay_cannot_rewind_its_observed_parent";
+        numbered_overlay_cannot_rewind_its_observed_parent();
+        replay_plan_case = "mixed_birth_checks_order_and_frozen_occurrences";
+        mixed_birth_checks_order_and_frozen_occurrences();
+        replay_plan_case = "genesis_seed_does_not_invent_an_existing_root";
         genesis_seed_does_not_invent_an_existing_root();
     } catch (const std::exception &error) {
         std::cerr << replay_plan_case << ": " << error.what() << '\n';

@@ -165,6 +165,20 @@ void dependency_scoping_and_entry_points() {
             "old child observation changed");
 }
 
+void mixed_ancestry_visits_shared_units_once_in_link_order() {
+    f::MemoryFolders folders;
+    auto folder = folders.make(f::FolderPath::from_native("/mixed-ancestry"));
+    make_journal(folder, "main", header(1, 10, 100));
+    make_journal(folder, "main", header(1, 12, 102, {unit(10)}));
+    make_journal(folder, "main", header(1, 11, 101, {unit(10)}));
+    make_journal(folder, "main", header(1, 13, 103, {unit(12), unit(11)}));
+    auto selection = s::Discovery(folder).select();
+    const auto dependencies = selection.journal_chain(unit(13));
+    const std::vector expected{unit(13), unit(12), unit(10), unit(11)};
+    require(std::ranges::equal(dependencies, expected, {}, &s::JournalDependency::unit),
+            "mixed ancestry lost order or duplicated the common root");
+}
+
 void selection_pins_catalog_and_rejects_duplicate_roots() {
     f::MemoryFolders folders;
     auto folder = folders.make(f::FolderPath::from_native("/pins"));
@@ -250,6 +264,7 @@ int main() {
     try {
         selection_and_fresh_scans();
         dependency_scoping_and_entry_points();
+        mixed_ancestry_visits_shared_units_once_in_link_order();
         selection_pins_catalog_and_rejects_duplicate_roots();
         read_only_aliases_keep_inventory_and_never_acquire_writing_capabilities();
     } catch (const c::ReaderContractError &error) {
