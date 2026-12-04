@@ -1,10 +1,13 @@
 // Native framing and positions belong to Journal; logical documents and replay
 // semantics belong to Core/Engine. This adapter owns only their typed boundary.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <gyldan/core/recorded_unit.h>
@@ -42,6 +45,30 @@ inline std::string decode_budget_name(const core::DecodeBudgetExceeded &error) {
     return "logical decode limit";
 }
 
+inline std::string_view decode_budget_option(core::DecodeBudget budget) {
+    switch (budget) {
+    case core::DecodeBudget::items:
+        return "max-decode-items";
+    case core::DecodeBudget::record_bytes:
+        return "max-decode-record-bytes";
+    case core::DecodeBudget::string_bytes:
+        return "max-decode-string-bytes";
+    case core::DecodeBudget::depth:
+        return {};
+    }
+    return {};
+}
+
+inline std::string decode_budget_recovery_advice(core::DecodeBudget budget) {
+    const auto option = decode_budget_option(budget);
+    if (option.empty()) {
+        return "The journal format supports up to 32 nesting levels.";
+    }
+    std::string keyword(option);
+    std::replace(keyword.begin(), keyword.end(), '-', '_');
+    return "Retry with --" + std::string(option) + " N or Catalog.open(" + keyword + "=N).";
+}
+
 class JournalDecodeRefused : public DatabaseRefused {
     core::DecodeBudgetExceeded budget_;
     bool commit_;
@@ -56,9 +83,7 @@ class JournalDecodeRefused : public DatabaseRefused {
           message_("A journal " + std::string(commit ? "commit" : "record") + " exceeds the " +
                    decode_budget_name(budget_) + " in handle " + unit.uuid().text() +
                    ", transaction " + transaction_.text() + ". " +
-                   (budget_.budget() == core::DecodeBudget::items
-                        ? "Retry with --max-decode-items N or Catalog.open(max_decode_items=N)."
-                        : "The --max-decode-items option changes only the item limit.")) {}
+                   decode_budget_recovery_advice(budget_.budget())) {}
 
     const core::DecodeBudgetExceeded &budget() const noexcept {
         return budget_;

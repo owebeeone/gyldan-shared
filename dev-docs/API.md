@@ -65,6 +65,16 @@ radix size 32, in that order. Existing working copies and prepared copies
 being activated keep the layout recorded in their version 4 root. Journal
 headers remain version 1.0.
 
+`Options::replay_decode_limits` controls the Core decode budget per record or
+commit during open, recovery and outcome lookup. The defaults are 500,000 CBOR
+items, 16 MiB per document, 8 MiB per string and 32 nesting levels. New Shared
+journal writes must meet these defaults before records are staged or a commit
+becomes durable. A write that exceeds them raises
+`core::ValueError(core::ValueFault::value_too_large)`. A larger read budget can
+recover older alpha journals that exceed the default size or item budget. Use
+the same read settings for each subsequent journal rebuild. The override does
+not change the journal encoding or the native frame limit.
+
 `Options::journal_pending_limits` configures the Journal transaction and
 record-byte budgets used by the opened session's writers, journal replay,
 recovery, and transaction outcome lookup. The default `journal::PendingLimits`

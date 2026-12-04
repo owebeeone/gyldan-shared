@@ -1,6 +1,8 @@
 #include <array>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <gyldan/shared/journal_adapter.h>
 #include <gyldan/shared/replay_source.h>
 #include <gyldan/shared/unit_files.h>
@@ -319,6 +321,61 @@ void partial_streamed_batch_can_never_commit() {
     require(ended.end == j::JournalEnd::torn, "partial batch tail was not bounded as torn");
 }
 
+void replay_budget_refusal_keeps_an_attempt_at_its_accepted_prefix() {
+    Fixture fixture;
+    auto adapter = fixture.adapter();
+    auto attempt = adapter.begin(fixture_unit, first_id);
+    const auto initial = core::Records::root(fixture_unit, "main");
+    attempt.add(initial);
+    const auto before = fixture.read_file().length();
+
+    const auto limit = b::NumberAccess::raw(core::DecodeLimits{}.string_bytes);
+    const auto large = core::Value::string(std::string(static_cast<std::size_t>(limit + 1), 'x'));
+    const std::array batch{
+        core::Records::close(fixture_unit),
+        core::Records::set({fixture_unit, "text", core::Key::none()}, large),
+    };
+    bool refused = false;
+    try {
+        attempt.add_batch(batch);
+    } catch (const core::ValueError &error) {
+        refused = error.reason() == core::ValueFault::value_too_large;
+    }
+    require(refused && fixture.read_file().length() == before &&
+                adapter.health() == j::WriterHealth::healthy,
+            "a replay-incompatible record changed a healthy attempt");
+
+    std::vector<core::ReplayDecision> decisions;
+    auto operation = core::OperationNumber::first();
+    for (std::size_t i = 0; i < 100001; ++i) {
+        decisions.push_back({operation, core::ReplayEffect::effective});
+        operation = operation.next();
+    }
+    const auto large_commit = core::Commits::make(
+        core::ChangeNumber::first(), core::ChangeNumber::before_first(), decisions, {});
+    refused = false;
+    try {
+        attempt.make_durable(large_commit);
+    } catch (const core::ValueError &error) {
+        refused = error.reason() == core::ValueFault::value_too_large;
+    }
+    require(refused && fixture.read_file().length() == before && !adapter.last_commit(),
+            "a replay-incompatible commit wrote to the journal");
+
+    require(attempt.make_durable(fixture.body()).durability == e::Durability::confirmed,
+            "default replay budget refusal stopped a healthy attempt");
+    auto scan = fixture.reader();
+    std::size_t commits = 0;
+    scan.for_each_committed([&](const auto &committed) {
+        ++commits;
+        require(committed.records == std::vector<b::Bytes>{initial.encoded()},
+                "a rejected batch changed the accepted records");
+        static_cast<void>(core::decode_record(committed.records.front()));
+        static_cast<void>(core::decode_commit(committed.commit_body));
+    });
+    require(commits == 1, "expected exactly one default-decodable commit");
+}
+
 void native_batch_size_refusal_keeps_earlier_records_and_writes_nothing() {
     Fixture fixture;
     auto writer = j::JournalWriter<Fixture::Traits>::open(
@@ -355,6 +412,7 @@ int main() {
         prepare_failure_is_typed_before_engine_attempt_exists();
         uncertain_commit_keeps_native_stage_and_cleanup();
         partial_streamed_batch_can_never_commit();
+        replay_budget_refusal_keeps_an_attempt_at_its_accepted_prefix();
         native_batch_size_refusal_keeps_earlier_records_and_writes_nothing();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

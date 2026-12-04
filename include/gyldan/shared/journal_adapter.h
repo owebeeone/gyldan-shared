@@ -217,6 +217,16 @@ class JournalAdapter {
             }
         }
 
+        template <class Document> static void require_replayable(const Document &document) {
+            // Reader overrides may admit historical data or impose a tighter local budget.
+            // New writes must be replayable by a default open independent of either override.
+            try {
+                document.require_decode_limits();
+            } catch (const core::DecodeBudgetExceeded &) {
+                throw core::ValueError(core::ValueFault::value_too_large);
+            }
+        }
+
         void finish() noexcept {
             ended_ = true;
             if (state_->active && *state_->active == transaction_) {
@@ -266,6 +276,7 @@ class JournalAdapter {
             std::vector<base::ByteView> bytes;
             bytes.reserve(records.size());
             for (const auto &record : records) {
+                require_replayable(record);
                 bytes.emplace_back(record.encoded());
             }
             try {
@@ -301,6 +312,7 @@ class JournalAdapter {
 
         engine::JournalResult make_durable(const commit_type &body) {
             require_open();
+            require_replayable(body);
             try {
                 static_cast<void>(native_->commit(body.encoded()));
                 finish();
