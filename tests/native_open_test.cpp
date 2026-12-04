@@ -560,6 +560,98 @@ void append_unpublished(Fixture &fixture, const core::Version &base, bool invali
     }
 }
 
+void rollback_only_tail_does_not_require_seal_exclusion(bool sealed_prefix) {
+    fixture_phase = "prepare rollback with externally excluded sealing";
+    Fixture fixture;
+    Open::AuthorityType authority(fixture.folder, *fixture.process);
+    auto sealing = authority.unit(c::DatabaseId::from_uuid(database_uuid),
+                                  c::UnitId::from_uuid(root_uuid), c::LockPurpose::seal_job);
+    auto opened = Open::open(fixture.context());
+    auto session = opened.engine.open(b::CountingUuidSource{}, router(opened.factory));
+    auto root = session->get_handle("main");
+    root.start_transaction();
+    const auto definition = root.create_instance(
+        core::builtins::property_id, "payload",
+        {{"property_type", core::Key::none(), core::Value::string("bytes")}});
+    const auto kind = root.create_instance(core::builtins::concept_id, "Binary");
+    root.set(kind, "properties", core::Key::text("payload"), core::Value::reference(definition));
+    const auto record = root.create_instance(kind, "");
+    root.set(record, "payload", core::Key::none(), core::Value::bytes({0, 255, 128}));
+    root.commit();
+    if (sealed_prefix) {
+        for (unsigned round = 0; round != 4; ++round) {
+            root.start_transaction();
+            root.set_store("filler", core::Key::none(),
+                           core::Value::string(std::string(20000, static_cast<char>('a' + round))));
+            root.commit();
+        }
+        auto native = opened.factory.open(root_uuid).native();
+        auto space = Open::Space::open(fixture.folder, native.spec(), gyldan::mapped::Access::reader);
+        for (;;) {
+            const auto result = space.seal_next();
+            require(result.progress != gyldan::mapped::SealProgress::protection_failed,
+                    "rollback fixture could not protect its sealed prefix");
+            if (result.progress == gyldan::mapped::SealProgress::idle) {
+                break;
+            }
+        }
+        require(!space.certificates().empty(), "rollback fixture had no physically sealed prefix");
+    }
+    const auto before = root.version();
+    root.start_transaction();
+    bool refused = false;
+    try {
+        const auto capacity = b::NumberAccess::raw(
+            gyldan::generations::SegmentSize::smallest().bytes());
+        root.set(record, "payload", core::Key::none(),
+                 core::Value::bytes(b::Bytes(static_cast<std::size_t>(capacity))));
+        static_cast<void>(root.commit());
+    } catch (const core::ValueError &error) {
+        require(error.reason() == core::ValueFault::value_too_large,
+                "oversized rollback fixture returned the wrong refusal");
+        refused = true;
+    }
+    require(refused, "oversized rollback fixture admitted the bytes value");
+    require(!root.transaction_info(), "refused commit retained its transaction");
+    require(root.version() == before, "rollback changed the published capture");
+
+    fixture_phase = "admit an abort-only tail while sealing is excluded";
+    root.start_transaction();
+    root.set(record, "payload", core::Key::none(), core::Value::bytes({}));
+    root.commit();
+    require(root.get(record, "payload") == core::Value::bytes({}),
+            "post-rollback writer did not publish its value");
+
+    fixture_phase = "preserve seal exclusion and torn abort-only input";
+    auto journal = fixture.folder.open(journal_info(fixture).name);
+    const auto clean_length = journal.length();
+    journal.append(b::view_of("torn suffix"));
+    const auto torn_length = journal.length();
+    bool torn_busy = false;
+    try {
+        static_cast<void>(Open::open(fixture.context()));
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == s::Refusal::busy,
+                "torn abort-only tail returned the wrong seal exclusion refusal");
+        torn_busy = true;
+    }
+    require(torn_busy && journal.length() == torn_length,
+            "torn abort-only input bypassed seal exclusion or was repaired before admission");
+    journal.truncate(clean_length);
+
+    fixture_phase = "preserve seal exclusion for actual committed catch-up";
+    append_unpublished(fixture, root.version());
+    bool busy = false;
+    try {
+        static_cast<void>(Open::open(fixture.context()));
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == s::Refusal::busy,
+                "committed catch-up returned the wrong seal exclusion refusal");
+        busy = true;
+    }
+    require(busy, "committed catch-up bypassed an external seal-job lease");
+}
+
 void durable_unpublished_tail_catches_up_and_preflight_precedes_repair() {
     Fixture fixture;
     auto original = Open::open(fixture.context());
@@ -1147,6 +1239,8 @@ int main() {
         damaged_model_anchor_rebuilds_same_boot_from_valid_journal();
         incompatible_working_header_rebuilds_exclusively(c::FileRole::unit_root);
         incompatible_working_header_rebuilds_exclusively(c::FileRole::unit_segment);
+        rollback_only_tail_does_not_require_seal_exclusion(false);
+        rollback_only_tail_does_not_require_seal_exclusion(true);
         durable_unpublished_tail_catches_up_and_preflight_precedes_repair();
         checkpoint_repair_requires_clean_complete_logical_preflight();
         torn_data_with_untrusted_checkpoint_is_not_destructively_repaired();

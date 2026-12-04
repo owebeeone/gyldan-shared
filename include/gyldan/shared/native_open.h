@@ -853,7 +853,7 @@ class NativeOpen {
         }
 
         template <class Source>
-        static void preflight(Source &input, const std::optional<RecoveryAnchor> &saved,
+        static bool preflight(Source &input, const std::optional<RecoveryAnchor> &saved,
                               Receiver &receiver) {
             if (saved) {
                 input.verify_boundary(saved->before, saved->previous);
@@ -862,6 +862,7 @@ class NativeOpen {
             }
             auto reader = input.capture(saved ? std::optional(saved->before) : std::nullopt);
             bool found = !saved;
+            bool unchanged = true;
             const auto ended =
                 reader.for_each_committed([&](const journal::CommittedTransaction &transaction) {
                     if (!found) {
@@ -870,6 +871,8 @@ class NativeOpen {
                         }
                         receiver.verify_represented(transaction);
                         found = true;
+                    } else {
+                        unchanged = false;
                     }
                     receiver.validate_dependencies(transaction);
                     receiver.preflight(transaction);
@@ -882,6 +885,7 @@ class NativeOpen {
             }
             // A torn uncommitted suffix is repairable only after every complete
             // captured logical record and dependency has passed this scan.
+            return unchanged && ended.end == journal::JournalEnd::clean;
         }
 
         void drain_seals() {
@@ -1105,12 +1109,26 @@ class NativeOpen {
             // any live Engine metadata mutex. The first one is discarded.
             const auto mode =
                 captured.empty() ? Engine::ReplayMode::fresh : Engine::ReplayMode::catch_up;
+            bool unchanged = false;
             {
                 Receiver checking(owner(unit, storage, captured, *factory), storage, captured, unit,
                                   {saved ? saved->before : input.beginning_position(),
                                    saved ? saved->previous : std::nullopt},
                                   mode);
-                preflight(input, saved, checking);
+                unchanged = preflight(input, saved, checking);
+            }
+            if (saved && unchanged) {
+                // A fully framed abort/unfinished suffix needs only Journal's
+                // ordinary writer preparation. The published model is already
+                // represented, so it must not contend with background sealing.
+                // Initial adoption, torn suffixes and committed catch-up still
+                // follow their existing receiver and exclusion paths below.
+                input.prepare();
+                if (WorkingBinding::journal_state(input, inspected.selected(),
+                                                  captured.generation(), saved) ==
+                    MappedJournalState::current) {
+                    return finish_current();
+                }
             }
             for (const auto wanted : sources.units()) {
                 if (wanted == unit) {
