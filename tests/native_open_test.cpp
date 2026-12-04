@@ -579,14 +579,16 @@ void rollback_only_tail_does_not_require_seal_exclusion(bool sealed_prefix) {
     root.set(record, "payload", core::Key::none(), core::Value::bytes({0, 255, 128}));
     root.commit();
     if (sealed_prefix) {
+        fixture_phase = "prepare physically sealed rollback prefix";
         for (unsigned round = 0; round != 4; ++round) {
             root.start_transaction();
             root.set_store("filler", core::Key::none(),
                            core::Value::string(std::string(20000, static_cast<char>('a' + round))));
             root.commit();
         }
-        auto native = opened.factory.open(root_uuid).native();
-        auto space = Open::Space::open(fixture.folder, native.spec(), gyldan::mapped::Access::reader);
+        // Seal jobs are queued on the publishing Space, not a fresh mapping.
+        auto sealer = opened.factory.open(root_uuid).begin();
+        auto &space = sealer->space();
         for (;;) {
             const auto result = space.seal_next();
             require(result.progress != gyldan::mapped::SealProgress::protection_failed,
@@ -596,6 +598,7 @@ void rollback_only_tail_does_not_require_seal_exclusion(bool sealed_prefix) {
             }
         }
         require(!space.certificates().empty(), "rollback fixture had no physically sealed prefix");
+        sealer->abort();
     }
     const auto before = root.version();
     root.start_transaction();
