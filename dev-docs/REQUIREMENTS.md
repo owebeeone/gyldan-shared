@@ -524,8 +524,8 @@ always be made again from them.
 - **SHR-101.** Shared supplies the same immutable logical ancestry to
   every file owned by a handle: its logical database UUID, owning
   handle/unit UUID and list of direct parent handle UUIDs. The root's list
-  is empty. In the first build a child has one parent; multiple-parent
-  inheritance is deferred, while the header representation is a list.
+  is empty. A child's ordered, nonempty list starts with its owner.
+  Distinct direct links carry their own mode and birth capture in the owner's journal.
   Every parent belongs to the same logical database. Self-parenting and
   indirect cycles are refused.
 
@@ -548,9 +548,16 @@ always be made again from them.
   next change number (SHR-68). It is recorded in the parent's journal alone,
   as a transaction of its own that carries what the merge wrote there.
   Nothing is written to the child's journal.
-- **SHR-64.** Making a child is a change in the parent's journal, which names
-  the child by its UUID (CORE-67 of gyldan-core). So the parent's journal
-  says which children it has.
+- **SHR-64.** Only the first parent adopts a child. The owner's unnumbered
+  creation record names the child, ordered links, modes and exact birth captures.
+  Its committed registry assigns the ordinal and lists the child. A secondary
+  link creates no registry entry. A single-parent birth holds the owner and
+  new child leases. A multi-parent birth also reserves every unit on an
+  overlay-only path from a live link, acquiring the existing unit leases in
+  UUID order. A busy lease reports the unit. Structural and migration
+  publications hold affected receiver leases through final recheck and commit.
+  Replay and checkpoint reconstruction retain every referenced revision and
+  check each branch against its committed definition, including frozen subtrees.
 - **SHR-65.** Opening a database opens the root's unit. A child's unit is
   opened by the first call through a handle of it. Everything said here of an
   open holds for a unit when it is opened, and a refusal of a child's unit is
@@ -1047,7 +1054,7 @@ the tests use it.
   of one unit, a missing or foreign parent, inconsistent parent lists, and
   logical handle ancestry that leads back to where it started.
 - SHR-101: a root with an empty parent list, including one whose handle
-  UUID equals the database UUID; a child with its one direct parent; and
+  UUID equals the database UUID; children with ordered live and frozen links; and
   identical ancestry in all the unit's files, copied files, replacement
   files and committed creation records. Refuse self-parenting, indirect
   cycles and foreign parents. Same-tier stored references in either
@@ -1173,9 +1180,6 @@ undoing what is built first.
   a rebuild could start in place of replaying a journal from its beginning.
   It would only shorten a rebuild. The journal is kept whole with it or
   without it (SHR-72).
-- **Multiple-parent inheritance.** The common header already uses a list
-  of direct parents, but first-build handles are roots or have one parent
-  (SHR-101).
 - **Oversized objects/larger-segment creation and sealed-file EOF
   truncation.** The first build uses fixed configured segment sizes and
   retains full physical file capacity. These features and their future
