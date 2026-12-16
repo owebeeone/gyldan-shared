@@ -14,6 +14,7 @@
 #include <vector>
 #include <gyldan/core/migration.h>
 #include <gyldan/engine/unit_metadata.h>
+#include <gyldan/shared/commit_notification.h>
 #include <gyldan/shared/journal_router.h>
 #include <gyldan/shared/native_store.h>
 #include <gyldan/shared/publication_work.h>
@@ -417,6 +418,8 @@ class NativeFactory {
                                     entry_->native.spec().naming.handle.unit.uuid(), candidate);
                             }
                         });
+                    // Signal only after the mapped state is visible to readers.
+                    detail::notify_commit(entry_->native.spec().naming.handle.unit.uuid());
                     try {
                         owner_->context.observer.reached(Point::state_visible,
                                                          entry_->native.spec().naming.handle.unit);
