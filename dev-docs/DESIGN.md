@@ -433,6 +433,30 @@ The general journal supports interleaved transactions; this assembly deliberatel
 uses its simpler one-active-transaction-per-unit profile without narrowing the
 library's public contract.
 
+### Reusing writable files between transactions
+
+A public read-write session can keep idle writable files for the root and
+one direct overlay of that root. When a different eligible overlay publishes,
+its files replace the previous overlay's idle files. Rotation therefore bounds
+the extra writer mappings independently of the number of historical handles.
+The active transaction and writer lease end as usual. Engine captures the
+parent view again for every transaction, so a warm overlay can see new parent
+data while fixed snapshots keep their original versions.
+
+After taking a fresh exclusive unit lease, Shared consumes the cached files
+once. It checks the working set's standing, availability and publication head,
+the journal length and the last framed commit against the replay anchor. For
+an overlay, it also reopens both journal names read-only and verifies their
+physical identities and headers. If validation fails, normal admission decides
+whether to recover, refuse the write or retire the session. A rollback or
+no-change commit leaves the next transaction cold. Readers keep their own
+mapping ownership.
+
+The overlay optimization applies only to ordinary writes on an adopted,
+single-parent overlay of the public root. Private recovery, borrowed writers,
+creation, copy-on-write children, deeper ancestry and mixed parents continue
+to use their existing paths.
+
 ### Changed commit
 
 1. Before the first record, obtain the journal transaction UUID. Each

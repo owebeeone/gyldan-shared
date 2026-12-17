@@ -218,7 +218,7 @@ struct CrashTraits : s::DiskTraits {
     using watch = CrashWatch;
 };
 
-void crash_commit(const std::filesystem::path &at, std::string_view boundary) {
+void crash_commit(const std::filesystem::path &at, std::string_view boundary, bool overlay) {
     native_process_stage = "abrupt commit boundary";
     s::Sources<CrashTraits> sources{};
     if (boundary == "built") {
@@ -235,10 +235,11 @@ void crash_commit(const std::filesystem::path &at, std::string_view boundary) {
     auto opened = s::Database<CrashTraits>::open(folders, s::FolderPath::from_native(at),
                                                  s::Access::read_write, {}, std::move(sources));
     auto root = opened.storage->get_handle("main");
-    root.start_transaction();
-    root.set_store("value", core::Key::none(), core::Value::string("committed after crash"));
+    auto target = overlay ? root.children().front() : root;
+    target.start_transaction();
+    target.set_store("value", core::Key::none(), core::Value::string("committed after crash"));
     armed->armed = true;
-    root.commit();
+    target.commit();
     throw std::runtime_error("commit failed to reach its requested crash point");
 }
 
@@ -256,48 +257,55 @@ void verify_crash(const std::filesystem::path &at, std::string_view boundary) {
             "abrupt exit leaked writer authority or stopped future journal commits");
 }
 
-void write_foreign(const std::filesystem::path &at) {
+void write_foreign(const std::filesystem::path &at, bool overlay) {
     auto opened = s::open(at);
     auto root = opened.storage->get_handle("main");
-    root.start_transaction();
-    root.set_store("value", core::Key::none(), core::Value::string("foreign commit"));
-    root.commit();
+    auto target = overlay ? root.children().front() : root;
+    target.start_transaction();
+    target.set_store("value", core::Key::none(), core::Value::string("foreign commit"));
+    target.commit();
 }
 
-void resume_warm_writer(const std::filesystem::path &at, std::string_view boundary) {
+void resume_warm_writer(const std::filesystem::path &at, std::string_view boundary, bool overlay) {
     native_process_stage = "prime a retained writer session";
     auto opened = s::open(at);
     auto root = opened.storage->get_handle("main");
-    root.start_transaction();
-    root.set_store("first-writer", core::Key::none(), core::Value::boolean(true));
-    root.commit();
-    auto fixed = root.fixed();
-    const auto prior = root.version().layers().front().change;
+    auto target = overlay ? root.children().front() : root;
+    target.start_transaction();
+    if (overlay) {
+        // Store properties belong to the individual layer.
+        target.set_store("value", core::Key::none(), core::Value::string("published"));
+    }
+    target.set_store("first-writer", core::Key::none(), core::Value::boolean(true));
+    target.commit();
+    auto fixed = target.fixed();
+    const auto prior = target.version().layers().front().change;
 
     // Pause with the session and its cached files alive, with no active writer.
     await_release();
     native_process_stage = "resume the same writer after a foreign transaction";
-    root.start_transaction();
+    target.start_transaction();
     const auto expected = boundary == "clean"   ? "foreign commit"
                           : boundary == "built" ? "published"
                                                 : "committed after crash";
-    require(root.try_get_store("value") == core::Value::string(expected),
+    require(target.try_get_store("value") == core::Value::string(expected),
             "retained writer did not observe the recovered foreign writer state");
-    root.set_store("warm-resumed", core::Key::none(), core::Value::boolean(true));
-    root.commit();
+    target.set_store("warm-resumed", core::Key::none(), core::Value::boolean(true));
+    target.commit();
     const auto base = boundary == "built" ? prior : prior.next();
-    require(root.version().layers().front().change == base.next(),
+    require(target.version().layers().front().change == base.next(),
             "retained writer published against the wrong change");
     require(fixed.try_get_store("value") == core::Value::string("published") &&
                 !fixed.try_get_store("warm-resumed"),
             "retained writer changed its fixed snapshot");
 }
 
-void verify_warm_reopen(const std::filesystem::path &at) {
+void verify_warm_reopen(const std::filesystem::path &at, bool overlay) {
     auto opened = s::open(at, s::Access::read_only);
     auto root = opened.storage->get_handle("main");
-    require(root.try_get_store("first-writer") == core::Value::boolean(true) &&
-                root.try_get_store("warm-resumed") == core::Value::boolean(true),
+    auto target = overlay ? root.children().front() : root;
+    require(target.try_get_store("first-writer") == core::Value::boolean(true) &&
+                target.try_get_store("warm-resumed") == core::Value::boolean(true),
             "retained writer commit did not survive reopen");
 }
 } // namespace
@@ -309,7 +317,12 @@ int main(int argc, char **argv) {
     }
     try {
         const std::filesystem::path at(argv[2]);
-        const std::string action(argv[1]);
+        std::string_view action(argv[1]);
+        constexpr std::string_view prefix = "overlay-";
+        const bool overlay = action.starts_with(prefix);
+        if (overlay) {
+            action.remove_prefix(prefix.size());
+        }
         if (action == "seed") {
             seed(at);
         } else if (action == "hold") {
@@ -327,15 +340,15 @@ int main(int argc, char **argv) {
         } else if (action == "fork") {
             return shared_native_process_fork(at);
         } else if (action.starts_with("crash-")) {
-            crash_commit(at, std::string_view(action).substr(6));
+            crash_commit(at, action.substr(6), overlay);
         } else if (action.starts_with("verify-crash-")) {
             verify_crash(at, std::string_view(action).substr(13));
         } else if (action == "write-foreign") {
-            write_foreign(at);
+            write_foreign(at, overlay);
         } else if (action.starts_with("resume-warm-after-")) {
-            resume_warm_writer(at, std::string_view(action).substr(18));
+            resume_warm_writer(at, action.substr(18), overlay);
         } else if (action == "verify-warm-reopen") {
-            verify_warm_reopen(at);
+            verify_warm_reopen(at, overlay);
         } else {
             throw std::runtime_error("unknown native process worker mode");
         }

@@ -286,6 +286,7 @@ class NativeOpen {
                 static_cast<void>(state->open_unit(UnitId::from_uuid(unit), std::move(proof)));
             };
             supplied.retain_root_writer = !overrides;
+            supplied.retain_overlay_writer = !overrides;
             supplied.retirement = [retained = resources] {
                 if (const auto owner = retained.lock()) {
                     owner->retire();
@@ -2054,8 +2055,11 @@ class NativeOpen {
         };
         resources->discard_writer_ = [weak = std::weak_ptr<State>(state)] {
             if (const auto owner = weak.lock(); owner && owner->factory) {
-                if (const auto root = owner->factory->find(owner->context.root.uuid())) {
-                    root->native.discard_retained_writer();
+                auto &registry = *owner->factory->state_;
+                std::lock_guard held(registry.mutex);
+                for (const auto &[unit, entry] : registry.units) {
+                    static_cast<void>(unit);
+                    entry->native.discard_retained_writer();
                 }
             }
         };

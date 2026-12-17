@@ -251,53 +251,112 @@ struct Fixture {
     }
 };
 
-void consecutive_commits_reuse_writable_files_until_rollback() {
+void consecutive_commits_reuse_writable_files_until_rollback(bool overlay) {
     Fixture fixture;
     FaultIoTraits::folders folders;
     auto opened =
         s::Database<FaultIoTraits>::open(folders, f::FolderPath::from_native(fixture.place.path));
-    auto root = opened.storage->get_handle("main");
+    auto main = opened.storage->get_handle("main");
+    auto target = overlay ? main.children().front() : main;
     const auto begin = [&] {
         FaultOperations::write_opens.emplace();
-        root.start_transaction();
+        target.start_transaction();
         const auto opens = *FaultOperations::write_opens;
         FaultOperations::write_opens.reset();
         return opens;
     };
     const auto put = [&](const char *value) {
-        root.set(fixture.item, "payload", core::Key::none(), core::Value::string(value));
+        target.set(fixture.item, "payload", core::Key::none(), core::Value::string(value));
     };
 
     fixture_phase = "ordinary commit retains the opened writable files";
     const auto cold = begin();
     put("first");
-    root.commit();
+    target.commit();
+    const auto snapshot = target.fixed();
+    if (overlay) {
+        main.start_transaction();
+        main.set(fixture.item, "untouched", core::Key::none(), core::Value::string("new parent"));
+        main.commit();
+    }
     const auto warm = begin();
+    if (overlay) {
+        require(target.get(fixture.item, "untouched") == core::Value::string("new parent") &&
+                    snapshot.get(fixture.item, "untouched") ==
+                        core::Value::string("uncached base property"),
+                "reusing an overlay writer pinned the parent view or changed a fixed read");
+    }
     require(cold.inventories > 0 && warm.inventories == 0,
             "consecutive writer scanned the catalog directory");
     require(cold.mapped > 0 && warm.mapped == 0, "consecutive writer reopened the mapped working set");
     require(cold.journal > 0 && warm.journal == 0, "consecutive writer reopened the writable journal");
     put("second");
-    root.commit();
+    target.commit();
 
     fixture_phase = "rollback discards pending values and retained writable files";
     static_cast<void>(begin());
     put("rolled back");
-    root.rollback();
+    target.rollback();
     const auto after_rollback = begin();
     require(after_rollback.inventories > 0 && after_rollback.mapped > 0 &&
                 after_rollback.journal > 0,
             "rollback did not restore ordinary writer admission");
-    require(root.get(fixture.item, "payload") == core::Value::string("second"),
+    require(target.get(fixture.item, "payload") == core::Value::string("second"),
             "a writer after rollback observed an abandoned value");
     put("third");
-    root.commit();
+    target.commit();
 
     fixture_phase = "durable value from consecutive commits survives reopen";
     auto reopened = s::open(fixture.place.path, s::Access::read_only);
-    require(reopened.storage->get_handle("main").get(fixture.item, "payload") ==
-                core::Value::string("third"),
+    auto base = reopened.storage->get_handle("main");
+    auto persisted = overlay ? base.children().front() : base;
+    require(persisted.get(fixture.item, "payload") == core::Value::string("third"),
             "consecutive commits lost the latest value on reopen");
+}
+
+void rotating_overlays_drop_old_writer_and_observe_foreign_commit() {
+    Fixture fixture;
+    FaultIoTraits::folders folders;
+    auto opened =
+        s::Database<FaultIoTraits>::open(folders, f::FolderPath::from_native(fixture.place.path));
+    auto root = opened.storage->get_handle("main");
+    auto first = root.children().front();
+    auto second = root.create_handle(core::HandleMode::overlay);
+    const auto write = [&](auto &target, const char *value) {
+        target.start_transaction();
+        target.set(fixture.item, "payload", core::Key::none(), core::Value::string(value));
+        target.commit();
+    };
+    fixture_phase = "rotating overlays release earlier writable mappings";
+    write(first, "one");
+    write(second, "two");
+    FaultOperations::write_opens.emplace();
+    first.start_transaction();
+    const auto opens = *FaultOperations::write_opens;
+    FaultOperations::write_opens.reset();
+    require(opens.mapped && opens.journal, "previous overlay kept its idle writer");
+    first.rollback();
+    write(first, "three");
+    auto fixed = first.fixed();
+    fixture_phase = "a foreign overlay commit invalidates the retained publication";
+    {
+        auto other = s::open(fixture.place.path);
+        auto children = other.storage->get_handle("main").children();
+        for (auto &child : children) {
+            if (child.uuid() == first.uuid()) {
+                write(child, "foreign");
+            }
+        }
+    }
+    FaultOperations::write_opens.emplace();
+    first.start_transaction();
+    const auto refreshed = *FaultOperations::write_opens;
+    FaultOperations::write_opens.reset();
+    require(refreshed.inventories && refreshed.mapped && refreshed.journal &&
+                first.get(fixture.item, "payload") == core::Value::string("foreign") &&
+                fixed.get(fixture.item, "payload") == core::Value::string("three"),
+            "a stale overlay writer skipped admission or lost snapshot isolation");
+    first.rollback();
 }
 
 void rebuild_open_lease_failure_retires_only_after_authority_is_lost(OpenLeaseFailure failure) {
@@ -502,6 +561,11 @@ void admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner
     auto child = root.children().front();
     auto &target = owner == JournalOwner::root ? root : child;
     auto &writer = owner == JournalOwner::root ? child : root;
+    if (owner == JournalOwner::child) {
+        target.start_transaction();
+        target.set_store("warm", core::Key::none(), core::Value::boolean(true));
+        target.commit();
+    }
     auto fixed = target.fixed();
     const auto database = c::DatabaseId::from_uuid(fixture.database);
     const auto journal_unit = c::UnitId::from_uuid(target.uuid());
@@ -646,6 +710,12 @@ void journal_change_during_admission(JournalChange change) {
     child.set_store("child", core::Key::none(), core::Value::string("published"));
     child.commit();
     auto fixed = child.fixed();
+    if (change == JournalChange::lost_on_target_reopen) {
+        // This fault targets a cold read-write reopen. Rollback releases the
+        // cached journal. Warm journal loss is covered by the retirement test.
+        child.start_transaction();
+        child.rollback();
+    }
     auto other = root.create_handle(core::HandleMode::overlay);
 
     const auto database = c::DatabaseId::from_uuid(fixture.database);
@@ -1054,7 +1124,9 @@ void receipt_finalization_failure_repairs_the_native_journal() {
 
 int main() {
     try {
-        consecutive_commits_reuse_writable_files_until_rollback();
+        consecutive_commits_reuse_writable_files_until_rollback(false);
+        consecutive_commits_reuse_writable_files_until_rollback(true);
+        rotating_overlays_drop_old_writer_and_observe_foreign_commit();
         rebuild_open_lease_failure_retires_only_after_authority_is_lost(OpenLeaseFailure::upgrade);
         rebuild_open_lease_failure_retires_only_after_authority_is_lost(
             OpenLeaseFailure::upgrade_and_reacquisition);

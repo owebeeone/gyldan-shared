@@ -74,6 +74,7 @@ class NativeFactory {
             private_spaces{};
         std::function<typename Native::View(core::Uuid, const Native *)> migration_assessment{};
         bool retain_root_writer = false;
+        bool retain_overlay_writer = false;
     };
 
   private:
@@ -101,6 +102,21 @@ class NativeFactory {
         std::mutex mutex;
         std::map<core::Uuid, std::shared_ptr<Entry>> units;
         std::function<std::shared_ptr<Entry>(core::Uuid)> migration_callback_admission;
+
+        // A rotating workload must not pin writable mappings for every past bucket.
+        std::weak_ptr<Entry> last_overlay;
+
+        void remember_overlay(const std::shared_ptr<Entry> &entry) noexcept {
+            try {
+                std::lock_guard held(mutex);
+                if (auto previous = last_overlay.lock(); previous && previous != entry) {
+                    previous->native.discard_retained_writer();
+                }
+                last_overlay = entry;
+            } catch (...) {
+                // Cache housekeeping cannot change an already published commit.
+            }
+        }
 
         explicit State(Context input)
             : context(std::move(input)), authority(context.folder, *context.process) {}
@@ -304,6 +320,7 @@ class NativeFactory {
             std::shared_ptr<State> owner_;
             std::shared_ptr<Entry> entry_;
             std::unique_ptr<typename Native::Writer> native_;
+            bool overlay_;
 
             template <class Function> decltype(auto) use(Function &&action) {
                 owner_->context.session->check_write();
@@ -320,8 +337,9 @@ class NativeFactory {
             using InternResult = typename Native::InternResult;
 
             Writer(std::shared_ptr<State> owner, std::shared_ptr<Entry> entry,
-                   std::unique_ptr<typename Native::Writer> native)
-                : owner_(std::move(owner)), entry_(std::move(entry)), native_(std::move(native)) {}
+                   std::unique_ptr<typename Native::Writer> native, bool overlay = false)
+                : owner_(std::move(owner)), entry_(std::move(entry)), native_(std::move(native)),
+                  overlay_(overlay) {}
 
             auto find_intern(KeyView key) {
                 return use([&] { return native_->find_intern(key); });
@@ -418,6 +436,9 @@ class NativeFactory {
                                     entry_->native.spec().naming.handle.unit.uuid(), candidate);
                             }
                         });
+                    if (overlay_) {
+                        owner_->remember_overlay(entry_);
+                    }
                     // Signal only after the mapped state is visible to readers.
                     detail::notify_commit(entry_->native.spec().naming.handle.unit.uuid());
                     try {
@@ -451,19 +472,33 @@ class NativeFactory {
         }
 
       private:
-        std::unique_ptr<Writer> begin_admitted(std::optional<Lease> admitted) {
+        bool journals_current(const Entry &parent) const noexcept {
+            try {
+                verify_journal_header(owner_->context.folder, parent.journal);
+                verify_journal_header(owner_->context.folder, entry_->journal);
+                return true;
+            } catch (...) {
+                // Repeat full admission for classification, recovery or session retirement.
+                return false;
+            }
+        }
+
+        std::unique_ptr<Writer> begin_admitted(std::optional<Lease> admitted,
+                                               const Entry *parent = nullptr) {
             core::require_outside_migration_callback();
             if (assessment_) {
                 throw core::StateError(core::StateFault::read_only);
             }
             owner_->context.session->check_write();
             try {
+                bool overlay = false;
                 auto native = [&]() -> std::unique_ptr<typename Native::Writer> {
                     std::unique_lock held(entry_->mutex);
                     if (auto borrowed = entry_->borrowed_writer.lock(); borrowed && !admitted) {
                         held.unlock();
                         return entry_->native.begin_borrowing(std::move(borrowed));
                     }
+                    overlay = parent && !entry_->creation_lease && !admitted;
                     auto lease = [&] {
                         if (admitted) {
                             return std::move(*admitted);
@@ -478,21 +513,23 @@ class NativeFactory {
                     }();
                     held.unlock();
                     const auto unit = entry_->native.spec().naming.handle.unit;
-                    // Reuse is limited to the public root writer. Borrowed,
-                    // recovery and child writers follow ordinary admission.
-                    const bool retain = owner_->context.retain_root_writer &&
-                                        entry_->native.spec().naming.handle.parents.empty();
+                    const bool retain =
+                        overlay || (owner_->context.retain_root_writer &&
+                                    entry_->native.spec().naming.handle.parents.empty());
                     auto retained = retain ? entry_->native.take_retained_writer(
                                                  lease.held_lock(),
                                                  owner_->context.options.journal_pending_limits)
                                            : std::nullopt;
+                    if (retained && overlay && !journals_current(*parent)) {
+                        retained.reset();
+                    }
                     if (!retained && owner_->context.before_write) {
                         owner_->context.before_write(unit.uuid(), lease.proof_handle());
                     }
                     owner_->context.session->check_write();
                     return entry_->native.begin_with(std::move(lease), retain, std::move(retained));
                 }();
-                return std::make_unique<Writer>(owner_, entry_, std::move(native));
+                return std::make_unique<Writer>(owner_, entry_, std::move(native), overlay);
             } catch (const files::IoError &) {
                 throw;
             }
@@ -550,6 +587,25 @@ class NativeFactory {
             ids.push_back(catalog::UnitId::from_uuid(unit));
         }
         return state_->authority.units_ordered(state_->context.database, ids);
+    }
+
+    // Engine supplies the adopted links. Only a direct overlay of the public
+    // root has a complete journal chain that we can check with these two entries.
+    auto begin(Storage &storage, const engine::UnitDefinition &definition) const {
+        if (state_->context.retain_overlay_writer && storage.owner_ == state_ && storage.entry_ &&
+            definition.links.size() == 1 &&
+            definition.links.front().mode == core::HandleMode::overlay) {
+            const auto &handle = storage.entry_->native.spec().naming.handle;
+            const auto parent = definition.links.front().parent;
+            if (handle.unit.uuid() == definition.id && handle.parents.size() == 1 &&
+                handle.parents.front().uuid() == parent) {
+                if (const auto root = find(parent);
+                    root && root->native.spec().naming.handle.parents.empty()) {
+                    return storage.begin_admitted({}, root.get());
+                }
+            }
+        }
+        return storage.begin();
     }
 
     auto begin_birth(core::Uuid owner, std::span<const core::Uuid> units) const {

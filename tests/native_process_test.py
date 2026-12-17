@@ -96,19 +96,20 @@ try:
         run("seed", case)
         finish(spawn("crash-" + boundary, case), expected=91)
         run("verify-crash-" + boundary, case)
-    for boundary in ("clean", "built", "durable", "visible"):
-        case = at / ("warm-" + boundary)
-        (case / ".gyldan").mkdir(parents=True)
-        run("seed", case)
-        holder = spawn("resume-warm-after-" + boundary, case)
-        ready(holder)
-        if boundary == "clean":
-            run("write-foreign", case)
-        else:
-            finish(spawn("crash-" + boundary, case), expected=91)
-        finish(holder, "release\n")
-        holder = None
-        run("verify-warm-reopen", case)
+    for prefix in ("", "overlay-"):
+        for boundary in ("clean", "built", "durable", "visible"):
+            case = at / (prefix + "warm-" + boundary)
+            (case / ".gyldan").mkdir(parents=True)
+            run("seed", case)
+            holder = spawn(prefix + "resume-warm-after-" + boundary, case)
+            ready(holder)
+            if boundary == "clean":
+                run(prefix + "write-foreign", case)
+            else:
+                finish(spawn(prefix + "crash-" + boundary, case), expected=91)
+            finish(holder, "release\n")
+            holder = None
+            run(prefix + "verify-warm-reopen", case)
 finally:
     if holder is not None:
         kill(holder)
