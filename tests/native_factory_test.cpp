@@ -191,6 +191,37 @@ void engine_fresh_bootstrap_transactions_child_and_read_only_reopen() {
         }
         throw core::KeyError(core::KeyFault::unknown_instance);
     };
+    auto leased = read_context;
+    leased.check_access = [](core::Uuid) {};
+    // Separate sessions share a process and physical lock file. Releasing
+    // the idle registry must not drop the other session's snapshot lease.
+    Factory idle(leased);
+    Factory pinned(leased);
+    e::BasicDatabase<Factory> idle_db(fixture_database, idle);
+    e::BasicDatabase<Factory> pinned_db(fixture_database, pinned);
+    auto idle_session = idle_db.open(b::CountingUuidSource{}, router(idle));
+    auto pinned_session = pinned_db.open(b::CountingUuidSource{}, router(pinned));
+    require(idle_session->get_handle("main").children().size() == 1, "idle admission failed");
+    const auto owner = c::DatabaseId::from_uuid(fixture_database);
+    const auto target = c::UnitId::from_uuid(child.uuid());
+    s::Authority<f::DiskFolders::folder> authority(fixture.folder);
+    const auto blocked = [&] {
+        try {
+            authority.access(owner, target, f::LockHold::alone);
+        } catch (const s::DatabaseRefused &error) {
+            return error.reason() == s::Refusal::busy;
+        }
+        return false;
+    };
+    {
+        auto fixed = pinned_session->get_handle("main").children().front().snapshot();
+        pinned_db.drain_unit(child.uuid());
+        idle_db.drain_unit(child.uuid());
+        require(blocked(), "releasing the idle session dropped another snapshot's lock");
+        require(fixed.get(item, "payload") == core::Value::string("native value"),
+                "inherited layer was unavailable to the admitted snapshot");
+    }
+    require(!blocked(), "session cache retained the last child mapping");
     Factory read_only(std::move(read_context));
     e::BasicDatabase<Factory> reopened(fixture_database, read_only);
     auto reading = reopened.open(b::CountingUuidSource{}, router(read_only));
