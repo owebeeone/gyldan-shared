@@ -1,3 +1,7 @@
+#include <chrono>
+#include <functional>
+#include <thread>
+#include <gyldan/shared/shared.h>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -31,6 +35,7 @@ void require(bool value, const char *message) {
 // No synthetic journal bytes or assumed checkpoint offsets.
 struct ObservedFile {
     Folder::file file;
+    static inline std::function<void()> observe;
     static inline bool crash = false;
     static inline bool fail_after_append = false;
     static inline bool prevent_cleanup = false;
@@ -41,7 +46,7 @@ struct ObservedFile {
     void append(b::ByteView data) {
         file.append(data);
         if (fail_after_append) {
-            fail = main_id;
+            fail = j::inspect_header(file).first.unit.uuid();
         }
     }
     void write_at(b::ByteOffset at, b::ByteView data) { file.write_at(at, data); }
@@ -50,6 +55,11 @@ struct ObservedFile {
             std::_Exit(91);
         }
         if (fail && j::inspect_header(file).first.unit.uuid() == *fail) {
+            if (observe) {
+                auto call = std::exchange(observe, {});
+                fail.reset();
+                call();
+            }
             throw std::runtime_error("injected sync failure");
         }
         return file.sync();
@@ -247,6 +257,67 @@ void exercise(Folder folder, std::string_view action, b::Uuid publisher, bool me
     }
     require(action == "publish", "unexpected success");
 }
+void concurrent_marker(const std::filesystem::path &path, bool retain) {
+    auto session = s::create(path, c::DatabaseStem::from_text("rollback"));
+    auto root = session.storage->get_handle("main");
+    const auto id = root.create_handle(core::HandleMode::overlay).uuid();
+    auto reader = s::open(path, s::Access::read_only);
+    auto cached = reader.storage->get_handle("main").child_by_id(id);
+    const auto version = cached.version();
+    std::optional<decltype(reader)> during;
+    f::DiskFolders folders;
+    auto folder = folders.open(f::FolderPath::from_native(path / ".gyldan"));
+    const auto db = c::DatabaseId::from_uuid(root.database_uuid());
+    auto main = s::Discovery(folder).select(s::DatabaseSelector::by_id(db)).root_journal();
+    Protocol protocol(folder, db, root.uuid(), {{root.uuid(), main}});
+    bool observed = false;
+    ObservedFile::prevent_cleanup = retain;
+    ObservedFile::fail_after_append = true;
+    ObservedFile::observe = [&] {
+        bool deferred = false;
+        try {
+            static_cast<void>(protocol.inspect(Protocol::Evidence::checkpointed));
+        } catch (const j::JournalRecoveryRefused &) {
+            deferred = true;
+        } catch (const s::DatabaseRefused &error) {
+            deferred = error.reason() == s::Refusal::not_trusted;
+        }
+        require(deferred, "unprotected marker permitted irreversible eviction");
+        during.emplace(s::open(path, s::Access::read_only));
+        require(during->storage->get_handle("main").children().empty(), "visible provisional child");
+        try {
+            static_cast<void>(cached.version());
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::handle_deleted, "wrong provisional refusal");
+            // Keep Main paused across two background reconciliation intervals.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+            observed = true;
+        }
+    };
+    try {
+        protocol.retire(id);
+        throw std::runtime_error("missing sync fault");
+    } catch (const s::RetirementUncertain &uncertain) {
+        require(observed, "concurrent reader missed provisional marker");
+        ObservedFile::fail_after_append = false;
+        ObservedFile::prevent_cleanup = false;
+        const auto settled = protocol.load();
+        if (retain) {
+            require(protocol.inspect(Protocol::Evidence::checkpointed).retiring().at(id) ==
+                        uncertain.operation && settled.retiring().at(id) == uncertain.operation &&
+                        protocol.retire(id) == uncertain.operation,
+                    "recovered marker changed identity");
+            require(during->storage->get_handle("main").children().empty() &&
+                        reader.storage->get_handle("main").children().empty(),
+                    "recovered marker lost fence");
+        } else {
+            require(settled.retiring().empty(), "rollback left marker");
+            require(cached.version() == version, "poll drained a live child");
+            require(during->storage->get_handle("main").child_by_id(id).version() == version,
+                    "open cached a rolled-back marker");
+        }
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -255,7 +326,9 @@ int main(int argc, char **argv) {
         f::DiskFolders folders;
         auto folder = folders.open(f::FolderPath::from_native(std::filesystem::path(argv[1])));
         const std::string_view action(argv[4]);
-        if (action == "seed") {
+        if (action == "observe-clean" || action == "observe-retain") {
+            concurrent_marker(argv[1], action == "observe-retain");
+        } else if (action == "seed") {
             create(folder, main_id);
             create(folder, sibling);
             create(folder, target);

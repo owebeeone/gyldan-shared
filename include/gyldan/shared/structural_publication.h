@@ -191,17 +191,34 @@ class StructuralJournal {
         control(proof, intent, IntentState::pending);
     }
 
-    StructuralIndex inspect() {
+    enum class Evidence { readable, checkpointed };
+
+    StructuralIndex inspect(Evidence evidence = Evidence::readable) {
         // A published read need not decode a later, unpublished model tail.
         auto reader = journal::JournalReader<File>::open(open_file(main_, files::FileAccess::read_only));
         StructuralIndex index;
+        JournalPublication previous{reader.beginning_position(), std::nullopt};
+        auto latest = previous;
         const auto end = reader.for_each_committed([&](const journal::CommittedTransaction &tx) {
             if (tx.records.empty()) {
                 index.apply(tx.commit_body);
             }
+            if (evidence == Evidence::checkpointed) {
+                previous = latest;
+                latest = {tx.end, tx.id};
+            }
         }, journal::OutcomeRetention::discard);
         if (end.end == journal::JournalEnd::damaged) {
             throw journal::JournalDamaged(end.found, end.good_end);
+        }
+        // Journal writes a checkpoint only after the commit data sync.
+        // An unprotected suffix can fence access, but cannot justify permanent
+        // local eviction. On a racing append defer eviction until a later poll.
+        // This read-only proof never authorizes a namespace mutation.
+        if (evidence == Evidence::checkpointed && !index.retiring().empty() &&
+            (!latest.previous || !reader.latest_commit_follows(
+                previous.before, previous.previous, *latest.previous, latest.before))) {
+            throw DatabaseRefused(Refusal::not_trusted, UnitId::from_uuid(main_));
         }
         return index;
     }

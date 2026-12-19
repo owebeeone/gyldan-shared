@@ -53,3 +53,9 @@ def retirement_case(location, action):
 for failure in ("uncertain-retirement", "cleaned-retirement"):
     with tempfile.TemporaryDirectory(prefix="gyldan-uncertain-") as location:
         retirement_case(location, failure)
+
+
+for observation in ("observe-clean", "observe-retain"):
+    with tempfile.TemporaryDirectory(prefix="gyldan-observer-") as location:
+        subprocess.run([sys.argv[1], location, "main", "birth", observation],
+                       check=True, timeout=30)

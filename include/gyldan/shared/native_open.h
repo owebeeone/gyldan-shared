@@ -220,7 +220,6 @@ class NativeOpen {
         }
 
         using Index = detail::StructuralIndex;
-        std::shared_ptr<const Index> lifecycle;
         bool main_only = false;
 
         // Select Main first. Dormant publishers are looked up only for takeover.
@@ -324,7 +323,7 @@ class NativeOpen {
                                    .select(DatabaseSelector::by_id(context.database),
                                            context.access, admitted_root_journal())
                                    .root_journal();
-            supplied.retired = [index = lifecycle, restricted = main_only,
+            supplied.retired = [restricted = main_only,
                                 folder = context.folder, database = context.database,
                                 process = context.process, known,
                                 root = context.root.uuid()](core::Uuid id) {
@@ -334,10 +333,7 @@ class NativeOpen {
                 if (id == root) {
                     return false;
                 }
-                // Positive markers are permanent. Never trust a cached miss.
-                if (index->retiring().contains(id)) {
-                    return true;
-                }
+                // Even a positive observation can be rolled back during data sync.
                 typename Factory::Protocol current(folder, database, root, {{root, known}}, *process);
                 return current.inspect().retiring().contains(id);
             };
@@ -1026,9 +1022,7 @@ class NativeOpen {
                 if (main_only && unit != context.root) {
                     throw DatabaseRefused(Refusal::not_trusted, unit);
                 }
-                if (lifecycle->retiring().contains(unit.uuid())) {
-                    throw DatabaseRefused(Refusal::handle_deleted, unit);
-                }
+                factory->check_handle_access(unit.uuid());
                 auto result = open_unit_with_refusals(unit, std::move(held));
                 if (open_loss) {
                     std::rethrow_exception(open_loss);
@@ -2222,7 +2216,7 @@ class NativeOpen {
                 throw DatabaseRefused(Refusal::not_trusted, state->context.root);
             }
         }
-        state->lifecycle = state->inspect_lifecycle(true);
+        static_cast<void>(state->inspect_lifecycle(true));
         state->initialise();
         auto opened = state->open_unit(state->context.root, {});
         auto engine = [&] {

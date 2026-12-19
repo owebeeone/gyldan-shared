@@ -183,12 +183,13 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto drain = [factory, engine](Uuid id) mutable {
             engine.drain_unit(id);
         };
-        auto poll = [factory, markers, drain]() mutable {
+        auto poll = [factory, drain]() mutable {
             const auto opened = factory.opened();
             if (opened.size() <= 1) {
                 return;
             }
-            const auto pending = markers();
+            auto journal = factory.structural_journal();
+            const auto pending = journal.inspect(decltype(journal)::Evidence::checkpointed).retiring();
             for (const auto &entry : opened) {
                 if (pending.contains(entry.unit.uuid())) {
                     try {
