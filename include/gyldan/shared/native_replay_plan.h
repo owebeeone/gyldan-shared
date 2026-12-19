@@ -55,6 +55,7 @@ struct NativeReplaySeeds {
     std::function<std::optional<core::Version>(UnitId, core::ChangeNumber)> checkpoint{};
     std::function<std::optional<engine::capture::Frontier>(UnitId, core::ChangeNumber)>
         observations{};
+    std::shared_ptr<const detail::StructuralIndex> structural{};
 };
 enum class NativeReplayCut { full_tail, required_prefix };
 
@@ -107,6 +108,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     };
     enum class State { fresh, validating, validated, failed };
     UnitId root_;
+    std::shared_ptr<const detail::StructuralIndex> structural_;
     std::vector<UnitId> requested_;
     Lookup lookup_;
     Dependencies dependencies_;
@@ -226,6 +228,9 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             (expected_parent && definition->links.front().parent != expected_parent->uuid())) {
             throw DatabaseRefused(Refusal::lineage_mismatch, unit);
         }
+        if (structural_) {
+            structural_->require_birth(unit.uuid(), definition->links);
+        }
         std::set<core::Uuid> parents;
         for (const auto &link : definition->links) {
             if (!parents.insert(link.parent).second ||
@@ -289,7 +294,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         auto captured =
             Stream::open(std::move(input.file), unit,
                          seed == seeds_.end() ? std::nullopt : std::optional(seed->second.before),
-                         input.limits, input.pending_limits);
+                         input.limits, input.pending_limits, structural_, unit == root_);
         auto entry = std::make_unique<Entry>(std::move(input.journal), std::move(captured));
         if (seed != seeds_.end()) {
             entry->seed = seed->second;
@@ -815,6 +820,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         if (seeds.units.empty() && seeds.adopted) {
             throw DatabaseRefused(Refusal::lineage_mismatch, root);
         }
+        structural_ = std::move(seeds.structural);
         adopted_ = std::move(seeds.adopted);
         checkpoint_ = std::move(seeds.checkpoint);
         checkpoint_frontier_ = std::move(seeds.observations);

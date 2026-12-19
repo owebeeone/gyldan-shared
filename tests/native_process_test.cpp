@@ -71,6 +71,90 @@ void seed(const std::filesystem::path &at) {
     static_cast<void>(root.create_handle(core::HandleMode::overlay));
 }
 
+void hold_final_mapping(const std::filesystem::path &at) {
+    f::DiskFolders folders;
+    auto folder = folders.open(f::FolderPath::from_native(at / ".gyldan"));
+    const auto database = s::SystemUuidSource{}.next();
+    const auto root_id = s::SystemUuidSource{}.next();
+    auto process = std::make_shared<const f::SystemProcess>();
+    using Factory = s::NativeFactory<>;
+    auto marked = std::make_shared<std::optional<core::Uuid>>();
+    Factory factory({.folder = folder,
+                     .database = c::DatabaseId::from_uuid(database),
+                     .stem = c::DatabaseStem::from_text("process"),
+                     .process = process,
+                     .boot = {},
+                     .uuids = {},
+                     .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
+                     .options = {gyldan::generations::SegmentSize::smallest().bytes()},
+                     .root_unit = c::UnitId::from_uuid(root_id),
+                     .check_access = [marked](core::Uuid unit) {
+                         if (*marked == unit) {
+                             throw s::DatabaseRefused(s::Refusal::busy);
+                         }
+                     }});
+    std::optional<Factory::Native::View> pinned;
+    e::BasicDatabase<Factory> engine(database, factory);
+    auto router = s::JournalRouter(
+        [factory](core::Uuid unit) { return factory.journal_binding(unit); },
+        s::SessionJournalSink{factory.control()});
+    auto session = engine.open(s::SystemUuidSource{}, std::move(router));
+    auto root = session->get_handle("main");
+    {
+        auto child = root.create_handle(core::HandleMode::overlay);
+        pinned.emplace(factory.open(child.uuid()).native().latest());
+        *marked = child.uuid();
+        engine.drain_unit(child.uuid());
+        require(factory.opened().size() == 1, "target remained in unit registry");
+        require(root.children().empty(), "retired child was enumerated");
+        try {
+            child.start_transaction();
+            throw std::runtime_error("cached handle admitted a new writer after drain");
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::busy, "wrong cached writer refusal");
+        }
+        root.start_transaction();
+        root.set_store("drain", core::Key::none(), core::Value::boolean(true));
+        root.commit();
+    }
+    // Only the view still owns the target. Probe from here and another process.
+    s::Authority<f::DiskFolders::folder> authority(folder);
+    const auto target = c::UnitId::from_uuid(marked->value());
+    try {
+        authority.access(c::DatabaseId::from_uuid(database), target, f::LockHold::alone);
+        throw std::runtime_error("snapshot lost access with wrapper");
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == s::Refusal::busy, "unexpected access refusal");
+    }
+    await_release();
+    require(!pinned->empty(), "pinned child lost metadata");
+    pinned.reset();
+    auto exclusive = authority.access(c::DatabaseId::from_uuid(database), target, f::LockHold::alone);
+    exclusive.proof().check_exclusive();
+    require(root.try_get_store("drain") == core::Value::boolean(true),
+            "drain invalidated independent Main session");
+}
+
+void probe_mapping(const std::filesystem::path &at, bool busy) {
+    f::DiskFolders folders;
+    auto folder = folders.open(f::FolderPath::from_native(at / ".gyldan"));
+    s::Authority<f::DiskFolders::folder> authority(folder);
+    try {
+        c::Catalog<c::CatalogTraits<f::DiskFolders::folder>> catalog(folder, s::discovery_kind_readers());
+        const auto inventory = catalog.scan();
+        require(inventory.databases().size() == 1, "expected one database");
+        const auto files = inventory.databases().front().files();
+        const auto child = std::ranges::find_if(files, [](const auto &file) {
+            return file.header.role == c::FileRole::unit_journal;
+        });
+        require(child != files.end(), "expected a child journal");
+        auto held = authority.access(child->header.database, child->header.unit, f::LockHold::alone);
+        require(!busy, "another process acquired exclusive during drain");
+    } catch (const s::DatabaseRefused &error) {
+        require(busy && error.reason() == s::Refusal::busy, "target failed to drain");
+    }
+}
+
 void hold(const std::filesystem::path &at) {
     auto opened = s::open(at);
     auto root = opened.storage->get_handle("main");
@@ -323,7 +407,11 @@ int main(int argc, char **argv) {
         if (overlay) {
             action.remove_prefix(prefix.size());
         }
-        if (action == "seed") {
+        if (action == "hold-mapping") {
+            hold_final_mapping(at);
+        } else if (action == "probe-mapping" || action == "verify-mapping") {
+            probe_mapping(at, action == "probe-mapping");
+        } else if (action == "seed") {
             seed(at);
         } else if (action == "hold") {
             hold(at);

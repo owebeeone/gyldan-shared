@@ -11,6 +11,7 @@
 #include <gyldan/shared/authority.h>
 #include <gyldan/shared/journal_adapter.h>
 #include <gyldan/shared/session.h>
+#include <gyldan/shared/structural_index.h>
 
 namespace gyldan::shared {
 
@@ -30,6 +31,7 @@ template <class Folder, class Proof, class Process> struct JournalBinding {
     std::shared_ptr<Proof> proof;
     std::shared_ptr<const Process> process;
     std::shared_ptr<WriterJournal<typename Folder::file>> writer_journal{};
+    std::function<void(core::Uuid, const core::Record &)> check_structure{};
 };
 
 // Diagnostics must be nonthrowing. Keeping this sink separate from the native
@@ -143,16 +145,24 @@ class JournalRouter {
         }
 
         void add(const core::Record &record) {
-            try {
-                native_.add(record);
-            } catch (const engine::JournalError &error) {
-                remember(error);
-                throw;
+            add_batch(std::span<const core::Record>(&record, 1));
+        }
+
+        void check_batch(std::span<const core::Record> records) {
+            if (!binding_->check_structure) {
+                return;
+            }
+            for (const auto &record : records) {
+                const auto kind = record.wire().kind;
+                if (kind == core::RecordKind::Child || kind == core::RecordKind::Merge) {
+                    binding_->check_structure(transaction_, record);
+                }
             }
         }
 
         void add_batch(std::span<const core::Record> records) {
             try {
+                check_batch(records);
                 native_.add_batch(records);
             } catch (const engine::JournalError &error) {
                 remember(error);
@@ -314,7 +324,9 @@ class JournalRouter {
         }();
         auto adapter = Adapter::open(std::move(file), *binding->proof, *binding->process,
                                      Reopen{binding}, nominated_unit, state_->options,
-                                     state_->failure);
+                                     state_->failure, binding->check_structure
+                                         ? std::optional(detail::structural_test_header().records)
+                                         : std::nullopt);
         auto native = adapter.begin(nominated_unit, transaction);
         return Attempt(state_, std::move(binding), std::move(adapter), std::move(native),
                        nominated_unit, transaction, std::move(recovery));

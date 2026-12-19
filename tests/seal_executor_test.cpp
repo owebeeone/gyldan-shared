@@ -36,6 +36,8 @@ struct Job {
     std::atomic<bool> replaced{false};
     std::atomic<bool> ready{true};
     std::atomic<bool> fail_once{false};
+    std::atomic<bool> pause{false};
+    std::atomic<bool> failing{false};
     std::atomic<unsigned> visits{0};
     std::atomic<unsigned> completed{0};
 };
@@ -57,7 +59,10 @@ struct Space {
 
     m::SealResult seal_next() {
         ++job->visits;
-        if (job->fail_once.exchange(false)) {
+        while (job->pause.load()) {
+            std::this_thread::yield();
+        }
+        if (job->failing || job->fail_once.exchange(false)) {
             throw f::IoError(f::IoFault::sync_file, std::make_error_code(std::errc::io_error),
                              f::IoSubject::system(f::SystemResource::address_space));
         }
@@ -129,6 +134,44 @@ void exclusion_replacement_and_faults_are_background_only() {
     require(exact, "background retry replaced the original Files failure");
 }
 
+void drain_releases_only_finished_target_work() {
+    Fixture fixture;
+    Executor executor(fixture.folder, fixture_database_id, fixture.process);
+    Space running, queued, unrelated;
+    running.job->pause = true;
+    running.job->failing = true;
+    auto active = executor.admit(first_unit, running);
+    auto waiting = executor.admit(first_unit, queued);
+    auto other = executor.admit(second_unit, unrelated);
+    active->finished();
+    active.reset();
+    try {
+        eventually([&] { return running.job->visits.load() != 0; }, "worker never started");
+        executor.drain(first_unit);
+        require(running.job.use_count() > 1, "dropped running space");
+        require(queued.job.use_count() > 1, "dropped unresolved space");
+    } catch (...) {
+        running.job->pause = false;
+        throw;
+    }
+    running.job->pause = false;
+    waiting->finished();
+    waiting.reset();
+    other->finished();
+    eventually([&] {
+        return running.job.use_count() == 1 && queued.job.use_count() == 1 &&
+               unrelated.job->completed == 1;
+    }, "target drain blocked another unit or retained a permanent failure");
+    require(running.job->visits == 1 && queued.job->visits == 0, "retired work dispatched");
+    try {
+        executor.admit(first_unit, queued);
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == s::Refusal::busy, "wrong drain diagnostic");
+        return;
+    }
+    throw std::runtime_error("executor admitted new target work");
+}
+
 void every_idle_handoff_makes_progress_without_another_publication() {
     Fixture fixture;
     Executor executor(fixture.folder, fixture_database_id, fixture.process);
@@ -151,6 +194,7 @@ void every_idle_handoff_makes_progress_without_another_publication() {
 
 int main() {
     try {
+        drain_releases_only_finished_target_work();
         tickets_gate_independent_publications();
         exclusion_replacement_and_faults_are_background_only();
         every_idle_handoff_makes_progress_without_another_publication();

@@ -81,6 +81,20 @@ try:
         run("fork", at)
     else:
         print("POSIX fork case is not available; Windows process cases completed")
+    for abrupt in (False, True):
+        case = at / f"mapping-{abrupt}"
+        (case / ".gyldan").mkdir(parents=True)
+        holder = spawn("hold-mapping", case)
+        ready(holder)
+        run("probe-mapping", case)
+        if abrupt:
+            kill(holder)
+            holder.communicate(timeout=10)
+            assert holder.returncode != 0
+        else:
+            finish(holder, "release\n")
+        holder = None
+        run("verify-mapping", case)
     case = at / "migration-reservation"
     (case / ".gyldan").mkdir(parents=True)
     run("seed", case)

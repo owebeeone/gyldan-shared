@@ -20,6 +20,7 @@
 #include <gyldan/shared/publication_work.h>
 #include <gyldan/shared/recovery.h>
 #include <gyldan/shared/unit_files.h>
+#include <gyldan/shared/structural_publication.h>
 
 namespace gyldan::shared {
 
@@ -75,10 +76,19 @@ class NativeFactory {
         std::function<typename Native::View(core::Uuid, const Native *)> migration_assessment{};
         bool retain_root_writer = false;
         bool retain_overlay_writer = false;
+        // Only providers with a lifecycle authority may opt into leased
+        // admission. The callback reads current Main under the admission gate.
+        std::function<void(core::Uuid)> check_access{};
+        bool structural_fixture = false;
     };
 
   private:
     friend class NativeOpen<MappedTraits, Process, Observer, WorkingBinding>;
+
+    struct Registered {
+        std::shared_ptr<Proof> writer;
+        detail::StructuralIntent intent;
+    };
 
     struct Entry {
         Native native;
@@ -87,6 +97,7 @@ class NativeFactory {
         std::optional<engine::UnitDefinition> prepared;
         std::optional<Lease> creation_lease;
         std::weak_ptr<Proof> borrowed_writer;
+        std::weak_ptr<Registered> registered;
         std::mutex mutex;
 
         Entry(Native storage, catalog::KnownFile input, Opened disposition,
@@ -101,6 +112,23 @@ class NativeFactory {
         AuthorityType authority;
         std::mutex mutex;
         std::map<core::Uuid, std::shared_ptr<Entry>> units;
+        std::set<core::Uuid> draining;
+
+        void require_active(core::Uuid unit) const {
+            if (draining.contains(unit)) {
+                throw DatabaseRefused(Refusal::busy, catalog::UnitId::from_uuid(unit));
+            }
+        }
+
+        std::shared_ptr<Lease> acquire_access(catalog::UnitId unit) {
+            if (!context.check_access) {
+                return {};
+            }
+            auto gate = authority.admission(context.database, unit);
+            context.check_access(unit.uuid());
+            return std::make_shared<Lease>(authority.access(context.database, unit));
+        }
+
         std::function<std::shared_ptr<Entry>(core::Uuid)> migration_callback_admission;
 
         // A rotating workload must not pin writable mappings for every past bucket.
@@ -156,6 +184,7 @@ class NativeFactory {
 
     std::shared_ptr<Entry> find(core::Uuid unit) const {
         std::lock_guard held(state_->mutex);
+        state_->require_active(unit);
         const auto found = state_->units.find(unit);
         return found == state_->units.end() ? nullptr : found->second;
     }
@@ -199,6 +228,10 @@ class NativeFactory {
             admitted.access != mapped::Access::reader) {
             throw core::StateError(core::StateFault::read_only);
         }
+        auto access = state_->acquire_access(admitted.spec.naming.handle.unit);
+        if (access && (verified_reader || state_->context.private_spaces)) {
+            throw DatabaseRefused(Refusal::unsupported_format, admitted.spec.naming.handle.unit);
+        }
         validate(admitted);
         const auto unit = admitted.spec.naming.handle.unit.uuid();
         const auto checked_existing = [&](std::shared_ptr<Entry> existing,
@@ -228,13 +261,14 @@ class NativeFactory {
                           : Native(supplied.folder, admitted.spec, *supplied.process, supplied.boot,
                                    supplied.uuids, admitted.access,
                                    supplied.private_spaces ? supplied.private_spaces(admitted.spec)
-                                                           : std::nullopt);
+                                                           : std::nullopt, std::move(access));
         if (captured) {
             captured->emplace(admission_view(native));
         }
         auto entry = std::make_shared<Entry>(std::move(native), std::move(admitted.journal),
                                              admitted.opened);
         std::unique_lock held(state_->mutex);
+        state_->require_active(unit);
         auto [where, inserted] = state_->units.emplace(unit, entry);
         if (!inserted) {
             auto existing = where->second;
@@ -490,6 +524,10 @@ class NativeFactory {
                 throw core::StateError(core::StateFault::read_only);
             }
             owner_->context.session->check_write();
+            if (owner_->context.check_access) {
+                std::lock_guard guard(owner_->mutex);
+                owner_->require_active(entry_->native.spec().naming.handle.unit.uuid());
+            }
             try {
                 bool overlay = false;
                 auto native = [&]() -> std::unique_ptr<typename Native::Writer> {
@@ -546,6 +584,75 @@ class NativeFactory {
 
     explicit NativeFactory(Context context)
         : state_(std::make_shared<State>(checked(std::move(context)))) {}
+
+    bool structural_enabled() const {
+        return state_->context.structural_fixture;
+    }
+
+    using Protocol = detail::StructuralJournal<Folder, Process>;
+
+    Protocol structural_journal() const {
+        const auto &context = state_->context;
+        if (!structural_enabled() || !context.check_access || !context.root_unit) {
+            throw DatabaseRefused(Refusal::unsupported_format);
+        }
+        std::map<core::Uuid, catalog::KnownFile> journals;
+        {
+            std::lock_guard held(state_->mutex);
+            for (const auto &[id, entry] : state_->units) {
+                journals.emplace(id, entry->journal);
+            }
+        }
+        return Protocol(context.folder, context.database, context.root_unit->uuid(),
+                        std::move(journals), *context.process);
+    }
+
+    std::function<void(core::Uuid, const core::Record &)>
+    reserve_structure(core::Uuid publisher, const detail::StructuralSet &dependencies) const {
+        check_write();
+        auto protocol = structural_journal();
+        auto reservation = std::make_shared<typename Protocol::Reservation>(
+            protocol.reserve(dependencies));
+        return [factory = *this, publisher, protocol = std::move(protocol),
+                reservation = std::move(reservation), ticket = std::shared_ptr<Registered>{}]
+               (core::Uuid attempt, const core::Record &record) mutable {
+            if (!reservation) {
+                throw AuthorityRefused(AuthorityFault::released);
+            }
+            auto entry = factory.ensure(publisher);
+            auto binding = factory.journal_binding(publisher);
+            ticket = std::make_shared<Registered>(Registered{
+                binding.proof, detail::StructuralIntent::from(publisher, attempt, record)});
+            protocol.register_locked(*reservation, ticket->intent, *ticket->writer,
+                                     factory.state_->context.check_access);
+            {
+                std::lock_guard held(entry->mutex);
+                entry->registered = ticket;
+            }
+            reservation.reset();
+        };
+    }
+
+    // After a durable fence, release only this registry's ownership.
+    // Existing operations and pinned views keep their mapped contexts.
+    void drain(core::Uuid unit) const {
+        static_cast<void>(state_->context.session->phase());
+        std::shared_ptr<Entry> entry;
+        {
+            std::lock_guard held(state_->mutex);
+            if (!state_->context.check_access ||
+                state_->context.root_unit == catalog::UnitId::from_uuid(unit)) {
+                throw DatabaseRefused(Refusal::unsupported_format, catalog::UnitId::from_uuid(unit));
+            }
+            state_->draining.insert(unit);
+            if (auto node = state_->units.extract(unit)) {
+                entry = std::move(node.mapped());
+            }
+        }
+        if (entry) {
+            entry->native.discard_retained_writer();
+        }
+    }
 
     bool read_only() const {
         return state_->context.session->access() == Access::read_only;
@@ -782,6 +889,10 @@ class NativeFactory {
             throw core::ValueError(core::ValueFault::invalid_tree_layout);
         }
         try {
+            auto access = state_->acquire_access(naming.handle.unit);
+            if (access && context.private_spaces) {
+                throw DatabaseRefused(Refusal::unsupported_format, naming.handle.unit);
+            }
             auto lease = state_->authority.unit(context.database, naming.handle.unit);
             UnitFiles<Space, Folder, typename MappedTraits::boot, typename MappedTraits::uuids,
                       Observer>
@@ -789,7 +900,10 @@ class NativeFactory {
             // Fresh empty creation is a ready interrupted-creation candidate.
             // Engine metadata/bootstrap and parent adoption control visibility.
             // Replacement candidates are admitted by the rebuilding controller.
-            auto made = files.create(naming, lease.proof(), options, mapped::Availability::ready);
+            const auto format = context.structural_fixture ? detail::structural_test_header()
+                                                           : application_journal_header();
+            auto made = files.create(naming, lease.proof(), options, mapped::Availability::ready,
+                                     format);
             catalog::Catalog<catalog::CatalogTraits<Folder>> catalog(context.folder,
                                                                      discovery_kind_readers());
             const auto inventory = catalog.scan();
@@ -803,9 +917,10 @@ class NativeFactory {
                 context.private_spaces ? context.private_spaces(made.spec) : std::nullopt;
             auto entry = std::make_shared<Entry>(
                 Native(context.folder, made.spec, *context.process, context.boot, context.uuids,
-                       mapped::Access::reader, std::move(private_spaces)),
+                       mapped::Access::reader, std::move(private_spaces), std::move(access)),
                 *journal, Opened::as_found, definition, std::optional<Lease>(std::move(lease)));
             std::lock_guard held(state_->mutex);
+            state_->require_active(definition.id);
             auto [where, inserted] = state_->units.emplace(definition.id, entry);
             if (!inserted) {
                 throw core::WriterBusy(definition.id);
@@ -896,8 +1011,21 @@ class NativeFactory {
             proof = entry->native.active_proof();
         }
         auto retained = entry->native.active_journal(proof);
-        return {state_->context.folder, entry->journal.name, std::move(proof),
-                state_->context.process, std::move(retained)};
+        Binding binding{state_->context.folder, entry->journal.name, proof,
+                        state_->context.process, std::move(retained)};
+        if (structural_enabled()) {
+            binding.check_structure = [entry, proof, unit](core::Uuid attempt,
+                                                           const core::Record &record) {
+                proof->check_exclusive();
+                std::lock_guard held(entry->mutex);
+                const auto registered = entry->registered.lock();
+                if (!registered || registered->writer != proof ||
+                    registered->intent != detail::StructuralIntent::from(unit, attempt, record)) {
+                    throw AuthorityRefused(AuthorityFault::wrong_purpose);
+                }
+            };
+        }
+        return binding;
     }
 
     std::vector<UnitOpened> opened() const {

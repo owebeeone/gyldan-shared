@@ -81,7 +81,8 @@ class UnitFiles {
     template <class Proof>
     PreparedUnit<Space> create(catalog::NamingContext naming, const Proof &proof,
                                const Options &options = {},
-                               mapped::Availability availability = mapped::Availability::ready) {
+                               mapped::Availability availability = mapped::Availability::ready,
+                               journal::JournalHeader header = application_journal_header()) {
         const auto capacity = segment_size(options);
         const auto layout = tree_layout(options);
         if (boot_.current().is_none()) {
@@ -106,7 +107,7 @@ class UnitFiles {
             catalog::Coordinates::none(),
             owner.parents,
             {}};
-        auto journal = journal::create_journal(catalog, naming, common, application_journal_header());
+        auto journal = journal::create_journal(catalog, naming, common, header);
         if (journal.outcome != files::Creation::created) {
             throw DatabaseRefused(Refusal::role_conflict, owner.unit);
         }

@@ -15,7 +15,8 @@
 
 namespace gyldan::shared {
 
-enum class AuthorityPurpose { unit_writer, seal_job, maintenance, database_open, database_format };
+enum class AuthorityPurpose { unit_writer, seal_job, maintenance, database_open, database_format,
+                              unit_access, admission_gate, structural };
 enum class AuthorityFault { released, wrong_purpose };
 
 class AuthorityRefused : public std::logic_error {
@@ -293,6 +294,27 @@ class Authority {
             use = AuthorityPurpose::maintenance;
         }
         return acquire(database, unit, use, catalog::lock_file_of(database, unit, purpose));
+    }
+
+    // Byte zero remains the original writer lock. All three regions survive
+    // removal of the unit's journal and working files.
+    Lease access(catalog::DatabaseId database, catalog::UnitId unit,
+                 files::LockHold hold = files::LockHold::shared) const {
+        return acquire(database, unit, AuthorityPurpose::unit_access,
+                       catalog::lock_file_of(database, unit),
+                       {.hold = hold, .offset = base::ByteOffset::at(1),
+                        .access = hold == files::LockHold::shared ? files::FileAccess::read_only
+                                                                 : files::FileAccess::read_write});
+    }
+
+    Lease admission(catalog::DatabaseId database, catalog::UnitId unit) const {
+        return acquire(database, unit, AuthorityPurpose::admission_gate,
+                       catalog::lock_file_of(database, unit), {.offset = base::ByteOffset::at(2)});
+    }
+
+    Lease structural(catalog::DatabaseId database) const {
+        return acquire(database, {}, AuthorityPurpose::structural,
+                       catalog::open_lock_file_of(database), {.offset = base::ByteOffset::at(2)});
     }
 
     Lease open(catalog::DatabaseId database, files::LockHold hold = files::LockHold::shared) const {

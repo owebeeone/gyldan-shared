@@ -373,7 +373,8 @@ class JournalAdapter {
     static JournalAdapter open(file source, const typename NativeTraits::lock &held,
                                const typename NativeTraits::process &process,
                                typename NativeTraits::reopener reopen, uuid_type owning_unit,
-                               journal::WriterOptions options = {}, FailureSink sink = {}) {
+                               journal::WriterOptions options = {}, FailureSink sink = {},
+                               std::optional<journal::RecordEncoding> encoding = {}) {
         const auto physical = source.physical();
         auto retained = reopen;
         auto writer =
@@ -381,7 +382,7 @@ class JournalAdapter {
         constexpr auto supported = core::NumericCodec::to_external(core::record_encoding_version);
         static_assert(supported <= std::numeric_limits<std::uint32_t>::max());
         if (writer.header().records !=
-            journal::RecordEncoding::of(static_cast<std::uint32_t>(supported))) {
+            encoding.value_or(journal::RecordEncoding::of(static_cast<std::uint32_t>(supported)))) {
             throw DatabaseRefused(Refusal::unsupported_format,
                                   catalog::UnitId::from_uuid(owning_unit));
         }

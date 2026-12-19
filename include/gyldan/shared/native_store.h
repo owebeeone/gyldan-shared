@@ -199,6 +199,7 @@ class NativeUnitStorage {
         typename MappedTraits::uuids uuids;
         std::atomic<mapped::Access> access;
         AuthorityType authority;
+        std::shared_ptr<Lease> access_lease;
         std::optional<PrivateSpaces> private_spaces;
         Space reader_space;
         std::shared_ptr<BorrowedProof> reader_proof;
@@ -219,14 +220,27 @@ class NativeUnitStorage {
 
         Context(Folder owner, mapped::UnitSpec selected, Process probe,
                 typename MappedTraits::boot boot_source, typename MappedTraits::uuids uuid_source,
-                mapped::Access use, std::optional<PrivateSpaces> overrides)
+                mapped::Access use, std::optional<PrivateSpaces> overrides,
+                std::shared_ptr<Lease> access_owner)
             : folder(std::move(owner)), spec(std::move(selected)), process(std::move(probe)),
               born(process.current()), boot(std::move(boot_source)), uuids(std::move(uuid_source)),
-              access(use), authority(folder, process), private_spaces(std::move(overrides)),
+              access(use), authority(folder, process), access_lease(std::move(access_owner)),
+              private_spaces(std::move(overrides)),
               reader_space(private_spaces ? private_spaces->latest()
-                                          : Space::open(folder, spec, use, boot, uuids)),
+                                          : open_space(use)),
               reader_proof(std::make_shared<BorrowedProof>()),
               reader(std::make_shared<Reader>(reader_space, reader_proof, spec.tree_layout)) {}
+
+        Space open_space(mapped::Access use) {
+            if constexpr (requires { Space::open(folder, spec, use, boot, uuids, access_lease); }) {
+                return Space::open(folder, spec, use, boot, uuids, access_lease);
+            } else {
+                if (access_lease) {
+                    throw DatabaseRefused(Refusal::unsupported_format, spec.naming.handle.unit);
+                }
+                return Space::open(folder, spec, use, boot, uuids);
+            }
+        }
 
         std::shared_ptr<Reader> capture_reader() {
             {
@@ -236,7 +250,7 @@ class NativeUnitStorage {
                 }
             }
             auto fresh = std::make_shared<Reader>(
-                Space::open(folder, spec, access.load(std::memory_order_acquire), boot, uuids),
+                open_space(access.load(std::memory_order_acquire)),
                 reader_proof, spec.tree_layout);
             std::lock_guard held(reader_mutex);
             if (!reader) {
@@ -411,8 +425,7 @@ class NativeUnitStorage {
                 } else {
                     space_.emplace(context_->private_spaces
                                        ? context_->private_spaces->begin()
-                                       : Space::open(context_->folder, context_->spec, use,
-                                                     context_->boot, context_->uuids));
+                                       : context_->open_space(use));
                 }
                 const auto checkpoint = context_->private_spaces
                                             ? context_->private_spaces->checkpoint(*space_)
@@ -912,10 +925,11 @@ class NativeUnitStorage {
                       typename MappedTraits::boot boot = {},
                       typename MappedTraits::uuids uuids = {},
                       mapped::Access access = mapped::Access::reader,
-                      std::optional<PrivateSpaces> overrides = {})
+                      std::optional<PrivateSpaces> overrides = {},
+                      std::shared_ptr<Lease> access_owner = {})
         : context_(std::make_shared<Context>(std::move(folder), std::move(selected),
                                              std::move(process), std::move(boot), std::move(uuids),
-                                             access, std::move(overrides))) {}
+                                             access, std::move(overrides), std::move(access_owner))) {}
 
   private:
     template <bool Checked> View capture_latest() const {

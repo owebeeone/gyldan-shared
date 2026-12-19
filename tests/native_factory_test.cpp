@@ -73,6 +73,46 @@ auto router(Factory factory) {
                             s::SessionJournalSink{factory.control()});
 }
 
+void structural_registration_precedes_native_publication() {
+    Fixture fixture;
+    auto context = fixture.context();
+    context.root_unit = c::UnitId::from_uuid(fixture_root);
+    context.structural_fixture = true;
+    context.check_access = [](core::Uuid) {};
+    Factory factory(std::move(context));
+    e::BasicDatabase<Factory> database(fixture_database, factory);
+    auto session = database.open(b::CountingUuidSource{}, router(factory));
+    auto root = session->get_handle("main");
+    root.start_transaction();
+    const auto kind = root.create_instance(core::builtins::concept_id, "NestedThing");
+    root.commit();
+    auto settle = [&](core::Uuid owner) {
+        auto control = factory.structural_journal();
+        const auto pending = control.load().pending();
+        require(pending.size() == 1 && pending.front().publisher == owner,
+                "Engine did not register the actual publisher");
+        require(control.resolve(pending.front()) == s::detail::IntentState::committed,
+                "could not resolve the exact Engine attempt");
+        control.load().require_adoptable(pending.front());
+    };
+    fixture_phase = "Main structural birth";
+    auto child = root.create_handle(core::HandleMode::overlay);
+    settle(root.uuid());
+    fixture_phase = "nested structural birth";
+    auto nested = child.create_handle(core::HandleMode::overlay);
+    settle(child.uuid());
+    nested.start_transaction();
+    const auto item = nested.create_instance(kind, "");
+    nested.commit();
+    require(factory.structural_journal().load().pending().empty(),
+            "ordinary transaction created structural work");
+    fixture_phase = "nested structural merge";
+    nested.merge_all_to_parent();
+    settle(child.uuid());
+    require(child.concept_of(item) == kind,
+            "resolved merge lost its effect");
+}
+
 void engine_fresh_bootstrap_transactions_child_and_read_only_reopen() {
     Fixture fixture;
     auto context = fixture.context();
@@ -365,6 +405,8 @@ void inherited_recovery_borrowing_does_not_clear_parent_authority() {
 
 int main() {
     try {
+        fixture_phase = "structural fixture";
+        structural_registration_precedes_native_publication();
         engine_fresh_bootstrap_transactions_child_and_read_only_reopen();
         prepared_unadopted_candidate_is_not_openable();
         catch_up_borrows_one_lease_and_retirement_preserves_read_pins();

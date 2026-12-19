@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 #include <vector>
 #include <gyldan/shared/authority.h>
@@ -76,6 +77,7 @@ class SealExecutor {
         std::condition_variable wake;
         std::list<std::shared_ptr<Task>> tasks;
         std::map<UnitId, std::shared_ptr<Diagnostics>> diagnostics;
+        std::set<UnitId> draining;
         bool stop = false;
 
         State(Folder folder, DatabaseId owner, std::shared_ptr<const Process> source)
@@ -166,9 +168,13 @@ class SealExecutor {
                             continue;
                         }
                         auto task = *item;
-                        held.unlock();
-                        const auto done = run(*task);
-                        held.lock();
+                        bool done = draining.contains(task->unit);
+                        if (!done) {
+                            held.unlock();
+                            done = run(*task);
+                            held.lock();
+                            done = done || draining.contains(task->unit);
+                        }
                         if (stop) {
                             return;
                         }
@@ -232,10 +238,26 @@ class SealExecutor {
         }
     }
 
+    // Called after fencing new writer admission. Only the worker erases
+    // tasks. Unfinished publication tickets still own their space until
+    // their journal outcome is settled and finished() signals completion.
+    void drain(UnitId unit) {
+        auto state = runner_->state;
+        state->check_process();
+        {
+            std::lock_guard held(state->mutex);
+            state->draining.insert(unit);
+        }
+        state->wake.notify_one();
+    }
+
     std::shared_ptr<PublicationWork> admit(UnitId unit, Space space) {
         auto state = runner_->state;
         state->check_process();
         std::lock_guard held(state->mutex);
+        if (state->draining.contains(unit)) {
+            throw DatabaseRefused(Refusal::busy, unit);
+        }
         auto found = state->diagnostics.find(unit);
         if (found == state->diagnostics.end()) {
             auto diagnostics = std::make_shared<Diagnostics>();

@@ -14,6 +14,7 @@
 #include <gyldan/engine/replay.h>
 #include <gyldan/journal/reader.h>
 #include <gyldan/shared/journal_adapter.h>
+#include <gyldan/shared/structural_index.h>
 
 namespace gyldan::shared {
 struct NativeReplayTraits : engine::CoreJournalTraits {
@@ -186,6 +187,8 @@ template <files::File File> class NativeReplayStream {
     Reader reader_;
     UnitId owner_;
     JournalPublication initial_;
+    std::shared_ptr<const detail::StructuralIndex> structural_;
+    bool main_ = false;
     core::DecodeLimits limits_;
 
     NativeReplayStream(Reader reader, UnitId owner, JournalPublication initial,
@@ -197,19 +200,25 @@ template <files::File File> class NativeReplayStream {
     static NativeReplayStream open(File file, UnitId owner,
                                    std::optional<JournalPublication> start = {},
                                    const core::DecodeLimits &limits = {},
-                                   journal::PendingLimits pending_limits = {}) {
+                                   journal::PendingLimits pending_limits = {},
+                                   std::shared_ptr<const detail::StructuralIndex> structural = {},
+                                   bool main = false) {
         auto reader = start ? Reader::open_from(std::move(file), start->before, pending_limits)
                             : Reader::open(std::move(file), pending_limits);
         constexpr auto encoding = core::NumericCodec::to_external(core::record_encoding_version);
         static_assert(encoding <= std::numeric_limits<std::uint32_t>::max());
-        if (reader.header().records !=
-            journal::RecordEncoding::of(static_cast<std::uint32_t>(encoding))) {
+        const auto expected = structural ? detail::structural_test_header().records
+                                         : journal::RecordEncoding::of(static_cast<std::uint32_t>(encoding));
+        if (reader.header().records != expected) {
             throw DatabaseRefused(Refusal::unsupported_format, owner);
         }
         auto initial =
             start ? *start : JournalPublication{reader.beginning_position(), std::nullopt};
         reader.verify_position(initial.before, initial.previous);
-        return NativeReplayStream(std::move(reader), owner, std::move(initial), limits);
+        NativeReplayStream result(std::move(reader), owner, std::move(initial), limits);
+        result.structural_ = std::move(structural);
+        result.main_ = main;
+        return result;
     }
 
     const JournalPublication &beginning() const noexcept {
@@ -227,7 +236,22 @@ template <files::File File> class NativeReplayStream {
   private:
     template <class Visit> auto visitor(Visit &visit, JournalPublication &before) {
         return [&](const journal::CommittedTransaction &transaction) {
+            // Control transactions advance the physical mark only. Their
+            // evidence has already been loaded from protected Main.
+            if (structural_ && main_ && transaction.records.empty()) {
+                structural_->require_control(transaction.commit_body);
+                before = JournalPublication{transaction.end, transaction.id};
+                return;
+            }
             auto change = decode_change(transaction, owner_, before, limits_);
+            if (structural_) {
+                const auto &first = change.records.front();
+                const auto kind = first.wire().kind;
+                if (kind == core::RecordKind::Child || kind == core::RecordKind::Merge) {
+                    structural_->require_adoptable(detail::StructuralIntent::from(
+                        owner_.uuid(), transaction.id.uuid(), first));
+                }
+            }
             std::invoke(visit, std::move(change), transaction.end);
             before = JournalPublication{transaction.end, transaction.id};
         };
