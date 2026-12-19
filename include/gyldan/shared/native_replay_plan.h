@@ -484,48 +484,38 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         }
     }
 
-    struct NextFound {
-        Plan plan;
-        journal::JournalPosition end;
-    };
-
     struct PrefixComplete {};
 
-    void load_next(Entry &entry) {
+    // Journal exposes a push visitor. Continue the same scan while this unit
+    // wins the causal selection. Keep only the first blocked plan for later.
+    // The duplicate check is local to this scan, including its skipped prefix.
+    template <class Consume> void load_run(Entry &entry, Consume &&consume) {
         entry.next.reset();
         entry.next_end.reset();
-        if (entry.consumed >= entry.prefix_count) {
+        if (entry.consumed == entry.prefix_count) {
             return;
         }
+        std::set<core::Uuid> attempts;
         std::size_t index = 0;
         try {
             const auto ended = scan(
                 entry, [&](const NativeChangeRecords &change, const journal::JournalPosition &end) {
-                    if (index++ == entry.consumed) {
-                        throw NextFound{engine::validate_change(change), end};
+                    if (!attempts.insert(change.transaction).second) {
+                        throw DatabaseRefused(Refusal::journal_invalid, entry.file.header.unit);
+                    }
+                    if (index++ < entry.consumed) {
+                        return;
+                    }
+                    entry.next = engine::validate_change(change);
+                    entry.next_end = end;
+                    if (!consume() || entry.consumed == entry.prefix_count) {
+                        throw PrefixComplete{};
                     }
                 });
             require_readable(ended);
-        } catch (NextFound &found) {
-            entry.next = std::move(found.plan);
-            entry.next_end = std::move(found.end);
-        }
-        if (entry.next && entry.consumed != 0) {
-            const auto identity = entry.next->recorded_change().transaction;
-            index = 0;
-            try {
-                const auto ended =
-                    scan(entry, [&](const NativeChangeRecords &change, const auto &) {
-                        if (index++ == entry.consumed) {
-                            throw PrefixComplete{};
-                        }
-                        if (change.transaction == identity) {
-                            throw DatabaseRefused(Refusal::journal_invalid, entry.file.header.unit);
-                        }
-                    });
-                require_readable(ended);
-            } catch (const PrefixComplete &) {
-            }
+            throw RecoveryRefused(RecoveryFault::missing_dependencies);
+        } catch (const PrefixComplete &) {
+            // Do not read beyond a historical dependency's required boundary.
         }
     }
 
@@ -760,7 +750,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         for (auto &[unit, entry] : entries_) {
             static_cast<void>(unit);
             entry->consumed = 0;
-            load_next(*entry);
+            load_run(*entry, [] { return false; });
         }
         std::map<core::Uuid, Progress> progress;
         for (const auto &[unit, seed] : seeds_) {
@@ -768,27 +758,24 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 progress.emplace(unit.uuid(), Progress{seed.base.layers().front().change});
             }
         }
-        for (;;) {
+        const auto select = [&]() -> Entry * {
             admit_checkpoint_children(progress);
-            Entry *selected = nullptr;
             bool remaining = false;
             for (auto &[unit, entry] : entries_) {
                 static_cast<void>(unit);
-                if (!entry->next) {
-                    continue;
-                }
-                remaining = true;
-                if (eligible(entry->next->header(), progress)) {
-                    selected = entry.get();
-                    break;
+                if (entry->next) {
+                    remaining = true;
+                    if (eligible(entry->next->header(), progress)) {
+                        return entry.get();
+                    }
                 }
             }
-            if (!remaining) {
-                return;
-            }
-            if (!selected) {
+            if (remaining) {
                 throw RecoveryRefused(RecoveryFault::missing_dependencies);
             }
+            return nullptr;
+        };
+        const auto deliver = [&](Entry *selected) {
             const auto &header = selected->next->header();
             std::invoke(visit, header, selected->next->recorded_change(), *selected->next_end);
             if (header.kind == engine::ReplayKind::root ||
@@ -804,7 +791,20 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 }
             }
             ++selected->consumed;
-            load_next(*selected);
+            selected->next.reset();
+            selected->next_end.reset();
+        };
+        while (auto *selected = select()) {
+            deliver(selected);
+            load_run(*selected, [&] {
+                // An earlier unit may have become eligible after the last
+                // delivery. Never batch across a change in deterministic order.
+                if (select() != selected) {
+                    return false;
+                }
+                deliver(selected);
+                return true;
+            });
         }
     }
 

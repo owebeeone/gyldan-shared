@@ -61,6 +61,7 @@ struct NativeReadFence {
     b::ByteOffset first;
     b::ByteOffset last;
     unsigned blocked_reads = 0;
+    unsigned reads = 0;
 };
 
 class FencedFile : public f::MemoryFile {
@@ -71,6 +72,7 @@ class FencedFile : public f::MemoryFile {
         : f::MemoryFile(std::move(file)), fence_(std::move(fence)) {}
 
     b::Bytes read(b::ByteOffset at, b::ByteCount count) const {
+        ++fence_->reads;
         if (at < fence_->last && at + count > fence_->first) {
             ++fence_->blocked_reads;
             throw std::runtime_error("native replay read an earlier record frame");
@@ -441,6 +443,54 @@ void preflight_is_read_only_and_reports_native_end() {
     }
     file.heal();
     require(io, "preflight turned I/O into available/absent history");
+}
+
+void uninterrupted_replay_reads_grow_linearly() {
+    const auto measure = [](unsigned count) {
+        World world;
+        world.root();
+        auto revision = zero;
+        for (unsigned i = 0; i < count; ++i) {
+            world.set(fixture_root, revision);
+            revision = revision.next();
+        }
+        auto fence = std::make_shared<NativeReadFence>(
+            NativeReadFence{b::ByteOffset::zero(), b::ByteOffset::zero()});
+        auto lookup = [&](c::UnitId unit) {
+            auto input = world.lookup(unit);
+            return s::NativeReplayInput<FencedFile>{std::move(input.journal),
+                                                    FencedFile(std::move(input.file), fence)};
+        };
+        s::NativeReplayPlan plan(fixture_root, lookup, Dependencies{});
+        plan.validate();
+        unsigned delivered = 0;
+        plan.for_each([&](const auto &, const auto &) { ++delivered; });
+        require(delivered == count + 1, "stream skipped replay transactions");
+        return fence->reads;
+    };
+    const auto small = measure(16);
+    const auto large = measure(64);
+    require(small > 0 && large < 5 * small, "replay repeatedly scanned earlier transactions");
+}
+
+void earlier_ready_journal_preempts_a_streaming_child() {
+    World world;
+    const auto root = world.root();
+    const auto first = world.set(fixture_root, zero);
+    const auto birth = world.child(fixture_child, fixture_root, one);
+    world.add(fixture_child, fixture_root);
+    const auto a = world.set(fixture_child, zero, {{fixture_root.uuid(), one}});
+    const auto b = world.set(fixture_child, one, {{fixture_root.uuid(), one}});
+    const auto c = world.set(fixture_child, one.next(), {{fixture_root.uuid(), one}});
+    const auto merge = world.merge(fixture_child, one.next(), one);
+    const std::array requested{fixture_child};
+    s::NativeReplayPlan plan(fixture_root, std::span<const c::UnitId>(requested), world.source(),
+                             Dependencies{});
+    plan.validate();
+    std::vector<b::Uuid> seen;
+    plan.for_each([&](const auto &change, const auto &) { seen.push_back(change.transaction); });
+    require(seen == std::vector{root, first, birth, a, b, merge, c},
+            "streaming changed the deterministic replay order");
 }
 
 void repeated_attempt_identity_refuses_without_history_index() {
@@ -1020,6 +1070,10 @@ int main() {
         needed_missing_child_or_unadopted_unit_refuses_without_mutation();
         replay_plan_case = "preflight_is_read_only_and_reports_native_end";
         preflight_is_read_only_and_reports_native_end();
+        replay_plan_case = "uninterrupted replay";
+        uninterrupted_replay_reads_grow_linearly();
+        replay_plan_case = "interleaved replay";
+        earlier_ready_journal_preempts_a_streaming_child();
         replay_plan_case = "repeated_attempt_identity_refuses_without_history_index";
         repeated_attempt_identity_refuses_without_history_index();
         replay_plan_case = "historical_dependency_ignores_later_logical_records_and_closure";

@@ -560,6 +560,11 @@ void retirement_fences_and_drains() {
     auto child = std::optional(root.create_handle(core::HandleMode::overlay));
     const auto id = child->uuid();
     auto reader = s::open(place.path, s::Access::read_only);
+    const auto links = reader.storage->handle_relationships();
+    require(links.size() == 2 && links.front().id == root.uuid() && links.front().parents.empty() &&
+                links.back().id == id && links.back().parents == std::vector{root.uuid()},
+            "missing parent relationship");
+    require(reader.storage->opened().size() == 1, "listing admitted a leaf");
     auto cached = std::optional(reader.storage->get_handle("main").child_by_id(id));
     auto cursor = std::optional(cached->instances_of(core::builtins::concept_id));
     auto snapshot = std::optional(cached->snapshot());
@@ -577,6 +582,7 @@ void retirement_fences_and_drains() {
     child->set_store("value", core::Key::none(), core::Value::string("admitted"));
     fixture_phase = "mark with outstanding writer";
     auto result = opened.storage->retire_handle(id);
+    require(reader.storage->handle_relationships().size() == 1, "retired leaf still listed");
     require(!result.drained && reader.storage->retirement_markers().at(id) == result.operation,
             "marker lost or released a live lease");
     fixture_phase = "fence cached and fixed references";

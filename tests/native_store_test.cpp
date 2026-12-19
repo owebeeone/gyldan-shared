@@ -625,6 +625,40 @@ void admission_failure_and_throwing_hook_do_not_publish() {
     require(expired, "router proof remained valid after commit released its lease");
 }
 
+void private_rebuild_reuses_only_successful_writers_under_one_proof() {
+    Fixture fixture;
+    const auto spec = specification();
+    Native storage(fixture.folder, spec, {}, {}, {}, m::Access::rebuilding);
+    Native::AuthorityType authority(fixture.folder);
+    auto lease = authority.unit(spec.naming.handle.database, spec.naming.handle.unit);
+    auto proof = lease.proof_handle();
+    auto first = storage.begin_borrowing(proof);
+    first->put(bytes("replay"), bytes("one"));
+    const auto original = first->space();
+    const auto historical = first->commit();
+    auto second = storage.begin_borrowing(proof);
+    require(second->space().context_handle() == original.context_handle(),
+            "private replay remapped an unchanged working set");
+    second->put(bytes("replay"), bytes("abandoned"));
+    second->abort();
+    auto retry = storage.begin_borrowing(proof);
+    const auto replacement = retry->space();
+    require(replacement.context_handle() != original.context_handle(),
+            "private replay reused an aborted candidate");
+    require(text(*retry->get(bytes("replay"))) == "one", "replay exposed an aborted write");
+    retry->put(bytes("replay"), bytes("two"));
+    static_cast<void>(retry->commit());
+    lease.release();
+    auto next = authority.unit(spec.naming.handle.database, spec.naming.handle.unit);
+    auto fresh = storage.begin_borrowing(next.proof_handle());
+    require(fresh->space().context_handle() != replacement.context_handle(),
+            "rebuild mapping crossed an authority boundary");
+    require(text(*historical.get(bytes("replay"))) == "one" &&
+                text(*fresh->get(bytes("replay"))) == "two",
+            "private writer reuse changed snapshot visibility");
+    fresh->abort();
+}
+
 void caller_authority_spans_multiple_replay_publications() {
     Fixture fixture;
     Native storage(fixture.folder, specification());
@@ -890,6 +924,7 @@ int main() {
         replay_identity_mismatch_closes_the_writer();
         intern_cache_grows_with_distinct_keys_and_retires_on_abort();
         admission_failure_and_throwing_hook_do_not_publish();
+        private_rebuild_reuses_only_successful_writers_under_one_proof();
         caller_authority_spans_multiple_replay_publications();
         native_head_keeps_journal_anchor_across_capacity_retries();
         intern_batch_survives_segment_rollover_and_detects_replay_mismatch();

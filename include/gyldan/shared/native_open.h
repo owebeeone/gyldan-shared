@@ -295,7 +295,12 @@ class NativeOpen {
             }
             std::lock_guard held(seal_mutex);
             if (replay_unit == unit) {
-                seal_work.emplace_back(unit, std::move(space));
+                // seal_next drains the entire mapped context. Retain a new
+                // one on a segment retry, but only once per consecutive run.
+                if (seal_work.empty() ||
+                    seal_work.back().second.context_handle() != space.context_handle()) {
+                    seal_work.emplace_back(unit, std::move(space));
+                }
             }
         }
 
@@ -1449,7 +1454,7 @@ class NativeOpen {
                 unit,
                 CandidateSet{admission, space, std::move(predecessor), {}, std::move(orphans)});
             static_cast<void>(factory->admit(admission));
-            borrowings.push_back(factory->borrow_writing(unit.uuid(), proof->second));
+            borrowings.push_back(factory->borrow_writing(unit.uuid(), proof->second, true));
             return admission;
         }
 
@@ -2093,6 +2098,13 @@ class NativeOpen {
                     context.observer.reached(Point::applying_change,
                                              UnitId::from_uuid(change.handle));
                     engine::apply_change(receiver, engine::validate_change(change));
+                    // A capacity retry can replace the whole mapping. Once this
+                    // publication succeeds, seal earlier work under the same
+                    // exclusion before retaining another generation of mappings.
+                    if (seal_work.size() > 1) {
+                        drain_seals();
+                        seal_work.clear();
+                    }
                 });
                 return receiver.finish();
             }();

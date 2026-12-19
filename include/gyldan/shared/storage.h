@@ -50,6 +50,13 @@ struct Retirement {
     bool drained;
 };
 
+// A navigation hint, never a lease on a unit. The first parent owns the
+// registration. Other parents are dependencies, not alternate open paths.
+struct HandleRelationship {
+    Uuid id;
+    std::vector<Uuid> parents;
+};
+
 class Storage {
   public:
     struct Services {
@@ -66,6 +73,7 @@ class Storage {
         std::function<Retirement(Uuid)> retire{};
         std::function<std::map<Uuid, Uuid>()> markers{};
         std::shared_ptr<void> reconciliation{};
+        std::function<std::vector<HandleRelationship>()> relationships{};
     };
 
   private:
@@ -200,6 +208,14 @@ class Storage {
             throw DatabaseRefused(Refusal::unsupported_format);
         }
         return services_->markers();
+    }
+
+    std::vector<HandleRelationship> handle_relationships() const {
+        check_access();
+        if (!services_->relationships) {
+            throw StateError(core::StateFault::no_provider);
+        }
+        return services_->relationships();
     }
 
     std::vector<UnitOpened> opened() const {

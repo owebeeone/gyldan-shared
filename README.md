@@ -33,6 +33,14 @@ and open disposition. `storage->opened()` reports units admitted so far.
 services. Root bootstrap is ordinary journalled change 1; the first changing
 caller commit is 2.
 
+For a hierarchy view, call `storage->handle_relationships()`. Main is first
+and has no parents. Each other row gives a UUID and its ordered parent UUIDs.
+The first parent owns the registration. Catalog headers identify potential
+parents, whose committed registries supply the links. Listing skips retiring
+children and does not open leaf handles or fetch their versions. The result
+is a navigation hint. It holds no leases on the listed children and can
+change between discovery and opening a handle.
+
 ## Experimental child retirement
 
 **Use only on disposable alpha catalogs.** Retirement is irreversible.

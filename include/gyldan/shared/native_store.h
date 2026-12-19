@@ -217,6 +217,10 @@ class NativeUnitStorage {
         std::mutex active_mutex;
         std::weak_ptr<WriterPresence> active_writer;
         std::optional<RetainedWriter> retained_writer;
+        // A fresh private rebuild holds the same writer proof across
+        // publications. Never reuse a candidate after an abort or proof change.
+        std::weak_ptr<Proof> rebuild_proof;
+        std::optional<Space> rebuild_space;
 
         Context(Folder owner, mapped::UnitSpec selected, Process probe,
                 typename MappedTraits::boot boot_source, typename MappedTraits::uuids uuid_source,
@@ -467,6 +471,13 @@ class NativeUnitStorage {
         }
 
         void retain_after_publication() noexcept {
+            if (!lease_ && !context_->private_spaces &&
+                context_->access.load(std::memory_order_acquire) == mapped::Access::rebuilding) {
+                std::lock_guard held(context_->active_mutex);
+                context_->rebuild_space.emplace(*space_);
+                context_->rebuild_proof = presence_->proof;
+                return;
+            }
             if constexpr (can_retain_writer) {
                 const auto &journal = presence_->journal;
                 if (!journal || !journal->committed || !journal->file) {
@@ -999,6 +1010,11 @@ class NativeUnitStorage {
     // The controller calls this only at its final no-throw activation boundary.
     // Existing captured views retain their original provider context and roots.
     void make_current() noexcept {
+        {
+            std::lock_guard held(context_->active_mutex);
+            context_->rebuild_space.reset();
+            context_->rebuild_proof.reset();
+        }
         if (context_->private_spaces) {
             context_->private_spaces.reset();
         }
@@ -1118,15 +1134,23 @@ class NativeUnitStorage {
                                              : std::make_shared<RetainedJournal>();
             }
         }
+        auto space = retained ? std::optional(std::move(retained->space)) : std::nullopt;
         {
             std::lock_guard held(context_->active_mutex);
             if (!context_->active_writer.expired()) {
                 throw store::InvalidTransaction(store::TransactionFault::writer_active);
             }
+            if (context_->rebuild_space) {
+                if (!lease && context_->rebuild_proof.lock() == presence->proof) {
+                    space.emplace(std::move(*context_->rebuild_space));
+                }
+                context_->rebuild_space.reset();
+                context_->rebuild_proof.reset();
+            }
             context_->active_writer = presence;
         }
-        return std::unique_ptr<Writer>(new Writer(context_, std::move(presence), std::move(lease),
-            retained ? std::optional(std::move(retained->space)) : std::nullopt));
+        return std::unique_ptr<Writer>(
+            new Writer(context_, std::move(presence), std::move(lease), std::move(space)));
     }
 };
 

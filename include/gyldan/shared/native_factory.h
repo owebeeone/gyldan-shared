@@ -121,6 +121,7 @@ class NativeFactory {
         std::optional<engine::UnitDefinition> prepared;
         std::optional<Lease> creation_lease;
         std::weak_ptr<Proof> borrowed_writer;
+        bool private_rebuild = false;
         std::weak_ptr<Registered> registered;
         std::mutex mutex;
 
@@ -551,9 +552,27 @@ class NativeFactory {
             }
             owner_->context.session->check_write();
             if (owner_->context.check_access) {
-                owner_->context.check_access(entry_->native.spec().naming.handle.unit.uuid());
-                std::lock_guard guard(owner_->mutex);
-                owner_->require_active(entry_->native.spec().naming.handle.unit.uuid());
+                // A full rebuild already checked lifecycle under exclusive
+                // open and unit locks. Other borrows still need a fresh check.
+                std::shared_ptr<Proof> rebuild;
+                if (!admitted) {
+                    std::lock_guard held(entry_->mutex);
+                    if (entry_->private_rebuild) {
+                        rebuild = entry_->borrowed_writer.lock();
+                    }
+                }
+                const auto unit = entry_->native.spec().naming.handle.unit.uuid();
+                if (!rebuild) {
+                    owner_->context.check_access(unit);
+                }
+                {
+                    std::lock_guard guard(owner_->mutex);
+                    owner_->require_active(unit);
+                }
+                if (rebuild) {
+                    auto native = entry_->native.begin_borrowing(std::move(rebuild));
+                    return std::make_unique<Writer>(owner_, entry_, std::move(native));
+                }
             }
             try {
                 bool overlay = false;
@@ -851,6 +870,7 @@ class NativeFactory {
                 if (entry_ && proof_ && proof_->status() != files::LockStatus::inherited) {
                     std::lock_guard held(entry_->mutex);
                     entry_->borrowed_writer.reset();
+                    entry_->private_rebuild = false;
                 }
             } catch (...) { /* Failed identity checks grant no cleanup authority. */
             }
@@ -858,6 +878,12 @@ class NativeFactory {
     };
 
     Borrowing borrow_writing(core::Uuid unit, std::shared_ptr<Proof> proof) const {
+        return borrow_writing(unit, std::move(proof), false);
+    }
+
+  private:
+    Borrowing borrow_writing(core::Uuid unit, std::shared_ptr<Proof> proof,
+                             bool private_rebuild) const {
         state_->context.session->check_write();
         if (!proof) {
             throw AuthorityRefused(AuthorityFault::released);
@@ -874,9 +900,11 @@ class NativeFactory {
             throw core::StateError(core::StateFault::transaction_open);
         }
         entry->borrowed_writer = proof;
+        entry->private_rebuild = private_rebuild;
         return Borrowing(entry, std::move(proof));
     }
 
+  public:
     core::Uuid root_uuid() const {
         static_cast<void>(state_->context.session->phase());
         std::lock_guard held(state_->mutex);

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <thread>
+#include <set>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -121,6 +122,49 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
     using OpenAuthority = database_detail::OpenAuthority<typename AuthorityType::Lease>;
 
   private:
+    // Catalog headers identify possible publishers. Only the committed registry
+    // of a reachable parent can add a child. Never admit leaves, walk historic
+    // publications or turn a stray journal into a visible handle.
+    static std::vector<HandleRelationship> relationships(const Factory &factory,
+                                                         const Folder &folder,
+                                                         DatabaseId database) {
+        using Metadata = engine::UnitMetadata<typename Factory::Native>;
+        const auto root = factory.root_uuid();
+        const auto inventory = Discovery(folder).select(DatabaseSelector::by_id(database),
+                                                         factory.control()->access());
+        std::set<Uuid> publishers{root};
+        for (const auto &file : inventory.database().files()) {
+            if (!file.header.parents.empty()) {
+                publishers.insert(file.header.parents.front().uuid());
+            }
+        }
+
+        const auto retired = factory.structural_journal().inspect().retiring();
+        std::vector<HandleRelationship> result{{root, {}}};
+        std::set<Uuid> seen{root};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const auto id = result[i].id;
+            if (!publishers.contains(id)) {
+                continue;
+            }
+            auto view = factory.open(id).latest_checked();
+            for (const auto child : Metadata::children_metadata(view).children) {
+                if (retired.contains(child)) {
+                    continue;
+                }
+                auto definition = Metadata::child_definition(view, child);
+                if (!definition || definition->owner() != id || !seen.insert(child).second) {
+                    throw DatabaseRefused(Refusal::lineage_mismatch, UnitId::from_uuid(child));
+                }
+                auto &row = result.emplace_back(HandleRelationship{child, {}});
+                for (const auto &link : definition->links) {
+                    row.parents.push_back(link.parent);
+                }
+            }
+        }
+        return result;
+    }
+
     static Storage::Services services(Factory factory, Folder folder, DatabaseId database,
                                       std::shared_ptr<void> authority,
                                       std::shared_ptr<const Process> process,
@@ -216,12 +260,16 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                 return Retirement{operation, false};
             }
         };
+        auto list = [factory, folder, database] {
+            return relationships(factory, folder, database);
+        };
         auto supported =
             services(factory, std::move(folder), database, std::move(authority), std::move(process),
                      std::move(sealing), std::move(logging), std::move(read_index), options);
         supported.retire = std::move(retire);
         supported.markers = markers;
         supported.reconciliation = std::move(worker);
+        supported.relationships = std::move(list);
         supported.audit = [engine = std::move(engine)](const std::vector<Uuid> &scope) {
             return engine.audit_structural_bindings(scope);
         };

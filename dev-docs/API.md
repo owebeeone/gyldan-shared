@@ -479,12 +479,18 @@ transaction or being repaired by this plan; damaged required data or missing
 dependencies refuse validation.
 
 `for_each` repeats the same deterministic causal merge, preserving every
-journal's order and captured EOF. No whole-journal document vector or global
-transaction-UUID index is built. The current public reader has no pull cursor,
-so advancing an owning Core plan rescans its captured prefix; this is a
-quadratic initial-replay baseline. It must not replace the healthy bounded
-checkpoint shortcut. A future Journal-owned cursor can improve this without
-changing the model or source proof policy.
+journal's order and captured EOF. The scheduler reads a run of eligible
+transactions in one scan. It checks
+the ordered set of candidate journals after each delivery, so a dependency
+becoming available can preempt the current source immediately. The current
+scan tracks transaction IDs for that journal only, including the skipped
+prefix, and releases the set when the run ends. No whole-journal document
+vector or global transaction index is built.
+
+An uninterrupted run takes linear journal reads. Resuming a preempted
+journal still scans its earlier prefix because the captured reader exposes
+a visitor. Frequent alternation can therefore still cost quadratic reads.
+Healthy checkpoint recovery continues to use its bounded shortcut.
 
 `replace_unit(operations, watch)` in `replacement.h` sequences validated,
 durable source input; sticky old-state unavailability; private rebuilding;
@@ -600,6 +606,20 @@ private full replay and lazy selected-child recovery. It preflights captured
 source dependencies before journal preparation or candidate creation and
 retains one writer proof across replay publications. Prepared replacement
 activation follows Mapped's durable predecessor and candidate evidence.
+
+Full private replay reuses the writer mapping only after a successful
+publication and only under the same exclusive unit proof. The private
+controller has already admitted the unit under exclusive open authority.
+It checks the proof and session on every transaction without rescanning
+Main for retirement on each write. Ordinary opens and catch-up retain
+their lifecycle checks. Aborts discard the candidate, and activation
+releases the private writer cache. Historical views keep a separate reader.
+
+Seal work refers to a mapped context, which owns all its pending jobs.
+Consecutive publications on one mapping share a queue entry. When a
+capacity retry replaces a mapping, the controller drains the queue after
+that publication succeeds, while holding seal exclusion. It drains any
+remaining jobs before making the replacement durable.
 
 The ordinary-heap test binding exercises Engine storage, seals and private
 replacement without OS mappings. Required sealed-prefix restart and exact
