@@ -95,6 +95,21 @@ try:
             finish(holder, "release\n")
         holder = None
         run("verify-mapping", case)
+    for race in ("close", "held"):
+        case = at / ("retire-" + race)
+        (case / ".gyldan").mkdir(parents=True)
+        run("seed", case)
+        holder = spawn("retire-" + race, case)
+        ready(holder)
+        if race == "close":
+            run("retire-busy", case)
+        else:
+            finish(spawn("retire-crash", case), expected=91)
+            run("retire-waiting", case)
+        finish(holder, "release\n")
+        holder = None
+        if race == "held":
+            run("retire-drained", case)
     case = at / "migration-reservation"
     (case / ".gyldan").mkdir(parents=True)
     run("seed", case)

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <utility>
@@ -99,6 +100,23 @@ class StructuralIndex {
         return retiring_;
     }
 
+    std::optional<StructuralIntent> birth(StructuralId unit) const {
+        std::optional<StructuralIntent> result;
+        for (const auto &[id, entry] : entries_) {
+            if (entry.state != IntentState::committed) {
+                continue;
+            }
+            const auto header = core::Record::decode(entry.intent.header);
+            if (header.wire().child && core::RecordFields::uuid(header.wire().child->handle) == unit) {
+                if (result) {
+                    throw base::Damaged(base::Damage::inconsistent);
+                }
+                result = entry.intent;
+            }
+        }
+        return result;
+    }
+
     void apply(base::ByteView bytes) {
         if (bytes.empty()) {
             throw base::Damaged(base::Damage::missing);
@@ -112,13 +130,7 @@ class StructuralIndex {
                 std::ranges::any_of(retiring_, [&](const auto &item) { return item.second == attempt; })) {
                 throw base::Damaged(base::Damage::inconsistent);
             }
-            const bool born = std::ranges::any_of(entries_, [&](const auto &item) {
-                const auto &entry = item.second;
-                const auto header = core::Record::decode(entry.intent.header);
-                return entry.state == IntentState::committed && header.wire().child &&
-                       core::RecordFields::uuid(header.wire().child->handle) == publisher;
-            });
-            if (!born) {
+            if (!birth(publisher) || attempt.is_nil()) {
                 throw base::Damaged(base::Damage::inconsistent);
             }
             retiring_.emplace(publisher, attempt);

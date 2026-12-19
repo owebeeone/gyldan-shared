@@ -35,3 +35,21 @@ for dimensions in product(("main", "sibling"), ("birth", "merge"),
                            "resolved", "publish")):
     with tempfile.TemporaryDirectory(prefix="gyldan-structural-") as location:
         case(Path(location), *dimensions)
+
+
+def retirement_case(location, action):
+    def retirement(step):
+        return subprocess.check_output(
+            [sys.argv[1], location, "main", "birth", step], text=True, timeout=30
+        ).strip()
+
+    retirement("seed")
+    identity = retirement(action)
+    retry = retirement("resume-retirement")
+    assert identity and retry and (identity == retry) == (action == "uncertain-retirement")
+    assert retirement("resume-retirement") == retry
+
+
+for failure in ("uncertain-retirement", "cleaned-retirement"):
+    with tempfile.TemporaryDirectory(prefix="gyldan-uncertain-") as location:
+        retirement_case(location, failure)

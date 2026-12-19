@@ -535,6 +535,104 @@ void public_native_mapping_io_failure_keeps_original_fault() {
     require(io && !FailedMapping::fail_next,
             "public native open reclassified provider I/O as a format/refusal outcome");
 }
+s::Options retirement_options() {
+    s::Options options;
+    options.enable_handle_retirement = true;
+    return options;
+}
+
+template <class Action> void expect_refusal(s::Refusal reason, Action action) {
+    try {
+        action();
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == reason, "wrong retirement refusal");
+        return;
+    }
+    throw std::runtime_error("missing retirement refusal");
+}
+
+void retirement_fences_and_drains() {
+    fixture_phase = "prepare retiring child and independent reader";
+    Place place;
+    auto opened = s::create(place.path, c::DatabaseStem::from_text("retirement"),
+                            retirement_options());
+    auto root = opened.storage->get_handle("main");
+    auto child = std::optional(root.create_handle(core::HandleMode::overlay));
+    const auto id = child->uuid();
+    auto reader = s::open(place.path, s::Access::read_only);
+    auto cached = std::optional(reader.storage->get_handle("main").child_by_id(id));
+    auto cursor = std::optional(cached->instances_of(core::builtins::concept_id));
+    auto snapshot = std::optional(cached->snapshot());
+    const auto version = cached->version();
+    expect_refusal(s::Refusal::lineage_mismatch, [&] { opened.storage->retire_handle(root.uuid()); });
+    try {
+        reader.storage->retire_handle(id);
+        throw std::runtime_error("read-only retirement succeeded");
+    } catch (const core::StateError &error) {
+        require(error.reason() == core::StateFault::read_only, "wrong read-only refusal");
+    }
+    auto rival = s::open(place.path);
+    expect_refusal(s::Refusal::unsupported_format, [&] { rival.storage->retire_handle(id); });
+    child->start_transaction();
+    child->set_store("value", core::Key::none(), core::Value::string("admitted"));
+    fixture_phase = "mark with outstanding writer";
+    auto result = opened.storage->retire_handle(id);
+    require(!result.drained && reader.storage->retirement_markers().at(id) == result.operation,
+            "marker lost or released a live lease");
+    fixture_phase = "fence cached and fixed references";
+    expect_refusal(s::Refusal::handle_deleted, [&] { static_cast<void>(cached->version()); });
+    expect_refusal(s::Refusal::handle_deleted, [&] { static_cast<void>(snapshot->version()); });
+    expect_refusal(s::Refusal::handle_deleted, [&] { static_cast<void>(cached->at(version)); });
+    expect_refusal(s::Refusal::handle_deleted, [&] { static_cast<void>(child->snapshot()); });
+    expect_refusal(s::Refusal::handle_deleted, [&] { static_cast<void>(root.child_by_id(id)); });
+    require(root.children().empty(), "marked child visible");
+    fixture_phase = "finish admitted writer and continue on Main";
+    child->commit();
+    expect_refusal(s::Refusal::handle_deleted, [&] { child->start_transaction(); });
+    expect_refusal(s::Refusal::busy, [&] { rival.storage->get_handle("main").close(); });
+    root.start_transaction();
+    root.set_store("ok", core::Key::none(), core::Value::boolean(true));
+    root.commit();
+    child.reset();
+    cached.reset();
+    fixture_phase = "retain snapshot until last release";
+    require(!opened.storage->retire_handle(id).drained, "snapshot lease disappeared");
+    snapshot.reset();
+    require(cursor->next().has_value(), "admitted inherited cursor could not finish");
+    require(!opened.storage->retire_handle(id).drained, "cursor lease disappeared");
+    cursor.reset();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    do {
+        auto retry = opened.storage->retire_handle(id);
+        require(retry.operation == result.operation, "second retirement operation");
+        if (retry.drained) {
+            require(reader.storage->opened().size() == 1, "idle reader kept the target");
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    } while (std::chrono::steady_clock::now() < deadline);
+    throw std::runtime_error("idle owners did not drain");
+}
+
+void retirement_after_close_and_dependencies() {
+    fixture_phase = "dormant descendant blocks retirement";
+    Place place;
+    auto opened = s::create(place.path, c::DatabaseStem::from_text("dependencies"));
+    auto root = opened.storage->get_handle("main");
+    auto branch = root.create_handle(core::HandleMode::overlay);
+    auto leaf = branch.create_handle(core::HandleMode::cow);
+    auto rival = s::open(place.path, s::Access::read_write, retirement_options());
+    expect_refusal(s::Refusal::busy, [&] { rival.storage->retire_handle(branch.uuid()); });
+    fixture_phase = "closed Main refuses before marking";
+    root.close();
+    try {
+        rival.storage->retire_handle(leaf.uuid());
+        throw std::runtime_error("closed Main accepted retirement");
+    } catch (const core::StateError &error) {
+        require(error.reason() == core::StateFault::closed_handle, "wrong close refusal");
+    }
+    require(rival.storage->retirement_markers().empty(), "refusal fenced a live child");
+}
 } // namespace
 
 int main() {
@@ -544,6 +642,8 @@ int main() {
     };
 
     const Case cases[]{
+        {"retirement admission and drain", retirement_fences_and_drains},
+        {"close and dependencies", retirement_after_close_and_dependencies},
         {"readonly model/history/outcomes",
          read_only_public_model_query_history_and_native_outcomes},
         {"readonly open needs the open-lock file",

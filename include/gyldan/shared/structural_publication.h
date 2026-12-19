@@ -54,12 +54,14 @@ class StructuralJournal {
     struct Scan {
         StructuralIndex index;
         StructuralSet publications;
+        bool closed = false;
     };
 
     Scan scan(StructuralId owner, StructuralIndex index, const Writer *protected_writer) {
         auto reader = journal::JournalReader<File>::open(open_file(owner, files::FileAccess::read_only));
         JournalPublication before{reader.beginning_position(), std::nullopt};
         StructuralSet publications;
+        bool closed = false;
         const auto ended = reader.for_each_committed([&](const journal::CommittedTransaction &tx) {
             if (tx.records.empty()) {
                 if (owner != main_) {
@@ -70,6 +72,10 @@ class StructuralJournal {
                 const auto change = decode_change(tx, UnitId::from_uuid(owner), before);
                 const auto &record = change.records.front();
                 const auto kind = record.wire().kind;
+                if (closed) {
+                    throw base::Damaged(base::Damage::inconsistent);
+                }
+                closed = kind == core::RecordKind::Close;
                 if (kind == core::RecordKind::Child || kind == core::RecordKind::Merge) {
                     const auto intent = StructuralIntent::from(owner, tx.id.uuid(), record);
                     if (index.state(intent) == IntentState::aborted ||
@@ -89,7 +95,7 @@ class StructuralJournal {
                                    before.previous != protected_writer->last_commit()))) {
             throw DatabaseRefused(Refusal::journal_invalid, UnitId::from_uuid(owner));
         }
-        return {std::move(index), std::move(publications)};
+        return {std::move(index), std::move(publications), closed};
     }
 
     Scan stabilize(StructuralId owner, const Proof &proof, StructuralIndex index = {}) {
@@ -198,6 +204,80 @@ class StructuralJournal {
             throw journal::JournalDamaged(end.found, end.good_end);
         }
         return index;
+    }
+
+    // Both close and retirement take structural authority before Main's
+    // writer. The closer retains this lease until publication or rollback.
+    Lease reserve_close() {
+        auto held = authority_.structural(database_);
+        if (!inspect().retiring().empty()) {
+            throw DatabaseRefused(Refusal::busy, UnitId::from_uuid(main_));
+        }
+        return held;
+    }
+
+    StructuralId retire(StructuralId target) {
+        const auto unit = UnitId::from_uuid(target);
+        if (target == main_) {
+            throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+        }
+        auto structural = authority_.structural(database_);
+        auto gate = authority_.admission(database_, unit);
+        auto lease = authority_.unit(database_, UnitId::from_uuid(main_));
+        auto main = stabilize(main_, lease.held_lock());
+        const auto &markers = main.index.retiring();
+        if (const auto found = markers.find(target); found != markers.end()) {
+            return found->second;
+        }
+        if (main.closed) {
+            throw core::StateError(core::StateFault::closed_handle);
+        }
+        if (!main.index.pending().empty() || main.index.blocks(target)) {
+            throw DatabaseRefused(Refusal::busy, unit);
+        }
+        const auto birth = main.index.birth(target);
+        if (!birth) {
+            throw core::KeyError(core::KeyFault::unknown_instance);
+        }
+        // Validate every publisher, including journals absent from the
+        // Engine cache. No new dependency can register during this scan.
+        auto selected = Discovery(folder_).select(DatabaseSelector::by_id(database_));
+        const auto root = selected.root_journal();
+        if (root.physical != inventory_.at(main_).physical ||
+            root.header != inventory_.at(main_).header) {
+            throw DatabaseRefused(Refusal::files_replaced, root.header.unit);
+        }
+        const auto journal = selected.journal_chain(unit).front().journal;
+        const auto header = core::Record::decode(birth->header);
+        std::vector<UnitId> parents;
+        for (const auto &link : header.wire().child->links) {
+            parents.push_back(UnitId::from_uuid(core::RecordFields::uuid(link.parent)));
+        }
+        if (journal.header.parents != parents) {
+            throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+        }
+        for (const auto &item : selected.database().files()) {
+            if (item.header.role != catalog::FileRole::unit_journal) {
+                continue;
+            }
+            const auto owner = item.header.unit;
+            if (selected.journals(owner).size() != 1) {
+                throw DatabaseRefused(Refusal::role_conflict, owner);
+            }
+            inventory_.insert_or_assign(owner.uuid(), item);
+            const auto other = scan(owner.uuid(), main.index, nullptr);
+            main.publications.insert(other.publications.begin(), other.publications.end());
+        }
+        main.index.verify_publications(main.publications);
+        const auto operation = files::SystemUuidSource{}.next();
+        auto current = writer(main_, lease.held_lock());
+        auto tx = current.begin(journal::TransactionId::from_uuid(files::SystemUuidSource{}.next()));
+        try {
+            tx.commit(StructuralIndex::retirement(target, operation));
+        } catch (...) {
+            std::throw_with_nested(RetirementUncertain(unit, operation));
+        }
+        return operation;
     }
 
     StructuralIndex load() {

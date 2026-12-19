@@ -32,11 +32,18 @@ void require(bool value, const char *message) {
 struct ObservedFile {
     Folder::file file;
     static inline bool crash = false;
+    static inline bool fail_after_append = false;
+    static inline bool prevent_cleanup = false;
     static inline std::optional<b::Uuid> fail;
 
     auto length() const { return file.length(); }
     auto read(b::ByteOffset at, b::ByteCount length) const { return file.read(at, length); }
-    void append(b::ByteView data) { file.append(data); }
+    void append(b::ByteView data) {
+        file.append(data);
+        if (fail_after_append) {
+            fail = main_id;
+        }
+    }
     void write_at(b::ByteOffset at, b::ByteView data) { file.write_at(at, data); }
     auto sync() {
         if (crash) {
@@ -47,7 +54,12 @@ struct ObservedFile {
         }
         return file.sync();
     }
-    void truncate(b::ByteCount count) { file.truncate(count); }
+    void truncate(b::ByteCount count) {
+        if (prevent_cleanup) {
+            throw std::runtime_error("injected cleanup failure");
+        }
+        file.truncate(count);
+    }
     auto allocate(b::ByteCount count) { return file.allocate(count); }
     void make_read_only() { file.make_read_only(); }
     auto physical() const { return file.physical(); }
@@ -247,6 +259,35 @@ int main(int argc, char **argv) {
             create(folder, main_id);
             create(folder, sibling);
             create(folder, target);
+        } else if (action == "uncertain-retirement" || action == "cleaned-retirement") {
+            auto protocol = open_protocol(folder);
+            const auto first = core::ChangeNumber::first();
+            const auto base = core::Version::compose({main_id, first});
+            const std::vector<core::Record> records{core::Records::child(
+                target, {{main_id, core::HandleMode::overlay, base}})};
+            protocol.publish(main_id, attempt, records, core::Commits::make({}, first, {}, {}),
+                             [](auto) {}, [] {}, [](auto) {});
+            ObservedFile::fail_after_append = true;
+            ObservedFile::prevent_cleanup = action == "uncertain-retirement";
+            try {
+                protocol.retire(target);
+                throw std::runtime_error("sync failure reported retirement success");
+            } catch (const s::RetirementUncertain &error) {
+                if (ObservedFile::prevent_cleanup) {
+                    require(protocol.inspect().retiring().at(target) == error.operation,
+                            "readable marker failed to fence the target");
+                } else {
+                    require(protocol.inspect().retiring().empty(),
+                            "cleaned attempt left a phantom marker");
+                }
+                std::cout << error.operation.text() << '\n';
+            }
+        } else if (action == "resume-retirement") {
+            auto protocol = open_protocol(folder);
+            const auto operation = protocol.retire(target);
+            require(protocol.load().retiring().at(target) == operation,
+                    "takeover lost the protected marker");
+            std::cout << operation.text() << '\n';
         } else {
             exercise(folder, action, std::string_view(argv[2]) == "main" ? main_id : sibling,
                      std::string_view(argv[3]) == "merge");

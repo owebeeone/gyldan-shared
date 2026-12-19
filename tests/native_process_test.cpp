@@ -289,12 +289,18 @@ struct CrashWatch {
     struct State {
         s::Point point = s::Point::state_built;
         bool armed = false;
+        bool pause = false;
     };
 
     std::shared_ptr<State> state = std::make_shared<State>();
 
     void reached(s::Point point, s::UnitId) const {
         if (state->armed && point == state->point) {
+            if (state->pause) {
+                state->armed = false;
+                await_release();
+                return;
+            }
             std::_Exit(91);
         }
     }
@@ -303,6 +309,55 @@ struct CrashWatch {
 struct CrashTraits : s::DiskTraits {
     using watch = CrashWatch;
 };
+
+void retirement_process(const std::filesystem::path &at, std::string_view action) {
+    native_process_stage = "retirement and close takeover";
+    s::Sources<CrashTraits> sources{};
+    const auto watch = sources.watch.state;
+    f::DiskFolders folders;
+    s::Options options;
+    options.enable_handle_retirement = true;
+    auto opened = s::Database<CrashTraits>::open(folders, s::FolderPath::from_native(at),
+                                                 s::Access::read_write, options, std::move(sources));
+    auto root = opened.storage->get_handle("main");
+    if (action == "retire-close") {
+        watch->point = s::Point::state_built;
+        watch->pause = true;
+        watch->armed = true;
+        root.close();
+    } else if (action == "retire-held") {
+        auto child = root.children().at(0);
+        const auto id = child.uuid();
+        await_release();
+        require(root.children().empty(), "cached child survived a lost notification");
+        try {
+            static_cast<void>(child.version());
+            throw std::runtime_error("retired handle admitted a read");
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::handle_deleted, "wrong cached refusal");
+        }
+        require(opened.storage->retirement_markers().contains(id), "missing durable marker");
+    } else if (action == "retire-crash" || action == "retire-busy") {
+        const auto id = root.children().at(0).uuid();
+        watch->point = s::Point::retirement_durable;
+        watch->armed = action == "retire-crash";
+        try {
+            opened.storage->retire_handle(id);
+            throw std::runtime_error("unexpected successful retirement");
+        } catch (const s::DatabaseRefused &error) {
+            require(action == "retire-busy" && error.reason() == s::Refusal::busy,
+                    "retirement did not contend with Main close");
+        }
+        require(opened.storage->retirement_markers().empty(), "busy retirement set a marker");
+    } else {
+        const auto markers = opened.storage->retirement_markers();
+        require(markers.size() == 1 && root.children().empty(), "reopen missed marker");
+        const auto [id, operation] = *markers.begin();
+        auto retry = opened.storage->retire_handle(id);
+        require(retry.operation == operation && retry.drained == (action == "retire-drained"),
+                "wrong operation or cross-process drain state");
+    }
+}
 
 void crash_commit(const std::filesystem::path &at, std::string_view boundary, bool overlay) {
     native_process_stage = "abrupt commit boundary";
@@ -418,7 +473,9 @@ int main(int argc, char **argv) {
         if (overlay) {
             action.remove_prefix(prefix.size());
         }
-        if (action == "hold-mapping") {
+        if (action.starts_with("retire-")) {
+            retirement_process(at, action);
+        } else if (action == "hold-mapping") {
             hold_final_mapping(at);
         } else if (action == "probe-mapping" || action == "verify-mapping") {
             probe_mapping(at, action == "probe-mapping");

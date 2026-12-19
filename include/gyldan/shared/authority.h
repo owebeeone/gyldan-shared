@@ -307,6 +307,14 @@ class Authority {
                                                                  : files::FileAccess::read_write});
     }
 
+    // A non-creating shared probe of byte zero, including on read-only opens.
+    // A local writer can own the native lease before Engine marks it open.
+    Lease idle_writer(catalog::DatabaseId database, catalog::UnitId unit) const {
+        return acquire(database, unit, AuthorityPurpose::unit_writer,
+                       catalog::lock_file_of(database, unit),
+                       {.hold = files::LockHold::shared, .access = files::FileAccess::read_only});
+    }
+
     Lease admission_reader(catalog::DatabaseId database, catalog::UnitId unit) const {
         return acquire(database, unit, AuthorityPurpose::admission_gate,
                        catalog::lock_file_of(database, unit),

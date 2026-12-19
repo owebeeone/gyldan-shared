@@ -1,6 +1,9 @@
 // File-backed Core assembly. Model operations are supplied unchanged by Engine.
 #pragma once
 #include <filesystem>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -42,6 +45,56 @@ template <class Lease> class OpenAuthority {
     void retire() noexcept {
         std::lock_guard guard(mutex_);
         lease_.reset();
+    }
+};
+// Polling is a fallback for missed or coalesced cross-process wakeups.
+// The services object joins this worker before releasing the native controller.
+template <class Process> class Reconciliation {
+    struct Worker {
+        std::mutex mutex;
+        std::condition_variable wake;
+        bool stop = false;
+        std::thread thread;
+
+        explicit Worker(std::function<void()> poll)
+            : thread([this, poll = std::move(poll)] {
+                  std::unique_lock lock(mutex);
+                  while (!wake.wait_for(lock, std::chrono::milliseconds(500), [&] { return stop; })) {
+                      lock.unlock();
+                      try {
+                          poll();
+                      } catch (...) {
+                          // Keep ownership on uncertainty and retry from Main.
+                      }
+                      lock.lock();
+                  }
+              }) {}
+    };
+    std::shared_ptr<const Process> process_;
+    files::ProcessIdentity born_;
+    std::unique_ptr<Worker> worker_;
+
+  public:
+    Reconciliation(std::shared_ptr<const Process> process, std::function<void()> poll)
+        : process_(std::move(process)), born_(process_->current()),
+          worker_(std::make_unique<Worker>(std::move(poll))) {}
+
+    ~Reconciliation() {
+        try {
+            if (process_->current() != born_) {
+                // The fork child has no thread to join or mutex to acquire.
+                static_cast<void>(worker_.release());
+                return;
+            }
+            {
+                std::lock_guard lock(worker_->mutex);
+                worker_->stop = true;
+            }
+            worker_->wake.notify_one();
+            worker_->thread.join();
+        } catch (...) {
+            static_cast<void>(worker_.release());
+        }
     }
 };
 } // namespace database_detail
@@ -124,9 +177,50 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto read_index = engine.read_index_owner();
         auto core = engine.open(std::move(uuids), std::move(router),
                                 factory.control()->guard(ViewUse::retained));
+        const auto markers = [factory] {
+            return factory.structural_journal().inspect().retiring();
+        };
+        auto drain = [factory, engine](Uuid id) mutable {
+            engine.drain_unit(id);
+        };
+        auto poll = [factory, markers, drain]() mutable {
+            const auto opened = factory.opened();
+            if (opened.size() <= 1) {
+                return;
+            }
+            const auto pending = markers();
+            for (const auto &entry : opened) {
+                if (pending.contains(entry.unit.uuid())) {
+                    try {
+                        drain(entry.unit.uuid());
+                    } catch (const core::WriterBusy &) {
+                        // The admitted writer owns its outcome until release.
+                    }
+                }
+            }
+        };
+        auto worker = std::make_shared<database_detail::Reconciliation<Process>>(process,
+                                                                                std::move(poll));
+        auto retire = [factory, drain, folder, process, database](Uuid id) mutable {
+            const auto operation = factory.retire_handle(id);
+            try {
+                drain(id);
+                AuthorityType locks(folder, *process);
+                const auto unit = UnitId::from_uuid(id);
+                auto access = locks.access(database, unit, files::LockHold::alone);
+                auto writer = locks.unit(database, unit);
+                return Retirement{operation, true};
+            } catch (...) {
+                // No post-commit failure may relabel a marker as refused.
+                return Retirement{operation, false};
+            }
+        };
         auto supported =
             services(factory, std::move(folder), database, std::move(authority), std::move(process),
                      std::move(sealing), std::move(logging), std::move(read_index), options);
+        supported.retire = std::move(retire);
+        supported.markers = markers;
+        supported.reconciliation = std::move(worker);
         supported.audit = [engine = std::move(engine)](const std::vector<Uuid> &scope) {
             return engine.audit_structural_bindings(scope);
         };

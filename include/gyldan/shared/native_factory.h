@@ -21,6 +21,7 @@
 #include <gyldan/shared/recovery.h>
 #include <gyldan/shared/unit_files.h>
 #include <gyldan/shared/structural_publication.h>
+#include <gyldan/shared/commit_notification.h>
 
 namespace gyldan::shared {
 
@@ -81,6 +82,7 @@ class NativeFactory {
         std::function<void(core::Uuid)> check_access{};
         bool structural_publication = false;
         bool settle_publication = false;
+        std::function<void(catalog::UnitId)> drain_seals{};
         std::function<bool(core::Uuid)> retired{};
     };
 
@@ -576,6 +578,10 @@ class NativeFactory {
                     }();
                     held.unlock();
                     const auto unit = entry_->native.spec().naming.handle.unit;
+                    if (owner_->context.check_access) {
+                        // Close the gap between the early check and writer ownership.
+                        owner_->context.check_access(unit.uuid());
+                    }
                     const bool retain =
                         overlay || (owner_->context.retain_root_writer &&
                                     entry_->native.spec().naming.handle.parents.empty());
@@ -618,6 +624,28 @@ class NativeFactory {
 
     bool retired(core::Uuid unit) const {
         return state_->context.retired && state_->context.retired(unit);
+    }
+
+    std::optional<Lease> reserve_close(core::Uuid unit) const {
+        if (structural_enabled() && unit == root_uuid()) {
+            return structural_journal().reserve_close();
+        }
+        return {};
+    }
+
+    core::Uuid retire_handle(core::Uuid unit) const {
+        check_write();
+        if (!state_->context.options.enable_handle_retirement) {
+            throw DatabaseRefused(Refusal::unsupported_format, catalog::UnitId::from_uuid(unit));
+        }
+        const auto operation = structural_journal().retire(unit);
+        try {
+            state_->context.observer.reached(Point::retirement_durable, catalog::UnitId::from_uuid(unit));
+        } catch (...) {
+            // Delivery of a hint cannot change a confirmed retirement.
+        }
+        detail::notify_commit(unit);
+        return operation;
     }
 
     bool structural_enabled() const {
@@ -675,6 +703,8 @@ class NativeFactory {
     // Existing operations and pinned views keep their mapped contexts.
     void drain(core::Uuid unit) const {
         static_cast<void>(state_->context.session->phase());
+        auto idle = state_->authority.idle_writer(state_->context.database,
+                                                  catalog::UnitId::from_uuid(unit));
         std::shared_ptr<Entry> entry;
         {
             std::lock_guard held(state_->mutex);
@@ -686,6 +716,9 @@ class NativeFactory {
             if (auto node = state_->units.extract(unit)) {
                 entry = std::move(node.mapped());
             }
+        }
+        if (state_->context.drain_seals) {
+            state_->context.drain_seals(catalog::UnitId::from_uuid(unit));
         }
         if (entry) {
             entry->native.discard_retained_writer();

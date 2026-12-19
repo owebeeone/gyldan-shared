@@ -315,6 +315,11 @@ class NativeOpen {
                                                .root_unit = context.root};
             supplied.structural_publication = true;
             supplied.settle_publication = true;
+            supplied.drain_seals = [weak](UnitId unit) {
+                if (auto owner = weak.lock(); owner && owner->executor) {
+                    owner->executor->drain(unit);
+                }
+            };
             const auto known = Discovery(context.folder)
                                    .select(DatabaseSelector::by_id(context.database),
                                            context.access, admitted_root_journal())

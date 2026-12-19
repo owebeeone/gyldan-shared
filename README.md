@@ -33,6 +33,32 @@ and open disposition. `storage->opened()` reports units admitted so far.
 services. Root bootstrap is ordinary journalled change 1; the first changing
 caller commit is 2.
 
+## Experimental child retirement
+
+**Use only on disposable alpha catalogs.** Retirement is irreversible.
+This build keeps every journal and segment. Once a marker exists, closing
+the Main handle and converting the catalog remain blocked, even after all
+owners release the child. Closing the database session still works.
+
+```cpp
+gyldan::shared::Options options;
+options.enable_handle_retirement = true;
+auto session = gyldan::shared::open("./data", gyldan::shared::Access::read_write, options);
+auto result = session.storage->retire_handle(child_uuid);
+```
+
+Use a known child UUID from this database. Release idle wrappers, snapshots
+and cursors when finished. An admitted transaction may finish. New work on a
+retired child fails with `handle_deleted` even in sessions without the option.
+Retry with the same child UUID to obtain the original operation UUID and
+update `result.drained`. A true value reports a successful exclusive lease
+probe at that instant. It gives no permission to remove files.
+
+If `RetirementUncertain` is raised, retain the operation ID and retry on the
+same writable catalog. A readable entry in `storage->retirement_markers()`
+already fences access but can still require durable confirmation. A rolled
+back attempt may be replaced by a new operation on retry.
+
 ## Build and consume
 
 Native database logging is explicitly enabled per opened storage:
