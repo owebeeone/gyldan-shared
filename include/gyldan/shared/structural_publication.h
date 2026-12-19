@@ -1,5 +1,6 @@
 #pragma once
 #include <gyldan/shared/structural_index.h>
+#include <gyldan/shared/unit_files.h>
 #include <gyldan/shared/native_replay.h>
 
 namespace gyldan::shared::detail {
@@ -27,15 +28,15 @@ class StructuralJournal {
     std::map<StructuralId, catalog::KnownFile> inventory_;
     AuthorityType authority_;
 
-    File open_file(StructuralId unit) {
+    File open_file(StructuralId unit, files::FileAccess access = files::FileAccess::read_write) {
         const auto &known = inventory_.at(unit);
-        auto file = folder_.open(known.name, {files::FileAccess::read_write});
+        auto file = folder_.open(known.name, {access});
         const auto [common, header] = journal::inspect_header(file);
         if (file.physical() != known.physical || common != known.header ||
             common.database != database_ || common.unit.uuid() != unit ||
             common.role != (unit == main_ ? catalog::FileRole::root_journal
                                           : catalog::FileRole::unit_journal) ||
-            header != structural_test_header()) {
+            header != application_journal_header()) {
             throw DatabaseRefused(Refusal::journal_mismatch, UnitId::from_uuid(unit));
         }
         return File{std::move(file)};
@@ -56,7 +57,7 @@ class StructuralJournal {
     };
 
     Scan scan(StructuralId owner, StructuralIndex index, const Writer *protected_writer) {
-        auto reader = journal::JournalReader<File>::open(open_file(owner));
+        auto reader = journal::JournalReader<File>::open(open_file(owner, files::FileAccess::read_only));
         JournalPublication before{reader.beginning_position(), std::nullopt};
         StructuralSet publications;
         const auto ended = reader.for_each_committed([&](const journal::CommittedTransaction &tx) {
@@ -170,6 +171,11 @@ class StructuralJournal {
         }
         const auto &proof = root ? root->held_lock() : publisher;
         auto main = stabilize(main_, proof);
+        if (std::ranges::any_of(intent.dependencies, [&](auto id) {
+                return main.index.retiring().contains(id);
+            })) {
+            throw DatabaseRefused(Refusal::handle_deleted, UnitId::from_uuid(intent.publisher));
+        }
         if (main.index.used(intent.attempt)) {
             throw base::Damaged(base::Damage::inconsistent);
         }
@@ -177,6 +183,21 @@ class StructuralJournal {
             stabilize(intent.publisher, publisher, main.index);
         }
         control(proof, intent, IntentState::pending);
+    }
+
+    StructuralIndex inspect() {
+        // A published read need not decode a later, unpublished model tail.
+        auto reader = journal::JournalReader<File>::open(open_file(main_, files::FileAccess::read_only));
+        StructuralIndex index;
+        const auto end = reader.for_each_committed([&](const journal::CommittedTransaction &tx) {
+            if (tx.records.empty()) {
+                index.apply(tx.commit_body);
+            }
+        }, journal::OutcomeRetention::discard);
+        if (end.end == journal::JournalEnd::damaged) {
+            throw journal::JournalDamaged(end.found, end.good_end);
+        }
+        return index;
     }
 
     StructuralIndex load() {

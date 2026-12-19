@@ -16,6 +16,8 @@ struct State {
     b::ByteOffset first = b::ByteOffset::zero();
     b::ByteOffset last = b::ByteOffset::zero();
     std::atomic<unsigned> blocked{0};
+    std::atomic<unsigned> lifecycle_reads{0};
+    std::atomic<bool> lifecycle{false};
 };
 
 class File : public f::DiskFile {
@@ -28,6 +30,10 @@ class File : public f::DiskFile {
     b::Bytes read(b::ByteOffset at, b::ByteCount count) const {
         if (fence_ && fence_->journal && f::DiskFile::physical() == *fence_->journal &&
             at < fence_->last && at + count > fence_->first) {
+            if (fence_->lifecycle.load()) {
+                fence_->lifecycle_reads.fetch_add(1);
+                return f::DiskFile::read(at, count);
+            }
             fence_->blocked.fetch_add(1, std::memory_order_relaxed);
             throw std::runtime_error("Shared recovery read an earlier native record frame");
         }

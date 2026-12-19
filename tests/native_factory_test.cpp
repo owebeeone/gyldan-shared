@@ -77,7 +77,7 @@ void structural_registration_precedes_native_publication() {
     Fixture fixture;
     auto context = fixture.context();
     context.root_unit = c::UnitId::from_uuid(fixture_root);
-    context.structural_fixture = true;
+    context.structural_publication = true;
     context.check_access = [](core::Uuid) {};
     Factory factory(std::move(context));
     e::BasicDatabase<Factory> database(fixture_database, factory);

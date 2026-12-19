@@ -11,7 +11,6 @@
 #include <gyldan/shared/authority.h>
 #include <gyldan/shared/journal_adapter.h>
 #include <gyldan/shared/session.h>
-#include <gyldan/shared/structural_index.h>
 
 namespace gyldan::shared {
 
@@ -324,9 +323,7 @@ class JournalRouter {
         }();
         auto adapter = Adapter::open(std::move(file), *binding->proof, *binding->process,
                                      Reopen{binding}, nominated_unit, state_->options,
-                                     state_->failure, binding->check_structure
-                                         ? std::optional(detail::structural_test_header().records)
-                                         : std::nullopt);
+                                     state_->failure);
         auto native = adapter.begin(nominated_unit, transaction);
         return Attempt(state_, std::move(binding), std::move(adapter), std::move(native),
                        nominated_unit, transaction, std::move(recovery));

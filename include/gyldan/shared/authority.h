@@ -307,6 +307,13 @@ class Authority {
                                                                  : files::FileAccess::read_write});
     }
 
+    Lease admission_reader(catalog::DatabaseId database, catalog::UnitId unit) const {
+        return acquire(database, unit, AuthorityPurpose::admission_gate,
+                       catalog::lock_file_of(database, unit),
+                       {.hold = files::LockHold::shared, .offset = base::ByteOffset::at(2),
+                        .access = files::FileAccess::read_only});
+    }
+
     Lease admission(catalog::DatabaseId database, catalog::UnitId unit) const {
         return acquire(database, unit, AuthorityPurpose::admission_gate,
                        catalog::lock_file_of(database, unit), {.offset = base::ByteOffset::at(2)});

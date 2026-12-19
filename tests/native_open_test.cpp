@@ -526,6 +526,83 @@ void damaged_model_anchor_rebuilds_same_boot_from_valid_journal() {
     require(read_journal() == journal_before, "anchor recovery rewrote the valid journal");
 }
 
+void normal_lifecycle_recovery() {
+    namespace j = gyldan::journal;
+    namespace d = s::detail;
+    fixture_phase = "create normal nested publications";
+    Fixture fixture;
+    auto context = fixture.context();
+    const auto leaf = [&] {
+        auto source = Open::open(context);
+        auto session = source.engine.open(f::SystemUuidSource{}, router(source.factory));
+        auto root = session->get_handle("main");
+        fixture_phase = "normal birth";
+        auto child = root.create_handle(core::HandleMode::overlay);
+        fixture_phase = "normal nested birth";
+        auto nested = child.create_handle(core::HandleMode::cow);
+        require(source.factory.structural_journal().inspect().pending().empty(),
+                "live publication left an unsettled attempt");
+        return nested.uuid();
+    }();
+    const auto operation = f::SystemUuidSource{}.next();
+    {
+        auto stale = Open::open(fixture.context(s::Access::read_only));
+        auto prior = stale.engine.open(f::SystemUuidSource{});
+        auto cached = prior->get_handle("main").children().at(0);
+        require(cached.children().at(0).uuid() == leaf, "missing initial branch");
+        fixture_phase = "persist a retirement with stale derived state";
+        {
+            using Reopen = j::FileReopener<f::DiskFolders::folder>;
+            using Writer = j::JournalWriter<
+                j::JournalTraits<f::DiskFolders::folder::file, Open::Proof, f::SystemProcess, Reopen>>;
+            Open::AuthorityType authority(fixture.folder, *fixture.process);
+            auto lease = authority.unit(context.database, context.root);
+            const auto info = journal_info(fixture);
+            auto writer = Writer::open(fixture.folder.open(info.name), lease.held_lock(), *fixture.process,
+                                       Reopen{&fixture.folder, info.name});
+            auto tx = writer.begin(j::TransactionId::from_uuid(f::SystemUuidSource{}.next()));
+            tx.commit(d::StructuralIndex::retirement(leaf, operation));
+        }
+        require(cached.children().empty(), "cached negative survived a new marker");
+        try {
+            static_cast<void>(cached.child_by_id(leaf));
+            throw std::runtime_error("cached lookup bypassed retirement");
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::handle_deleted, "cached lookup refusal");
+        }
+    }
+    for (const auto mode : {s::Access::read_only, s::Access::read_write}) {
+        fixture_phase = "reopen a marked nested child";
+        auto result = Open::open(fixture.context(mode));
+        auto session = result.engine.open(f::SystemUuidSource{}, router(result.factory));
+        auto root = session->get_handle("main");
+        auto branch = root.children().at(0);
+        require(branch.children().empty(), "marked child visible");
+        try {
+            static_cast<void>(result.factory.open(leaf));
+            throw std::runtime_error("opened retired leaf");
+        } catch (const s::DatabaseRefused &error) {
+            require(error.reason() == s::Refusal::handle_deleted, "wrong retirement refusal");
+        }
+        require(result.factory.structural_journal().inspect().retiring().at(leaf) == operation,
+                "lost retirement identity");
+    }
+    fixture_phase = "rebuild survivor from journals alone";
+    const auto selected = s::Discovery(fixture.folder).select();
+    for (const auto &item : selected.database().files()) {
+        if (item.header.role == c::FileRole::unit_root ||
+            item.header.role == c::FileRole::unit_segment) {
+            fixture.folder.remove(item.name);
+        }
+    }
+    auto result = Open::open(context);
+    auto session = result.engine.open(f::SystemUuidSource{}, router(result.factory));
+    auto branch = session->get_handle("main").children().at(0);
+    require(branch.children().empty(), "cold replay revived retired child");
+    static_cast<void>(branch.create_handle(core::HandleMode::overlay));
+    require(branch.children().size() == 1, "survivor birth failed");
+}
+
 void append_unpublished(Fixture &fixture, const core::Version &base, bool invalid = false,
                         bool torn_suffix = true) {
     namespace j = gyldan::journal;
@@ -1096,7 +1173,19 @@ void changed_boot_retains_sealed_files_and_installs_live_physical_control(
         fence->last = seed.last;
         using Traits = gyldan::mapped::MappedTraits<native_fence::Folder, native_fence::Mapping,
                                                     f::Reservation, f::FixedBoot>;
-        using Driver = s::NativeOpen<Traits>;
+        // Main lifecycle discovery is independent of the sealed model cut.
+        // Keep the original read prohibition throughout actual replay/repair.
+        struct Watch {
+            std::shared_ptr<native_fence::State> state;
+            void reached(s::Point point, c::UnitId) {
+                if (point == s::Point::lifecycle_scan_started) {
+                    state->lifecycle = true;
+                } else if (point == s::Point::lifecycle_scan_finished) {
+                    state->lifecycle = false;
+                }
+            }
+        };
+        using Driver = s::NativeOpen<Traits, f::SystemProcess, Watch>;
         typename Driver::Context context{native_fence::Folder(plain.folder, fence),
                                          plain.database,
                                          plain.stem,
@@ -1106,9 +1195,11 @@ void changed_boot_retains_sealed_files_and_installs_live_physical_control(
                                          {},
                                          plain.access,
                                          plain.options,
-                                         {},
+                                         Watch{fence},
                                          {}};
         exercise.template operator()<Driver>(context);
+        require(!fence->lifecycle && fence->lifecycle_reads > 0,
+                "missing independent lifecycle scan");
         require(fence->blocked.load(std::memory_order_relaxed) == 0,
                 "sealed restart or slot repair read a pre-cut record frame");
     } else {
@@ -1237,6 +1328,7 @@ void catchup_visibility_and_durable_activation_restart() {
 
 int main() {
     try {
+        normal_lifecycle_recovery();
         empty_bootstrap_reopen_readonly_and_busy_publication();
         journals_alone_rebuild_without_changing_logical_history();
         damaged_model_anchor_rebuilds_same_boot_from_valid_journal();

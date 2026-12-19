@@ -168,6 +168,11 @@ RecoveryResult catch_up(Source &source, const std::optional<RecoveryAnchor> &rep
                 found_represented = true;
                 return;
             }
+            if constexpr (requires { receiver.control(transaction); }) {
+                if (receiver.control(transaction)) {
+                    return;
+                }
+            }
             receiver.validate_dependencies(transaction);
             receiver.preflight(transaction);
         });
@@ -193,6 +198,13 @@ RecoveryResult catch_up(Source &source, const std::optional<RecoveryAnchor> &rep
                 }
                 skip_represented = false;
                 return;
+            }
+            if constexpr (requires { receiver.control(transaction); }) {
+                if (receiver.control(transaction)) {
+                    before = transaction.end;
+                    previous = transaction.id;
+                    return;
+                }
             }
             RecoveryAnchor anchor{before, previous, transaction.id};
             auto candidate = receiver.prepare(transaction, anchor);

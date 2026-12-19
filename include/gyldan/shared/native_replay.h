@@ -207,8 +207,7 @@ template <files::File File> class NativeReplayStream {
                             : Reader::open(std::move(file), pending_limits);
         constexpr auto encoding = core::NumericCodec::to_external(core::record_encoding_version);
         static_assert(encoding <= std::numeric_limits<std::uint32_t>::max());
-        const auto expected = structural ? detail::structural_test_header().records
-                                         : journal::RecordEncoding::of(static_cast<std::uint32_t>(encoding));
+        const auto expected = journal::RecordEncoding::of(static_cast<std::uint32_t>(encoding));
         if (reader.header().records != expected) {
             throw DatabaseRefused(Refusal::unsupported_format, owner);
         }

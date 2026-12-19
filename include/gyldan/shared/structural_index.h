@@ -1,5 +1,4 @@
-// Internal first-milestone protocol. No normal catalog accepts this experimental
-// encoding. The release converter and lifecycle reader must land together.
+// Main control transactions share the application encoding with model records.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -41,8 +40,7 @@ struct StructuralIntent {
                 capture(link.capture, core::RecordFields::uuid(link.parent));
             }
         } else if (wire.kind == core::RecordKind::Merge &&
-                   core::RecordFields::uuid(wire.merge->destination) == publisher &&
-                   !wire.merge->legacy_no_source_evidence.value_or(false)) {
+                   core::RecordFields::uuid(wire.merge->destination) == publisher) {
             capture(wire.merge->source_version, core::RecordFields::uuid(wire.merge->source));
             capture(wire.merge->destination_version, publisher);
         } else {
@@ -65,6 +63,9 @@ class StructuralIndex {
     };
     std::map<StructuralId, Entry> entries_;
 
+    static constexpr std::uint8_t retirement_tag = 4;
+    std::map<StructuralId, StructuralId> retiring_;
+
     static StructuralId read_id(base::ByteView &input) {
         StructuralId::Bytes bytes{};
         if (input.size() < bytes.size()) {
@@ -86,6 +87,18 @@ class StructuralIndex {
         return bytes;
     }
 
+    // Tag 4 permanently fences a child. No physical removal is authorized.
+    static base::Bytes retirement(StructuralId unit, StructuralId operation) {
+        base::Bytes result{retirement_tag};
+        base::append(result, unit.bytes());
+        base::append(result, operation.bytes());
+        return result;
+    }
+
+    const auto &retiring() const noexcept {
+        return retiring_;
+    }
+
     void apply(base::ByteView bytes) {
         if (bytes.empty()) {
             throw base::Damaged(base::Damage::missing);
@@ -94,7 +107,30 @@ class StructuralIndex {
         bytes = bytes.subspan(1);
         const auto publisher = read_id(bytes);
         const auto attempt = read_id(bytes);
-        auto intent = StructuralIntent::from(publisher, attempt, core::Record::decode(bytes));
+        if (static_cast<unsigned>(state) == retirement_tag) {
+            if (!bytes.empty() || blocks(publisher) || retiring_.contains(publisher) ||
+                std::ranges::any_of(retiring_, [&](const auto &item) { return item.second == attempt; })) {
+                throw base::Damaged(base::Damage::inconsistent);
+            }
+            const bool born = std::ranges::any_of(entries_, [&](const auto &item) {
+                const auto &entry = item.second;
+                const auto header = core::Record::decode(entry.intent.header);
+                return entry.state == IntentState::committed && header.wire().child &&
+                       core::RecordFields::uuid(header.wire().child->handle) == publisher;
+            });
+            if (!born) {
+                throw base::Damaged(base::Damage::inconsistent);
+            }
+            retiring_.emplace(publisher, attempt);
+            return;
+        }
+        const auto header = core::Record::decode(bytes);
+        auto intent = StructuralIntent::from(publisher, attempt, header);
+        if ((header.wire().child &&
+             retiring_.contains(core::RecordFields::uuid(header.wire().child->handle))) ||
+            std::ranges::any_of(intent.dependencies, [&](auto id) { return retiring_.contains(id); })) {
+            throw base::Damaged(base::Damage::inconsistent);
+        }
         if (state == IntentState::pending) {
             if (entries_.emplace(attempt, Entry{std::move(intent), state}).second) {
                 return;
@@ -108,6 +144,14 @@ class StructuralIndex {
             }
         }
         throw base::Damaged(base::Damage::inconsistent);
+    }
+
+    void verify_publications(const StructuralSet &published) const {
+        for (const auto &[attempt, entry] : entries_) {
+            if (published.contains(attempt) != (entry.state == IntentState::committed)) {
+                throw base::Damaged(base::Damage::inconsistent);
+            }
+        }
     }
 
     bool used(StructuralId attempt) const {
@@ -148,6 +192,13 @@ class StructuralIndex {
         bytes = bytes.subspan(1);
         const auto publisher = read_id(bytes);
         const auto attempt = read_id(bytes);
+        if (static_cast<unsigned>(phase) == retirement_tag) {
+            const auto found = retiring_.find(publisher);
+            if (found == retiring_.end() || found->second != attempt || !bytes.empty()) {
+                throw base::Damaged(base::Damage::inconsistent);
+            }
+            return;
+        }
         const auto current = state(StructuralIntent::from(publisher, attempt,
                                                           core::Record::decode(bytes)));
         if (phase != IntentState::pending && phase != current) {
@@ -174,11 +225,5 @@ class StructuralIndex {
         }
     }
 };
-
-inline journal::JournalHeader structural_test_header() {
-    journal::JournalHeader header;
-    header.records = journal::RecordEncoding::of(0x7fff0001U);
-    return header;
-}
 
 } // namespace gyldan::shared::detail

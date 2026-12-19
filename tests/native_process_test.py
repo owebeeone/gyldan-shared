@@ -111,6 +111,12 @@ try:
         finish(spawn("crash-" + boundary, case), expected=91)
         run("verify-crash-" + boundary, case)
     for prefix in ("", "overlay-"):
+        for boundary in ("built", "durable"):
+            case = at / (prefix + "birth-" + boundary)
+            (case / ".gyldan").mkdir(parents=True)
+            run("seed", case)
+            finish(spawn(prefix + "crash-birth-" + boundary, case), expected=91)
+            run(prefix + "verify-crash-birth-" + boundary, case)
         for boundary in ("clean", "built", "durable", "visible"):
             case = at / (prefix + "warm-" + boundary)
             (case / ".gyldan").mkdir(parents=True)

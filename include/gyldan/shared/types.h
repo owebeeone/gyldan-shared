@@ -152,6 +152,7 @@ enum class Refusal {
     journal_upgrade_required,
     journal_decode_limit,
     unsupported_format,
+    handle_deleted,
     boot_unknown
 };
 
@@ -202,6 +203,8 @@ class StorageReplaced : public DatabaseRefused {
 } // namespace detail
 
 enum class Point {
+    lifecycle_scan_started,
+    lifecycle_scan_finished,
     state_built,
     record_durable,
     state_visible,

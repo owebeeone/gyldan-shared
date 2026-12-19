@@ -57,7 +57,9 @@ void seed(const std::filesystem::path &at) {
         .uuids = {},
         .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
         .options = {gyldan::generations::SegmentSize::smallest().bytes()},
-        .root_unit = c::UnitId::from_uuid(root_id)};
+        .root_unit = c::UnitId::from_uuid(root_id),
+        .check_access = [](core::Uuid) {},
+        .structural_publication = true};
     Factory factory(std::move(context));
     e::BasicDatabase<Factory> engine(database, factory);
     auto router =
@@ -305,6 +307,10 @@ struct CrashTraits : s::DiskTraits {
 void crash_commit(const std::filesystem::path &at, std::string_view boundary, bool overlay) {
     native_process_stage = "abrupt commit boundary";
     s::Sources<CrashTraits> sources{};
+    const bool birth = boundary.starts_with("birth-");
+    if (birth) {
+        boundary.remove_prefix(6);
+    }
     if (boundary == "built") {
         sources.watch.state->point = s::Point::state_built;
     } else if (boundary == "durable") {
@@ -320,6 +326,11 @@ void crash_commit(const std::filesystem::path &at, std::string_view boundary, bo
                                                  s::Access::read_write, {}, std::move(sources));
     auto root = opened.storage->get_handle("main");
     auto target = overlay ? root.children().front() : root;
+    if (birth) {
+        armed->armed = true;
+        static_cast<void>(target.create_handle(core::HandleMode::overlay));
+        throw std::runtime_error("birth missed crash point");
+    }
     target.start_transaction();
     target.set_store("value", core::Key::none(), core::Value::string("committed after crash"));
     armed->armed = true;
@@ -429,6 +440,14 @@ int main(int argc, char **argv) {
             return shared_native_process_fork(at);
         } else if (action.starts_with("crash-")) {
             crash_commit(at, action.substr(6), overlay);
+        } else if (action.starts_with("verify-crash-birth-")) {
+            auto opened = s::open(at);
+            auto root = opened.storage->get_handle("main");
+            auto target = overlay ? root.children().front() : root;
+            const std::size_t before = overlay ? 0 : 1;
+            require(target.children().size() == before + (action.ends_with("built") ? 0U : 1U),
+                    "reopen adopted the wrong birth after process exit");
+            static_cast<void>(target.create_handle(core::HandleMode::overlay));
         } else if (action.starts_with("verify-crash-")) {
             verify_crash(at, std::string_view(action).substr(13));
         } else if (action == "write-foreign") {

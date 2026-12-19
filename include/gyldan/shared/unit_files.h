@@ -22,7 +22,8 @@ inline bool is_previous_journal_encoding(const journal::JournalHeader &header) {
     return header.frames == current.frames && header.records != current.records &&
            (header.records == journal::RecordEncoding::of(1) ||
             header.records == journal::RecordEncoding::of(2) ||
-            header.records == journal::RecordEncoding::of(3));
+            header.records == journal::RecordEncoding::of(3) ||
+            header.records == journal::RecordEncoding::of(4));
 }
 
 class JournalUpgradeRequired : public DatabaseRefused {

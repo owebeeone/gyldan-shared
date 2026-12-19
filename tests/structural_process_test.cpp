@@ -69,7 +69,7 @@ void create(Folder folder, b::Uuid unit) {
         c::FileId::from_uuid(f::SystemUuidSource{}.next()), naming.handle.unit,
         unit == main_id ? c::FileRole::root_journal : c::FileRole::unit_journal,
         c::Coordinates::none(), parents, {}};
-    require(j::create_journal(catalog, naming, common, d::structural_test_header()).outcome ==
+    require(j::create_journal(catalog, naming, common, s::application_journal_header()).outcome ==
                 f::Creation::created, "fixture creation failed");
 }
 

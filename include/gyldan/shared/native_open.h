@@ -219,6 +219,69 @@ class NativeOpen {
             }
         }
 
+        using Index = detail::StructuralIndex;
+        std::shared_ptr<const Index> lifecycle;
+        bool main_only = false;
+
+        // Select Main first. Dormant publishers are looked up only for takeover.
+        std::shared_ptr<const Index> inspect_lifecycle(bool settle = false) {
+            auto selected = Discovery(context.folder).select(DatabaseSelector::by_id(context.database),
+                                                              context.access, admitted_root_journal());
+            auto root = selected.root_journal();
+            verify_journal_header(context.folder, root);
+            using Protocol = typename Factory::Protocol;
+            std::map<core::Uuid, catalog::KnownFile> inventory{{context.root.uuid(), root}};
+            Protocol main(context.folder, context.database, context.root.uuid(), inventory,
+                          *context.process);
+            const auto inspect = [&] {
+                context.observer.reached(Point::lifecycle_scan_started, context.root);
+                auto result = main.inspect();
+                context.observer.reached(Point::lifecycle_scan_finished, context.root);
+                return result;
+            };
+            Index index;
+            try {
+                index = inspect();
+            } catch (const journal::JournalDamaged &) {
+                if (context.access != Access::read_only) {
+                    throw;
+                }
+                // A trusted mapped Main may still be read. Never infer a
+                // negative lifecycle result for any child across this gap.
+                main_only = true;
+                return std::make_shared<const Index>();
+            }
+            if (settle && context.access == Access::read_write) {
+                const auto pending = index.pending();
+                for (const auto &intent : pending) {
+                    const auto unit = UnitId::from_uuid(intent.publisher);
+                    auto journal = selected.journal_chain(unit).front().journal;
+                    inventory.emplace(intent.publisher, journal);
+                }
+                if (!pending.empty()) {
+                    Protocol recovery(context.folder, context.database, context.root.uuid(),
+                                      std::move(inventory), *context.process);
+                    for (const auto &intent : pending) {
+                        recovery.resolve(intent);
+                    }
+                    index = inspect();
+                }
+            }
+            for (const auto &[id, operation] : index.retiring()) {
+                if (id == context.root.uuid()) {
+                    throw DatabaseRefused(Refusal::journal_invalid, context.root);
+                }
+                static_cast<void>(selected.journal_chain(UnitId::from_uuid(id)));
+            }
+            return std::make_shared<const Index>(std::move(index));
+        }
+
+        NativeReplaySeeds replay_seeds() {
+            NativeReplaySeeds seeds;
+            seeds.structural = inspect_lifecycle();
+            return seeds;
+        }
+
         bool replay_unit_is(UnitId unit) {
             if (!replaying.load(std::memory_order_acquire)) {
                 return false;
@@ -250,6 +313,34 @@ class NativeOpen {
                                                .options = context.options,
                                                .observer = context.observer,
                                                .root_unit = context.root};
+            supplied.structural_publication = true;
+            supplied.settle_publication = true;
+            const auto known = Discovery(context.folder)
+                                   .select(DatabaseSelector::by_id(context.database),
+                                           context.access, admitted_root_journal())
+                                   .root_journal();
+            supplied.retired = [index = lifecycle, restricted = main_only,
+                                folder = context.folder, database = context.database,
+                                process = context.process, known,
+                                root = context.root.uuid()](core::Uuid id) {
+                if (restricted && id != root) {
+                    throw DatabaseRefused(Refusal::not_trusted, UnitId::from_uuid(id));
+                }
+                if (id == root) {
+                    return false;
+                }
+                // Positive markers are permanent. Never trust a cached miss.
+                if (index->retiring().contains(id)) {
+                    return true;
+                }
+                typename Factory::Protocol current(folder, database, root, {{root, known}}, *process);
+                return current.inspect().retiring().contains(id);
+            };
+            supplied.check_access = [retired = supplied.retired](core::Uuid id) {
+                if (retired(id)) {
+                    throw DatabaseRefused(Refusal::handle_deleted, UnitId::from_uuid(id));
+                }
+            };
             supplied.replay_observations = [weak](const core::Version &capture) {
                 const auto state = weak.lock();
                 if (!state || !state->replay_observations) {
@@ -428,7 +519,7 @@ class NativeOpen {
                                       known.header.unit == context.root
                                           ? std::span<const UnitId>{}
                                           : std::span<const UnitId>(requested),
-                                      lookup, dependencies);
+                                      lookup, dependencies, replay_seeds());
                 plan.validate();
                 for (const auto unit : plan.units()) {
                     if (unit != known.header.unit) {
@@ -465,8 +556,12 @@ class NativeOpen {
                 repair_seed ? *repair_seed : JournalPublication{reader.beginning_position(), {}};
             bool represented_found = repair_seed.has_value() || !saved;
             const auto validate = [&](const journal::CommittedTransaction &transaction) {
-                static_cast<void>(decode_change(transaction, known.header.unit, cursor,
-                                                context.options.replay_decode_limits));
+                if (transaction.records.empty() && known.header.unit == context.root) {
+                    inspect_lifecycle()->require_control(transaction.commit_body);
+                } else {
+                    static_cast<void>(decode_change(transaction, known.header.unit, cursor,
+                                                    context.options.replay_decode_limits));
+                }
                 if (!repair_seed && saved && cursor.before == saved->before) {
                     if (cursor.previous != saved->previous || transaction.id != saved->own) {
                         throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before);
@@ -542,7 +637,8 @@ class NativeOpen {
                 }
                 auto storage = existing ? *existing : typename Factory::Native(
                                      context.folder, admission.spec, *context.process,
-                                     context.boot, context.uuids, mapped::Access::reader);
+                                     context.boot, context.uuids, mapped::Access::reader, std::nullopt,
+                                     factory->state_->acquire_access(unit));
                 auto captured = storage.latest_checked();
                 const auto saved = represented(captured);
                 WorkingBinding::verify_checkpoint(inspected.selected(), captured.generation(),
@@ -571,9 +667,16 @@ class NativeOpen {
             if (reader.protection() != journal::Protection::trusted) {
                 refuse();
             }
+            bool controls = false;
             std::optional<journal::JournalPosition> represented_end;
             const auto ended = reader.for_each_committed(
                 [&](const journal::CommittedTransaction &transaction) {
+                    if (represented_end && known.header.unit == context.root &&
+                        transaction.records.empty()) {
+                        inspect_lifecycle()->require_control(transaction.commit_body);
+                        controls = true;
+                        return;
+                    }
                     if (!saved || represented_end || transaction.id != saved->own) {
                         refuse();
                     }
@@ -583,9 +686,9 @@ class NativeOpen {
             // A pending or aborted ordinary writer does not alter committed state.
             // Any extra commit, torn bytes, or untrusted boundary requires regular admission.
             if (ended.end != journal::JournalEnd::clean ||
-                (saved && (!represented_end || !reader.latest_commit_follows(
+                (saved && (!represented_end || (!controls && !reader.latest_commit_follows(
                                                    saved->before, saved->previous, saved->own,
-                                                   *represented_end)))) {
+                                                   *represented_end))))) {
                 refuse();
             }
         }
@@ -801,6 +904,10 @@ class NativeOpen {
             UnitId unit;
             Receiver &receiver;
 
+            bool control(const journal::CommittedTransaction &transaction) const {
+                return unit == state.context.root && transaction.records.empty();
+            }
+
             void verify_initial() const {
                 receiver.verify_initial();
             }
@@ -873,6 +980,10 @@ class NativeOpen {
                         receiver.verify_represented(transaction);
                         found = true;
                     } else {
+                        if (transaction.records.empty()) {
+                            // NativeReplayPlan has already checked Main's controls.
+                            return;
+                        }
                         unchanged = false;
                     }
                     receiver.validate_dependencies(transaction);
@@ -907,6 +1018,12 @@ class NativeOpen {
         std::pair<UnitAdmission, std::optional<Engine>> open_unit(UnitId unit,
                                                                   std::shared_ptr<Proof> held) {
             try {
+                if (main_only && unit != context.root) {
+                    throw DatabaseRefused(Refusal::not_trusted, unit);
+                }
+                if (lifecycle->retiring().contains(unit.uuid())) {
+                    throw DatabaseRefused(Refusal::handle_deleted, unit);
+                }
                 auto result = open_unit_with_refusals(unit, std::move(held));
                 if (open_loss) {
                     std::rethrow_exception(open_loss);
@@ -1072,6 +1189,32 @@ class NativeOpen {
                     return finish_current();
                 }
             }
+            // The physical tip may be a Main control with no model effect.
+            // Prove the represented transaction and every subsequent frame
+            // against the captured, trusted writer end before using the view.
+            if (saved && unit == context.root && beyond == journal::Beyond::nothing_more) {
+                auto suffix = input.capture(saved->before);
+                std::optional<journal::JournalPosition> end;
+                bool controls_only = true;
+                const auto index = inspect_lifecycle();
+                const auto result = suffix.for_each_committed([&](const auto &tx) {
+                    if (!end) {
+                        if (tx.id != saved->own || tx.records.empty()) {
+                            throw DatabaseRefused(Refusal::journal_mismatch, unit);
+                        }
+                    } else if (tx.records.empty()) {
+                        index->require_control(tx.commit_body);
+                    } else {
+                        controls_only = false;
+                    }
+                    end = tx.end;
+                }, journal::OutcomeRetention::discard);
+                if (controls_only && end == input.position() &&
+                    suffix.protection() == journal::Protection::trusted &&
+                    result.end == journal::JournalEnd::clean) {
+                    return finish_current();
+                }
+            }
             auto source_selection = Discovery(context.folder)
                                         .select(DatabaseSelector::by_id(context.database),
                                                 context.access, admitted_root_journal());
@@ -1098,7 +1241,7 @@ class NativeOpen {
             NativeReplayPlan sources(context.root,
                                      unit == context.root ? std::span<const UnitId>{}
                                                           : std::span<const UnitId>(requested),
-                                     lookup, dependencies);
+                                     lookup, dependencies, replay_seeds());
             sources.validate();
             std::vector<Lease> dependencies_held;
             for (const auto wanted : sources.units()) {
@@ -1125,9 +1268,10 @@ class NativeOpen {
                 // Initial adoption, torn suffixes and committed catch-up still
                 // follow their existing receiver and exclusion paths below.
                 input.prepare();
-                if (WorkingBinding::journal_state(input, inspected.selected(),
+                if (input.latest_transaction() != saved->own ||
+                    WorkingBinding::journal_state(input, inspected.selected(),
                                                   captured.generation(), saved) ==
-                    MappedJournalState::current) {
+                        MappedJournalState::current) {
                     return finish_current();
                 }
             }
@@ -1554,7 +1698,7 @@ class NativeOpen {
                     : birth
                         ? birth->birth()
                         : core::Version::compose({unit.uuid(), core::ChangeNumber::before_first()});
-                NativeReplaySeeds seeds;
+                auto seeds = replay_seeds();
                 seeds.units.push_back({unit, cut, version, before.empty() && unit == context.root});
                 const auto checkpoint =
                     [unit,
@@ -1807,7 +1951,7 @@ class NativeOpen {
                                   selected_unit == context.root
                                       ? std::span<const UnitId>{}
                                       : std::span<const UnitId>(requested),
-                                  lookup, dependencies);
+                                  lookup, dependencies, replay_seeds());
             plan.validate();
             return plan;
         }
@@ -2073,6 +2217,7 @@ class NativeOpen {
                 throw DatabaseRefused(Refusal::not_trusted, state->context.root);
             }
         }
+        state->lifecycle = state->inspect_lifecycle(true);
         state->initialise();
         auto opened = state->open_unit(state->context.root, {});
         auto engine = [&] {
