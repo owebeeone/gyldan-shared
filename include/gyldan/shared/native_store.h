@@ -246,6 +246,16 @@ class NativeUnitStorage {
             }
         }
 
+        Space reopen_space(mapped::Access use) {
+            if constexpr (requires { reader_space.private_rebuild_peer(); }) {
+                if (use == mapped::Access::rebuilding && !private_spaces &&
+                    spec.initial_availability == mapped::Availability::rebuilding) {
+                    return reader_space.private_rebuild_peer();
+                }
+            }
+            return open_space(use);
+        }
+
         std::shared_ptr<Reader> capture_reader() {
             {
                 std::lock_guard held(reader_mutex);
@@ -254,7 +264,7 @@ class NativeUnitStorage {
                 }
             }
             auto fresh = std::make_shared<Reader>(
-                open_space(access.load(std::memory_order_acquire)),
+                reopen_space(access.load(std::memory_order_acquire)),
                 reader_proof, spec.tree_layout);
             std::lock_guard held(reader_mutex);
             if (!reader) {
@@ -429,7 +439,7 @@ class NativeUnitStorage {
                 } else {
                     space_.emplace(context_->private_spaces
                                        ? context_->private_spaces->begin()
-                                       : context_->open_space(use));
+                                       : context_->reopen_space(use));
                 }
                 const auto checkpoint = context_->private_spaces
                                             ? context_->private_spaces->checkpoint(*space_)
