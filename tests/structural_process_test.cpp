@@ -9,7 +9,7 @@
 #include <string_view>
 #include <gyldan/shared/structural_publication.h>
 
-namespace {
+namespace structural_test {
 namespace b = gyldan::base;
 namespace c = gyldan::catalog;
 namespace f = gyldan::files;
@@ -318,9 +318,10 @@ void concurrent_marker(const std::filesystem::path &path, bool retain) {
         }
     }
 }
-} // namespace
+} // namespace structural_test
 
 int main(int argc, char **argv) {
+    using namespace structural_test;
     try {
         require(argc == 5, "expected directory, publisher, operation and action");
         f::DiskFolders folders;

@@ -74,6 +74,14 @@ class RaceSpace : public Space {
 
     explicit RaceSpace(Space space) : Space(std::move(space)) {}
 
+    RaceSpace private_rebuild_peer() const {
+        return RaceSpace(Space::private_rebuild_peer());
+    }
+
+    RaceSpace writer_retry_peer() const {
+        return RaceSpace(Space::writer_retry_peer());
+    }
+
     static RaceSpace open(Traits::folder folder, m::UnitSpec spec,
                           m::Access access = m::Access::reader, Traits::boot boot = {},
                           Traits::uuids uuids = {}) {
