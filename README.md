@@ -26,6 +26,14 @@ and reopen evidence is recorded in
 [Windows creation validation](../gyldan-shared-py/dev-docs/WINDOWS_CREATION_VALIDATION.md).
 Opening and listing create no directories.
 
+Normal writer preparation retries retain their original unit-writer proof and
+seed independent Mapped contexts from validated bindings. Unchanged namespace
+names avoid rescanning unrelated catalog headers; changed names require full
+discovery and the previously admitted physical/header identities must still
+match. Retry replay still verifies intern IDs, preserves operation order and
+starts with fresh mappings and allocation/holder indexes. This reuse does not
+cross a writer authority boundary or replace the private-rebuild protocol.
+
 `OpenedDatabase` owns the Core facade and reports its logical database identity
 and open disposition. `storage->opened()` reports units admitted so far.
 `storage->as_core()` borrows the ordinary Core storage; moving the wrapper into

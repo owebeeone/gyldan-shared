@@ -252,7 +252,8 @@ class NativeFactory {
 
     std::shared_ptr<Entry> admit_entry(UnitAdmission admitted,
                                        std::optional<Native> verified_reader = {},
-                                       std::optional<typename Native::View> *captured = nullptr) const {
+                                       std::optional<typename Native::View> *captured = nullptr,
+                                       const mapped::ReadInventory *observed = nullptr) const {
         state_->context.session->check_new_handle();
         if (state_->context.session->access() == Access::read_only &&
             admitted.access != mapped::Access::reader) {
@@ -288,7 +289,8 @@ class NativeFactory {
                           : Native(supplied.folder, admitted.spec, *supplied.process, supplied.boot,
                                    supplied.uuids, admitted.access,
                                    supplied.private_spaces ? supplied.private_spaces(admitted.spec)
-                                                           : std::nullopt, std::move(access));
+                                                           : std::nullopt, std::move(access),
+                                   observed);
         if (captured) {
             captured->emplace(admission_view(native));
         }
@@ -917,9 +919,10 @@ class NativeFactory {
     }
 
   private:
-    std::pair<Storage, typename Native::View> admit_checked(UnitAdmission selected) const {
+    std::pair<Storage, typename Native::View>
+    admit_checked(UnitAdmission selected, const mapped::ReadInventory *observed = nullptr) const {
         std::optional<typename Native::View> captured;
-        auto entry = admit_entry(std::move(selected), {}, &captured);
+        auto entry = admit_entry(std::move(selected), {}, &captured, observed);
         return {Storage(state_, std::move(entry)), std::move(*captured)};
     }
 

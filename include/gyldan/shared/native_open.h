@@ -713,12 +713,12 @@ class NativeOpen {
             return result;
         }
 
-        std::pair<UnitAdmission, std::optional<Engine>> open_published(UnitId unit,
-                                                                      UnitAdmission admission) {
+        std::pair<UnitAdmission, std::optional<Engine>> open_published(
+            UnitId unit, UnitAdmission admission, const mapped::ReadInventory *observed = nullptr) {
             std::optional<Engine> engine;
             try {
                 read_derived([&] {
-                    auto [storage, captured] = factory->admit_checked(admission);
+                    auto [storage, captured] = factory->admit_checked(admission, observed);
                     if (unit == context.root && !exposed) {
                         engine.emplace(owner(unit, storage, captured, *factory));
                     }
@@ -1091,6 +1091,10 @@ class NativeOpen {
         std::pair<UnitAdmission, std::optional<Engine>>
         open_unit_checked(UnitId unit, std::shared_ptr<Proof> held) {
             context.control->check_new_handle();
+            std::optional<mapped::NamespaceNames> before;
+            if (context.access == Access::read_only) {
+                before = mapped::NamespaceNames::capture(context.folder);
+            }
             auto inspected = catalog.inspect(unit, context.access, admitted_root_journal());
             require_admitted_chain(inspected.selection, unit);
             const auto journals = inspected.selection.journal_chain(unit);
@@ -1112,7 +1116,8 @@ class NativeOpen {
                 inspected.selection, inspected.selected(), inspected.choice, context.boot.current(),
                 context.access == Access::read_only ? Opened::as_published : Opened::as_found);
             if (context.access == Access::read_only) {
-                return open_published(unit, std::move(admission));
+                const mapped::ReadInventory observed{*before, inspected.selection.inventory()};
+                return open_published(unit, std::move(admission), &observed);
             }
             std::optional<Lease> local;
             if (!held) {

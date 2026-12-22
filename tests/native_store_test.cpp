@@ -20,6 +20,18 @@ namespace b = gyldan::base;
 using Native = s::NativeUnitStorage<>;
 using Space = Native::Space;
 
+struct RetryObservedFolder : f::DiskFolders::folder {
+    using Base = f::DiskFolders::folder;
+    inline static unsigned scans = 0;
+
+    explicit RetryObservedFolder(Base folder) : Base(std::move(folder)) {}
+
+    void prune_expired_identities() const {
+        ++scans;
+        Base::prune_expired_identities();
+    }
+};
+
 struct ObservedMapping {
     f::Mapping mapping;
     inline static bool fail_next = false;
@@ -190,9 +202,9 @@ void retained_publications_release_writer_mappings() {
         require(text(*views[index].get(bytes("value"))) == std::to_string(index),
                 "publication outlived neither its writer nor its storage owner");
         const auto previous = views[index].previous();
-        require(index == 0 ? !previous
-                           : previous && text(*previous->get(bytes("value"))) ==
-                                             std::to_string(index - 1),
+        require(index == 0
+                    ? !previous
+                    : previous && text(*previous->get(bytes("value"))) == std::to_string(index - 1),
                 "shared reader lost immutable publication history");
     }
 }
@@ -308,7 +320,8 @@ void rollback_reuses_allocations_without_stale_bytes() {
 void independent_unit_authority_and_capacity_retry() {
     Fixture fixture;
     fixture.create(specification(2));
-    Native first(fixture.folder, specification());
+    using Observed = s::NativeUnitStorage<m::MappedTraits<RetryObservedFolder>>;
+    Observed first(RetryObservedFolder(fixture.folder), specification());
     Native second(fixture.folder, specification(2));
     auto one = first.begin();
     auto two = second.begin();
@@ -319,10 +332,15 @@ void independent_unit_authority_and_capacity_retry() {
     // This exceeds a complete segment and forces native preparation failure,
     // abandonment, reopening and deterministic operation replay at least once.
     const std::string payload(48000, 'z');
+    const auto scans_before_retry = RetryObservedFolder::scans;
     for (unsigned index = 0; index < 40; ++index) {
         const auto key = "entry-" + std::to_string(index);
         one->put(bytes(key), bytes(payload));
     }
+    // The other unit created files after admission. One rediscovery is needed;
+    // this writer's own capacity retries must then reuse the validated bindings.
+    require(RetryObservedFolder::scans - scans_before_retry <= 2,
+            "capacity retries repeatedly scanned the catalog");
     unsigned hook_calls = 0;
     const auto view = one->commit([&] { ++hook_calls; });
     require(hook_calls == 1, "capacity retry repeated the durability hook");
@@ -854,9 +872,10 @@ void intern_batch_survives_segment_rollover_and_detects_replay_mismatch() {
                 tx->put(bytes("entry-" + std::to_string(index)), bytes(payload));
             }
         } catch (const b::Damaged &error) {
-            mismatch = error.reason() == b::Damage::inconsistent &&
-                       std::string_view(error.what()).find("native retry changed intern identity") !=
-                           std::string_view::npos;
+            mismatch =
+                error.reason() == b::Damage::inconsistent &&
+                std::string_view(error.what()).find("native retry changed intern identity") !=
+                    std::string_view::npos;
         }
         require(candidates == 2 && mismatch, "intern_batch retry did not detect ID mismatch");
         bool closed = false;
@@ -879,8 +898,8 @@ void failed_intern_batch_can_retry_and_abort() {
     auto tx = storage.begin();
     const std::string cached = "cached-before-batch";
     const auto first = tx->intern(bytes(cached));
-    const std::string oversized(
-        static_cast<std::size_t>(b::NumberAccess::raw(selected.capacity)), 'x');
+    const std::string oversized(static_cast<std::size_t>(b::NumberAccess::raw(selected.capacity)),
+                                'x');
     std::vector<std::string> fresh;
     for (unsigned i = 0; i < 160; ++i) {
         fresh.push_back("retry-batch-" + std::to_string(i));
@@ -904,7 +923,7 @@ void failed_intern_batch_can_retry_and_abort() {
             "failed intern_batch lost a previously cached key");
     for (std::size_t i = 1; i < retried.size(); ++i) {
         require(retried[i].created && gyldan::engine::InternIdCodec::to_external(retried[i].id) ==
-                    gyldan::engine::InternIdCodec::to_external(first) + i,
+                                          gyldan::engine::InternIdCodec::to_external(first) + i,
                 "failed intern_batch consumed an identity or left a cached placeholder");
     }
     tx->abort();

@@ -75,7 +75,8 @@ class NativeUnitStorage {
     using Record = typename Backend::Record;
 
   private:
-    using CheckedBase = generations::GenerationStore<Space, BorrowedProof, store::Checking::checked>;
+    using CheckedBase =
+        generations::GenerationStore<Space, BorrowedProof, store::Checking::checked>;
     using CheckedBackend = engine::ConfiguredUnitStorage<CheckedBase, store::Checking::checked>;
 
   public:
@@ -159,7 +160,7 @@ class NativeUnitStorage {
     static bool layout_fits(base::TreeLayout layout, generations::SegmentSize capacity) {
         return mapped::tree_layout_fits_segment(layout, capacity) &&
                Backend::layout_fits(layout, base::ByteCount::bytes(
-                   base::NumberAccess::raw(capacity.bytes()) - 8192));
+                                                base::NumberAccess::raw(capacity.bytes()) - 8192));
     }
 
     // Recovery-only injection. These spaces have no public namespace entry;
@@ -173,10 +174,9 @@ class NativeUnitStorage {
   private:
     using File = typename Folder::file;
     using RetainedJournal = WriterJournal<File>;
-    static constexpr bool can_retain_writer = files::PinnableFile<File> &&
-        requires(Space &space) {
-            { Space::current_head(space.context_handle()) } -> std::same_as<mapped::RootHead>;
-        };
+    static constexpr bool can_retain_writer = files::PinnableFile<File> && requires(Space &space) {
+        { Space::current_head(space.context_handle()) } -> std::same_as<mapped::RootHead>;
+    };
 
     struct RetainedWriter {
         Space space;
@@ -203,6 +203,7 @@ class NativeUnitStorage {
         std::optional<PrivateSpaces> private_spaces;
         Space reader_space;
         std::shared_ptr<BorrowedProof> reader_proof;
+
         struct Reader {
             std::shared_ptr<Base> base;
             Backend backend;
@@ -225,18 +226,23 @@ class NativeUnitStorage {
         Context(Folder owner, mapped::UnitSpec selected, Process probe,
                 typename MappedTraits::boot boot_source, typename MappedTraits::uuids uuid_source,
                 mapped::Access use, std::optional<PrivateSpaces> overrides,
-                std::shared_ptr<Lease> access_owner)
+                std::shared_ptr<Lease> access_owner, const mapped::ReadInventory *observed)
             : folder(std::move(owner)), spec(std::move(selected)), process(std::move(probe)),
               born(process.current()), boot(std::move(boot_source)), uuids(std::move(uuid_source)),
               access(use), authority(folder, process), access_lease(std::move(access_owner)),
               private_spaces(std::move(overrides)),
-              reader_space(private_spaces ? private_spaces->latest()
-                                          : open_space(use)),
+              reader_space(private_spaces ? private_spaces->latest() : open_space(use, observed)),
               reader_proof(std::make_shared<BorrowedProof>()),
               reader(std::make_shared<Reader>(reader_space, reader_proof, spec.tree_layout)) {}
 
-        Space open_space(mapped::Access use) {
-            if constexpr (requires { Space::open(folder, spec, use, boot, uuids, access_lease); }) {
+        Space open_space(mapped::Access use, const mapped::ReadInventory *observed = nullptr) {
+            if constexpr (requires {
+                              Space::open(folder, spec, use, boot, uuids, access_lease, observed);
+                          }) {
+                return Space::open(folder, spec, use, boot, uuids, access_lease, observed);
+            } else if constexpr (requires {
+                                     Space::open(folder, spec, use, boot, uuids, access_lease);
+                                 }) {
                 return Space::open(folder, spec, use, boot, uuids, access_lease);
             } else {
                 if (access_lease) {
@@ -263,9 +269,9 @@ class NativeUnitStorage {
                     return reader;
                 }
             }
-            auto fresh = std::make_shared<Reader>(
-                reopen_space(access.load(std::memory_order_acquire)),
-                reader_proof, spec.tree_layout);
+            auto fresh =
+                std::make_shared<Reader>(reopen_space(access.load(std::memory_order_acquire)),
+                                         reader_proof, spec.tree_layout);
             std::lock_guard held(reader_mutex);
             if (!reader) {
                 reader = std::move(fresh);
@@ -309,7 +315,8 @@ class NativeUnitStorage {
         }
 
         template <class Provider = Base>
-        static std::shared_ptr<Provider> make_base(Space space, std::shared_ptr<BorrowedProof> proof) {
+        static std::shared_ptr<Provider> make_base(Space space,
+                                                   std::shared_ptr<BorrowedProof> proof) {
             // Base borrows a stable proof object. Captured views pin Base and
             // therefore this object even after its actual Files lease is gone.
             auto *value = new Provider(std::move(space), *proof);
@@ -343,8 +350,8 @@ class NativeUnitStorage {
             }
         };
 
-        using InternIds =
-            std::unordered_map<std::string, std::optional<InternId>, InternKeyHash, std::equal_to<>>;
+        using InternIds = std::unordered_map<std::string, std::optional<InternId>, InternKeyHash,
+                                             std::equal_to<>>;
 
         std::shared_ptr<Context> context_;
         std::shared_ptr<WriterPresence> presence_;
@@ -415,6 +422,27 @@ class NativeUnitStorage {
             space_.reset();
         }
 
+        std::optional<Space> retry_source() const {
+            if constexpr (requires(const Space &space) { space.writer_retry_peer(); }) {
+                if (space_ && !context_->private_spaces &&
+                    context_->access.load(std::memory_order_acquire) !=
+                        mapped::Access::rebuilding) {
+                    proof_->check();
+                    return *space_;
+                }
+            }
+            return {};
+        }
+
+        static std::optional<Space> retry_peer(const std::optional<Space> &source) {
+            if constexpr (requires(const Space &space) { space.writer_retry_peer(); }) {
+                if (source) {
+                    return source->writer_retry_peer();
+                }
+            }
+            return {};
+        }
+
         void close_failed_hook() noexcept {
             if (hook_started_) {
                 drop_candidate();
@@ -437,9 +465,8 @@ class NativeUnitStorage {
                     space_.emplace(std::move(*retained));
                     retained.reset();
                 } else {
-                    space_.emplace(context_->private_spaces
-                                       ? context_->private_spaces->begin()
-                                       : context_->reopen_space(use));
+                    space_.emplace(context_->private_spaces ? context_->private_spaces->begin()
+                                                            : context_->reopen_space(use));
                 }
                 const auto checkpoint = context_->private_spaces
                                             ? context_->private_spaces->checkpoint(*space_)
@@ -475,7 +502,9 @@ class NativeUnitStorage {
                         throw;
                     }
                     prepare = error.segment();
+                    auto retry = retry_source();
                     drop_candidate();
+                    retained = retry_peer(retry);
                 }
             }
         }
@@ -498,7 +527,8 @@ class NativeUnitStorage {
                     if (head.anchor) {
                         const auto length = journal->file->length();
                         std::lock_guard held(context_->active_mutex);
-                        context_->retained_writer.emplace(*space_, journal, std::move(head), length);
+                        context_->retained_writer.emplace(*space_, journal, std::move(head),
+                                                          length);
                     }
                 } catch (...) {
                     // Retention is optional. The commit has already succeeded.
@@ -552,10 +582,12 @@ class NativeUnitStorage {
         }
 
         void restore(std::optional<mapped::SegmentNumber> prepare) {
+            auto retry = retry_source();
             drop_candidate();
             try {
                 for (;;) {
-                    open_candidate(prepare);
+                    open_candidate(prepare, retry_peer(retry));
+                    retry.reset();
                     try {
                         // Resolve directly on the replacement writer. The log
                         // verifies all cached IDs before the writer resumes.
@@ -573,6 +605,7 @@ class NativeUnitStorage {
                             throw;
                         }
                         prepare = error.segment();
+                        retry = retry_source();
                         drop_candidate();
                     }
                 }
@@ -639,8 +672,14 @@ class NativeUnitStorage {
                     for (const auto &item : results) {
                         recorded_ids->push_back(item.id);
                     }
-                    operations_.push_back(Operation{OperationKind::intern_batch, {}, {}, {}, {}, {},
-                                                    std::move(keys), std::move(recorded_ids)});
+                    operations_.push_back(Operation{OperationKind::intern_batch,
+                                                    {},
+                                                    {},
+                                                    {},
+                                                    {},
+                                                    {},
+                                                    std::move(keys),
+                                                    std::move(recorded_ids)});
                     return results;
                 } catch (const mapped::DatabaseRefused &error) {
                     if (error.reason() != mapped::Refusal::preparation_required ||
@@ -721,10 +760,10 @@ class NativeUnitStorage {
                 intern_ids_.emplace();
             }
             auto &ids = *intern_ids_;
-            const auto encoded = key.empty()
-                                     ? std::string_view{}
-                                     : std::string_view(reinterpret_cast<const char *>(key.data()),
-                                                        key.size());
+            const auto encoded =
+                key.empty()
+                    ? std::string_view{}
+                    : std::string_view(reinterpret_cast<const char *>(key.data()), key.size());
             if (const auto found = ids.find(encoded); found != ids.end()) {
                 return found->second.value();
             }
@@ -732,7 +771,8 @@ class NativeUnitStorage {
             // Recording the successful result then needs no allocation.
             const auto entry = ids.try_emplace(std::string(encoded), std::nullopt).first;
             try {
-                const auto id = *execute({OperationKind::intern, {key.begin(), key.end()}, {}, {}, {}});
+                const auto id =
+                    *execute({OperationKind::intern, {key.begin(), key.end()}, {}, {}, {}});
                 entry->second = id;
                 return id;
             } catch (...) {
@@ -762,11 +802,13 @@ class NativeUnitStorage {
             auto miss_keys = std::make_unique<std::vector<std::vector<std::byte>>>();
             std::unordered_map<std::string_view, std::size_t, InternKeyHash, std::equal_to<>>
                 batch_index;
+
             struct PendingSlot {
                 std::size_t result_index;
                 std::size_t miss_index;
                 bool first_in_batch;
             };
+
             std::vector<PendingSlot> pending_slots;
             const auto placeholder = engine::InternIdCodec::from_external(1);
             for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -830,9 +872,13 @@ class NativeUnitStorage {
 
         void put_fresh(std::vector<FreshRow> rows) {
             // Compare the key spans directly to avoid GCC's vector comparison warning.
-            std::ranges::sort(rows, [](KeyView left, KeyView right) {
-                return std::ranges::lexicographical_compare(left, right, std::less<std::byte>{});
-            }, &FreshRow::first);
+            std::ranges::sort(
+                rows,
+                [](KeyView left, KeyView right) {
+                    return std::ranges::lexicographical_compare(left, right,
+                                                                std::less<std::byte>{});
+                },
+                &FreshRow::first);
             auto retained = std::make_unique<std::vector<FreshRow>>(std::move(rows));
             static_cast<void>(
                 execute({OperationKind::put_fresh, {}, {}, {}, {}, std::move(retained)}));
@@ -947,17 +993,20 @@ class NativeUnitStorage {
                       typename MappedTraits::uuids uuids = {},
                       mapped::Access access = mapped::Access::reader,
                       std::optional<PrivateSpaces> overrides = {},
-                      std::shared_ptr<Lease> access_owner = {})
-        : context_(std::make_shared<Context>(std::move(folder), std::move(selected),
-                                             std::move(process), std::move(boot), std::move(uuids),
-                                             access, std::move(overrides), std::move(access_owner))) {}
+                      std::shared_ptr<Lease> access_owner = {},
+                      const mapped::ReadInventory *observed = nullptr)
+        : context_(std::make_shared<Context>(
+              std::move(folder), std::move(selected), std::move(process), std::move(boot),
+              std::move(uuids), access, std::move(overrides), std::move(access_owner),
+              observed)) {}
 
   private:
     template <bool Checked> View capture_latest() const {
-        const auto checked_view = [&](Space space, const std::optional<generations::Checkpoint> &checkpoint) {
-            CheckedBackend reader(Context::template make_base<CheckedBase>(
-                                      std::move(space), context_->reader_proof),
-                                  context_->spec.tree_layout);
+        const auto checked_view = [&](Space space,
+                                      const std::optional<generations::Checkpoint> &checkpoint) {
+            CheckedBackend reader(
+                Context::template make_base<CheckedBase>(std::move(space), context_->reader_proof),
+                context_->spec.tree_layout);
             return View(std::in_place_index<1>,
                         checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest());
         };
@@ -971,7 +1020,8 @@ class NativeUnitStorage {
                 } else {
                     Backend reader(Context::make_base(std::move(space), context_->reader_proof),
                                    context_->spec.tree_layout);
-                    return View(checkpoint ? reader.latest_from_checkpoint(*checkpoint) : reader.latest());
+                    return View(checkpoint ? reader.latest_from_checkpoint(*checkpoint)
+                                           : reader.latest());
                 }
             }();
             context_->check_current();
@@ -1059,7 +1109,7 @@ class NativeUnitStorage {
     }
 
     std::optional<RetainedWriter> take_retained_writer(const Proof &proof,
-                                                      journal::PendingLimits pending_limits = {}) {
+                                                       journal::PendingLimits pending_limits = {}) {
         context_->check_process();
         proof.check_exclusive();
         if (proof.database() != context_->spec.naming.handle.database ||
@@ -1086,9 +1136,9 @@ class NativeUnitStorage {
                     }
                     const auto &anchor = *head.anchor;
                     const auto preceding = anchor.previous();
-                    const auto previous = preceding
-                        ? std::optional(journal::TransactionId::from_uuid(*preceding))
-                        : std::nullopt;
+                    const auto previous =
+                        preceding ? std::optional(journal::TransactionId::from_uuid(*preceding))
+                                  : std::nullopt;
                     auto reader = journal::JournalReader<File>::open(file.pin(), pending_limits);
                     if (reader.latest_commit_follows(
                             journal::JournalPosition::decode(anchor.before()), previous,
@@ -1113,8 +1163,8 @@ class NativeUnitStorage {
     std::unique_ptr<Writer> begin_with(Lease lease, bool retain = false,
                                        std::optional<RetainedWriter> retained = {}) {
         auto proof = lease.proof_handle();
-        return make_writer(std::move(proof), std::make_unique<Lease>(std::move(lease)),
-                           retain, std::move(retained));
+        return make_writer(std::move(proof), std::make_unique<Lease>(std::move(lease)), retain,
+                           std::move(retained));
     }
 
     std::unique_ptr<Writer> begin_borrowing(std::shared_ptr<Proof> proof) {
@@ -1122,8 +1172,8 @@ class NativeUnitStorage {
     }
 
   private:
-    std::unique_ptr<Writer> make_writer(std::shared_ptr<Proof> proof,
-                                        std::unique_ptr<Lease> lease, bool retain = false,
+    std::unique_ptr<Writer> make_writer(std::shared_ptr<Proof> proof, std::unique_ptr<Lease> lease,
+                                        bool retain = false,
                                         std::optional<RetainedWriter> retained = {}) {
         context_->check_current();
         if (!proof) {
@@ -1140,8 +1190,8 @@ class NativeUnitStorage {
         if constexpr (can_retain_writer) {
             if (retain && !context_->private_spaces &&
                 context_->access.load(std::memory_order_acquire) != mapped::Access::rebuilding) {
-                presence->journal = retained ? std::move(retained->journal)
-                                             : std::make_shared<RetainedJournal>();
+                presence->journal =
+                    retained ? std::move(retained->journal) : std::make_shared<RetainedJournal>();
             }
         }
         auto space = retained ? std::optional(std::move(retained->space)) : std::nullopt;
