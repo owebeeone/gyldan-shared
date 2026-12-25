@@ -111,6 +111,20 @@ void structural_registration_precedes_native_publication() {
     settle(child.uuid());
     require(child.concept_of(item) == kind,
             "resolved merge lost its effect");
+    // Every live ancestor is excluded for a multi-parent birth. Registration
+    // must use that Main proof when another handle owns the new child.
+    fixture_phase = "mixed structural birth owned outside Main";
+    auto sibling = root.create_handle(core::HandleMode::overlay);
+    settle(root.uuid());
+    for (const auto mode : {core::HandleMode::overlay, core::HandleMode::cow}) {
+        const auto mixed = child.create_handle(
+            {{child, core::HandleMode::overlay}, {sibling, mode}}, b::TreeLayout{});
+        settle(child.uuid());
+        require(mixed.concept_of(item) == kind, "mixed birth lost its first parent");
+    }
+    require(sibling.children().empty(), "secondary parent adopted a mixed child");
+    root.start_transaction();
+    root.rollback();
 }
 
 void engine_fresh_bootstrap_transactions_child_and_read_only_reopen() {

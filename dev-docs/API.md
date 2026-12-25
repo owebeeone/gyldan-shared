@@ -615,6 +615,17 @@ Main for retirement on each write. Ordinary opens and catch-up retain
 their lifecycle checks. Aborts discard the candidate, and activation
 releases the private writer cache. Historical views keep a separate reader.
 
+Every birth and merge registers an intent in Main under Main's writer.
+An operation that already excludes Main, as a live ancestor or for a schema
+merge, passes those `OrderedLeases` to `StructuralRegistration`. The factory uses that proof and
+acquires Main itself only when the operation holds none.
+
+Lifecycle checks compare Main with the journal observed at open. A child read
+refuses with `files_replaced` or `journal_missing` if Main has changed or
+gone, including a fixed view, because retirement cannot be ruled out. Views
+of Main remain readable. Write admission that meets the same loss also
+retires the session and releases its other writers.
+
 Seal work refers to a mapped context, which owns all its pending jobs.
 Consecutive publications on one mapping share a queue entry. When a
 capacity retry replaces a mapping, the controller drains the queue after

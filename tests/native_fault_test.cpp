@@ -37,6 +37,19 @@ template <class Call> void stale(Call &&call) {
     throw std::runtime_error("stale session accepted a new write capability");
 }
 
+// Every child read checks Main for a delete marker, including fixed views.
+// Losing Main therefore refuses the read with Main's exact identity.
+template <class Call> void lifecycle_refused(s::Refusal expected, c::UnitId main, Call &&call) {
+    try {
+        call();
+    } catch (const s::DatabaseRefused &error) {
+        require(error.reason() == expected && error.unit() == main,
+                "child read reported the wrong Main journal refusal");
+        return;
+    }
+    throw std::runtime_error("child read skipped the lost Main journal");
+}
+
 struct Place {
     std::filesystem::path parent = std::filesystem::temp_directory_path();
     std::filesystem::path path = parent / ("shared-fault-" + s::SystemUuidSource{}.next().text());
@@ -226,6 +239,10 @@ struct Fixture {
             .uuids = {},
             .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
             .options = {gyldan::generations::SegmentSize::smallest().bytes()}};
+        // Ordinary open requires the seeded birth to be registered in Main.
+        context.structural_publication = true;
+        context.settle_publication = true;
+        context.check_access = [](core::Uuid) {};
         Factory factory(std::move(context));
         e::BasicDatabase<Factory> engine(database, factory);
         auto router =
@@ -600,8 +617,14 @@ void admitted_journal_loss_retires_writing_and_keeps_retained_reads(JournalOwner
     stale([&] { target.start_transaction(); });
     stale([&] { static_cast<void>(opened.storage->get_handle("main")); });
     stale([&] { static_cast<void>(target.fixed()); });
+    if (owner == JournalOwner::root) {
+        lifecycle_refused(expected, journal_unit,
+                          [&] { static_cast<void>(writer.get(fixture.item, "payload")); });
+    } else {
+        require(writer.get(fixture.item, "payload") == core::Value::string("pending value"),
+                "retirement lost retained Main reads");
+    }
     require(writer.in_transaction() == core::InTransaction::none &&
-                writer.get(fixture.item, "payload") == core::Value::string("pending value") &&
                 target.get(fixture.item, "payload") == core::Value::string("base") &&
                 fixed.get(fixture.item, "untouched") ==
                     core::Value::string("uncached base property"),
@@ -827,10 +850,20 @@ void journal_change_during_admission(JournalChange change) {
     stale([&] { root.start_transaction(); });
     stale([&] { child.start_transaction(); });
     stale([&] { static_cast<void>(opened.storage->get_handle("main")); });
-    require(fixed.try_get_store("child") == core::Value::string("published") &&
-                retained_writer.in_transaction() == core::InTransaction::none &&
-                retained_writer.try_get_store("pending") == core::Value::boolean(true),
-            "retirement changed a retained view or left another unit's writer active");
+    require(retained_writer.in_transaction() == core::InTransaction::none,
+            "retirement left another unit's writer active");
+    const auto main_lost = change != JournalChange::lost_on_target_reopen &&
+                           change != JournalChange::replaced_on_dependency_reopen;
+    const auto retained = [&](const core::Handle &handle, auto name, const core::Value &value) {
+        if (main_lost && handle.uuid() != root.uuid()) {
+            lifecycle_refused(refused->reason(), root_id,
+                              [&] { static_cast<void>(handle.try_get_store(name)); });
+        } else {
+            require(handle.try_get_store(name) == value, "retirement changed a retained view");
+        }
+    };
+    retained(fixed, "child", core::Value::string("published"));
+    retained(retained_writer, "pending", core::Value::boolean(true));
     if (!missing) {
         const auto &replacement_directory =
             change == JournalChange::replaced_on_dependency_reopen ? fixture.place.path : directory;

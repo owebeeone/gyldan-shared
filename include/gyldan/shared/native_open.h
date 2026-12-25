@@ -328,7 +328,7 @@ class NativeOpen {
                                    .select(DatabaseSelector::by_id(context.database),
                                            context.access, admitted_root_journal())
                                    .root_journal();
-            supplied.retired = [restricted = main_only,
+            supplied.retired = [weak, restricted = main_only,
                                 folder = context.folder, database = context.database,
                                 process = context.process, known,
                                 root = context.root.uuid()](core::Uuid id) {
@@ -340,7 +340,23 @@ class NativeOpen {
                 }
                 // Even a positive observation can be rolled back during data sync.
                 typename Factory::Protocol current(folder, database, root, {{root, known}}, *process);
-                return current.inspect().retiring().contains(id);
+                // Without the observed Main no negative result is available.
+                // An open session must also retire its writers on such a loss.
+                const auto lost = [&](const DatabaseRefused &error) {
+                    if (const auto state = weak.lock(); state && state->exposed) {
+                        throw LostAdmission(error);
+                    }
+                    throw error;
+                };
+                try {
+                    return current.inspect().retiring().contains(id);
+                } catch (const detail::StorageReplaced &error) {
+                    lost(error);
+                } catch (const files::NotFound &) {
+                    lost(DatabaseRefused(Refusal::journal_missing, UnitId::from_uuid(root),
+                                         known.header.file));
+                }
+                std::unreachable();
             };
             supplied.check_access = [retired = supplied.retired](core::Uuid id) {
                 if (retired(id)) {

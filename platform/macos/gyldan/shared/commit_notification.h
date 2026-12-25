@@ -1,17 +1,14 @@
 #pragma once
 #include <gyldan/base/uuid.h>
 
-#if defined(__APPLE__)
 #include <iterator>
 #include <notify.h>
 #include <string>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
-#endif
 
 namespace gyldan::shared::detail {
-#if defined(__APPLE__)
 // Like FSEvents, libnotify uses dispatch and must not run after fork
 // before exec. P_EXEC also covers a library first loaded in the child.
 inline bool can_notify() noexcept {
@@ -45,7 +42,4 @@ inline void notify_commit(const base::Uuid &unit) noexcept {
         // error. Readers retain their periodic reconciliation.
     }
 }
-#else
-inline void notify_commit(const base::Uuid &) noexcept {}
-#endif
 } // namespace gyldan::shared::detail

@@ -227,14 +227,22 @@ class Authority {
             return result;
         }
 
-        Proof for_unit(catalog::UnitId unit) const {
+        std::optional<Proof> find(catalog::UnitId unit) const {
             for (const auto &lease : leases_) {
                 auto proof = lease.proof();
                 if (proof.unit() == unit) {
                     return proof;
                 }
             }
-            throw AuthorityRefused(AuthorityFault::released);
+            return std::nullopt;
+        }
+
+        Proof for_unit(catalog::UnitId unit) const {
+            auto proof = find(unit);
+            if (!proof) {
+                throw AuthorityRefused(AuthorityFault::released);
+            }
+            return std::move(*proof);
         }
 
         Lease take(catalog::UnitId unit) {

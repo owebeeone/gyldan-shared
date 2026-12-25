@@ -691,7 +691,13 @@ class NativeFactory {
                         std::move(journals), *context.process);
     }
 
-    std::function<void(core::Uuid, const core::Record &)>
+    using HeldUnits = typename AuthorityType::OrderedLeases;
+    // An entry is null when that step of the operation needed no other writer.
+    using HeldWriters = std::span<const HeldUnits *const>;
+    using StructuralRegistration =
+        std::function<void(core::Uuid, const core::Record &, HeldWriters)>;
+
+    StructuralRegistration
     reserve_structure(core::Uuid publisher, const detail::StructuralSet &dependencies) const {
         check_write();
         auto protocol = structural_journal();
@@ -699,7 +705,7 @@ class NativeFactory {
             protocol.reserve(dependencies));
         return [factory = *this, publisher, protocol = std::move(protocol),
                 reservation = std::move(reservation), ticket = std::shared_ptr<Registered>{}]
-               (core::Uuid attempt, const core::Record &record) mutable {
+               (core::Uuid attempt, const core::Record &record, HeldWriters writers) mutable {
             if (!reservation) {
                 throw AuthorityRefused(AuthorityFault::released);
             }
@@ -707,8 +713,14 @@ class NativeFactory {
             auto binding = factory.journal_binding(publisher);
             ticket = std::make_shared<Registered>(
                 binding.proof, detail::StructuralIntent::from(publisher, attempt, record));
+            std::optional<Proof> main;
+            for (const auto *held : writers) {
+                if (held && !main) {
+                    main = held->find(catalog::UnitId::from_uuid(factory.root_uuid()));
+                }
+            }
             protocol.register_locked(*reservation, ticket->intent, *ticket->writer,
-                                     factory.state_->context.check_access);
+                                     factory.state_->context.check_access, main);
             {
                 std::lock_guard held(entry->mutex);
                 entry->registered = ticket;

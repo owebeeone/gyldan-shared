@@ -64,7 +64,17 @@ class HeapWorkingSpace {
 
     std::shared_ptr<State> state_;
 
-    explicit HeapWorkingSpace(std::shared_ptr<State> state) : state_(std::move(state)) {}
+    // Pins retain unit access like a mapped context. The static registry holds
+    // only State, so closing the last user still releases the access lease.
+    std::shared_ptr<const void> owner_;
+
+    explicit HeapWorkingSpace(std::shared_ptr<State> state, std::shared_ptr<const void> access = {})
+        : state_(std::move(state)), owner_(state_) {
+        if (access) {
+            owner_ = std::make_shared<std::pair<std::shared_ptr<State>, std::shared_ptr<const void>>>(
+                state_, std::move(access));
+        }
+    }
 
     static std::shared_ptr<State> state(context *pointer) {
         auto &table = registry();
@@ -140,7 +150,8 @@ class HeapWorkingSpace {
 
     template <class Boot, class Uuids>
     static HeapWorkingSpace open(files::MemoryFolder folder, const mapped::UnitSpec &spec,
-                                 mapped::Access access, Boot boot, Uuids) {
+                                 mapped::Access access, Boot boot, Uuids,
+                                 std::shared_ptr<const void> access_lease = {}) {
         const auto physical = journal_identity(folder, spec);
         auto &table = registry();
         std::lock_guard held(table.mutex);
@@ -160,7 +171,7 @@ class HeapWorkingSpace {
             owned->heap.availability() != mapped::Availability::ready) {
             throw mapped::DatabaseRefused(mapped::Refusal::rebuilding);
         }
-        return HeapWorkingSpace(std::move(owned));
+        return HeapWorkingSpace(std::move(owned), std::move(access_lease));
     }
 
     template <class Boot, class Uuids>
@@ -196,7 +207,7 @@ class HeapWorkingSpace {
     }
 
     std::shared_ptr<context> pin() const noexcept {
-        return {state_, context_handle()};
+        return {owner_, context_handle()};
     }
 
     context *context_handle() const noexcept {

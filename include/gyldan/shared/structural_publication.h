@@ -31,8 +31,11 @@ class StructuralJournal {
     File open_file(StructuralId unit, files::FileAccess access = files::FileAccess::read_write) {
         const auto &known = inventory_.at(unit);
         auto file = folder_.open(known.name, {access});
+        if (file.physical() != known.physical) {
+            throw detail::StorageReplaced(known.header.unit, known.header.file);
+        }
         const auto [common, header] = journal::inspect_header(file);
-        if (file.physical() != known.physical || common != known.header ||
+        if (common != known.header ||
             common.database != database_ || common.unit.uuid() != unit ||
             common.role != (unit == main_ ? catalog::FileRole::root_journal
                                           : catalog::FileRole::unit_journal) ||
@@ -150,9 +153,12 @@ class StructuralJournal {
         return {std::move(structural), std::move(held), dependencies};
     }
 
+    // A birth or merge can already exclude Main as a live ancestor. Its caller
+    // supplies that proof. A second native lock would refuse its own operation.
     template <class Check>
     void register_locked(const Reservation &reservation, const StructuralIntent &intent,
-                         const Proof &publisher, Check check_active) {
+                         const Proof &publisher, Check check_active,
+                         const std::optional<Proof> &held_main = {}) {
         const auto structural = reservation.structural.proof();
         structural.check_exclusive();
         if (structural.database() != database_ ||
@@ -172,10 +178,12 @@ class StructuralJournal {
             check_active(id);
         }
         std::optional<Lease> root;
-        if (intent.publisher != main_) {
+        if (intent.publisher != main_ && !held_main) {
             root.emplace(authority_.unit(database_, UnitId::from_uuid(main_)));
         }
-        const auto &proof = root ? root->held_lock() : publisher;
+        const auto &proof = intent.publisher == main_ ? publisher
+                            : held_main               ? *held_main
+                                                      : root->held_lock();
         auto main = stabilize(main_, proof);
         if (std::ranges::any_of(intent.dependencies, [&](auto id) {
                 return main.index.retiring().contains(id);

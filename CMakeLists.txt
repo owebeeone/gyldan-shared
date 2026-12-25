@@ -32,19 +32,26 @@ shared_dependency(gyldan-files gyldan::files GYLDAN_FILES)
 shared_dependency(gyldan-catalog gyldan::catalog GYLDAN_CATALOG)
 shared_dependency(gyldan-journal gyldan::journal GYLDAN_JOURNAL)
 shared_dependency(gyldan-mapped gyldan::mapped GYLDAN_MAPPED)
+# Headers with one include name and a separate implementation per platform.
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(shared_platform macos)
+else()
+    set(shared_platform generic)
+endif()
 add_library(gyldan_shared INTERFACE)
 add_library(gyldan::shared ALIAS gyldan_shared)
 set_target_properties(gyldan_shared PROPERTIES EXPORT_NAME shared)
 target_compile_features(gyldan_shared INTERFACE cxx_std_23)
 target_include_directories(gyldan_shared INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/platform/${shared_platform}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(gyldan_shared INTERFACE Threads::Threads gyldan::engine gyldan::core
     gyldan::generations gyldan::files gyldan::files_native gyldan::catalog gyldan::journal gyldan::mapped)
 if(GYLDAN_SHARED_INSTALL)
     set(package_dir ${CMAKE_INSTALL_DATADIR}/cmake/gyldan-shared)
     install(TARGETS gyldan_shared EXPORT gyldan-shared-targets)
-    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(DIRECTORY include/ platform/${shared_platform}/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     install(EXPORT gyldan-shared-targets NAMESPACE gyldan:: DESTINATION ${package_dir})
     configure_package_config_file(cmake/gyldan-shared-config.cmake.in
         ${PROJECT_BINARY_DIR}/gyldan-shared-config.cmake INSTALL_DESTINATION ${package_dir})
