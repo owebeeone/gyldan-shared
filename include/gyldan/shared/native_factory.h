@@ -531,7 +531,7 @@ class NativeFactory {
         }
 
         std::unique_ptr<Writer> begin() {
-            return begin_admitted({});
+            return begin_admitted(nullptr);
         }
 
       private:
@@ -546,8 +546,7 @@ class NativeFactory {
             }
         }
 
-        std::unique_ptr<Writer> begin_admitted(std::optional<Lease> admitted,
-                                               const Entry *parent = nullptr) {
+        std::unique_ptr<Writer> begin_admitted(Lease *admitted, const Entry *parent = nullptr) {
             core::require_outside_migration_callback();
             if (assessment_) {
                 throw core::StateError(core::StateFault::read_only);
@@ -812,7 +811,7 @@ class NativeFactory {
                 handle.parents.front().uuid() == parent) {
                 if (const auto root = find(parent);
                     root && root->native.spec().naming.handle.parents.empty()) {
-                    return storage.begin_admitted({}, root.get());
+                    return storage.begin_admitted(nullptr, root.get());
                 }
             }
         }
@@ -822,7 +821,8 @@ class NativeFactory {
     auto begin_birth(core::Uuid owner, std::span<const core::Uuid> units) const {
         auto storage = open(owner);
         auto leases = reserve_migration_units(units);
-        auto writer = storage.begin_admitted(leases.take(catalog::UnitId::from_uuid(owner)));
+        auto lease = leases.take(catalog::UnitId::from_uuid(owner));
+        auto writer = storage.begin_admitted(&lease);
         return std::pair(std::move(writer), std::move(leases));
     }
 

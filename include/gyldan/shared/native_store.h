@@ -1194,7 +1194,10 @@ class NativeUnitStorage {
                     retained ? std::move(retained->journal) : std::make_shared<RetainedJournal>();
             }
         }
-        auto space = retained ? std::optional(std::move(retained->space)) : std::nullopt;
+        std::optional<Space> space;
+        if (retained) {
+            space.emplace(std::move(retained->space));
+        }
         {
             std::lock_guard held(context_->active_mutex);
             if (!context_->active_writer.expired()) {

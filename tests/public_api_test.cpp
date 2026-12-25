@@ -81,9 +81,9 @@ struct Fixture {
             .process = process,
             .boot = {},
             .uuids = {},
-            .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process),
-            .options = {gyldan::generations::SegmentSize::smallest().bytes()},
-            .root_unit = c::UnitId::from_uuid(root_id)};
+            .session = std::make_shared<s::SessionControl<>>(s::Access::read_write, process)};
+        context.options.segment_size = gyldan::generations::SegmentSize::smallest().bytes();
+        context.root_unit = c::UnitId::from_uuid(root_id);
         Factory factory(std::move(context));
         e::BasicDatabase<Factory> engine(database, factory);
         auto router =
