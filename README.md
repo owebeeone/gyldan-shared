@@ -44,36 +44,44 @@ caller commit is 2.
 For a hierarchy view, call `storage->handle_relationships()`. Main is first
 and has no parents. Each other row gives a UUID and its ordered parent UUIDs.
 The first parent owns the registration. Catalog headers identify potential
-parents, whose committed registries supply the links. Listing skips retiring
+parents, whose committed registries supply the links. Listing skips deleted
 children and does not open leaf handles or fetch their versions. The result
 is a navigation hint. It holds no leases on the listed children and can
 change between discovery and opening a handle.
 
-## Experimental child retirement
+## Delete a child handle
 
-**Use only on disposable alpha catalogs.** Retirement is irreversible.
-This build keeps every journal and segment. Once a marker exists, closing
-the Main handle and converting the catalog remain blocked, even after all
-owners release the child. Closing the database session still works.
+**Deletion is permanent.** It removes the handle's journal and segments, and
+changes that were not merged elsewhere are lost.
 
 ```cpp
-gyldan::shared::Options options;
-options.enable_handle_retirement = true;
-auto session = gyldan::shared::open("./data", gyldan::shared::Access::read_write, options);
-auto result = session.storage->retire_handle(child_uuid);
+auto session = gyldan::shared::open("./data");
+auto result = session.storage->delete_handle(child_uuid);
+if (result.state == gyldan::shared::HandleState::waiting) {
+    // A reader or writer still has the handle open. Its files go when it closes.
+}
 ```
 
-Use a known child UUID from this database. Release idle wrappers, snapshots
-and cursors when finished. An admitted transaction may finish. New work on a
-retired child fails with `handle_deleted` even in sessions without the option.
-Retry with the same child UUID to obtain the original operation UUID and
-update `result.drained`. A true value reports a successful exclusive lease
-probe at that instant. It gives no permission to remove files.
+- The request is recorded in Main's journal first. From then on every session
+  and process refuses new work on the handle with `handle_deleted`. A
+  transaction already admitted may finish.
+- Files are removed when nobody has the handle open. `delete_handle` tries at
+  once. After that, any writable session finishes the work in the background,
+  including one opened after a crash.
+- Call `delete_handle` again at any time. It returns the original operation ID
+  and the current state.
+- Values already merged into other handles stay there with their history.
+- Main is refused with `main_handle`. A handle with children raises
+  `HandleHasChildren`, which lists them. Delete those first.
+- `handle_state(uuid)` returns `active`, `waiting`, `deleted` or `unknown`.
+  `pending_deletions()` lists handles whose files remain. `unused_handles()`
+  lists handles without children that nobody has open, and needs a writable
+  session. It is a hint, not a reservation.
+- Lock files stay on disk. So does a small record in Main's journal, which
+  keeps the UUID from being used again.
 
-If `RetirementUncertain` is raised, retain the operation ID and retry on the
-same writable catalog. A readable entry in `storage->retirement_markers()`
-already fences access but can still require durable confirmation. A rolled
-back attempt may be replaced by a new operation on retry.
+If `DeletionUncertain` is raised, storage failed before the request was
+confirmed. Retry on the same catalog.
 
 ## Build and consume
 

@@ -37,22 +37,22 @@ for dimensions in product(("main", "sibling"), ("birth", "merge"),
         case(Path(location), *dimensions)
 
 
-def retirement_case(location, action):
-    def retirement(step):
+def deletion_case(location, action):
+    def deletion(step):
         return subprocess.check_output(
             [sys.argv[1], location, "main", "birth", step], text=True, timeout=30
         ).strip()
 
-    retirement("seed")
-    identity = retirement(action)
-    retry = retirement("resume-retirement")
-    assert identity and retry and (identity == retry) == (action == "uncertain-retirement")
-    assert retirement("resume-retirement") == retry
+    deletion("seed")
+    identity = deletion(action)
+    retry = deletion("resume-deletion")
+    assert identity and retry and (identity == retry) == (action == "uncertain-deletion")
+    assert deletion("resume-deletion") == retry
 
 
-for failure in ("uncertain-retirement", "cleaned-retirement"):
+for failure in ("uncertain-deletion", "cleaned-deletion"):
     with tempfile.TemporaryDirectory(prefix="gyldan-uncertain-") as location:
-        retirement_case(location, failure)
+        deletion_case(location, failure)
 
 
 for observation in ("observe-clean", "observe-retain"):

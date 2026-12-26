@@ -653,19 +653,24 @@ class NativeFactory {
         return {};
     }
 
-    core::Uuid retire_handle(core::Uuid unit) const {
+    core::Uuid mark_deleted(core::Uuid unit) const {
         check_write();
-        if (!state_->context.options.enable_handle_retirement) {
-            throw DatabaseRefused(Refusal::unsupported_format, catalog::UnitId::from_uuid(unit));
-        }
-        const auto operation = structural_journal().retire(unit);
+        const auto operation = structural_journal().mark_deleted(unit);
         try {
-            state_->context.observer.reached(Point::retirement_durable, catalog::UnitId::from_uuid(unit));
+            state_->context.observer.reached(Point::deletion_durable, catalog::UnitId::from_uuid(unit));
         } catch (...) {
-            // Delivery of a hint cannot change a confirmed retirement.
+            // Delivery of a hint cannot change a confirmed deletion.
         }
         detail::notify_commit(unit);
         return operation;
+    }
+
+    bool remove_deleted(core::Uuid unit) const {
+        check_write();
+        return structural_journal().remove_deleted(unit, [&] {
+            state_->context.observer.reached(Point::deletion_file_removed,
+                                             catalog::UnitId::from_uuid(unit));
+        });
     }
 
     bool structural_enabled() const {

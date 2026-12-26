@@ -49,8 +49,6 @@ struct Options {
     std::optional<base::TreeLayout> default_tree_layout{};
     core::DecodeLimits replay_decode_limits{};
     journal::PendingLimits journal_pending_limits{};
-    // Alpha opt-in. Fencing is permanent, even though no purge runs yet.
-    bool enable_handle_retirement = false;
 };
 
 enum class CreationWarningCode { refs_directory_durability_unconfirmed };
@@ -155,15 +153,17 @@ enum class Refusal {
     journal_decode_limit,
     unsupported_format,
     handle_deleted,
+    handle_has_children,
+    main_handle,
     boot_unknown
 };
 
-class RetirementUncertain : public std::runtime_error {
+class DeletionUncertain : public std::runtime_error {
   public:
     UnitId unit;
     Uuid operation;
-    RetirementUncertain(UnitId target, Uuid attempt)
-        : std::runtime_error("Retirement outcome uncertain. Retry on the original catalog."),
+    DeletionUncertain(UnitId target, Uuid attempt)
+        : std::runtime_error("Deletion outcome uncertain. Retry on the original catalog."),
           unit(target), operation(attempt) {}
 };
 
@@ -204,6 +204,28 @@ class DatabaseRefused : public std::runtime_error {
     }
 };
 
+// Deletion never cascades. Delete the named handles first.
+class HandleHasChildren : public DatabaseRefused {
+    std::vector<Uuid> children_;
+    std::string message_ = "Delete the child handles first:";
+
+  public:
+    HandleHasChildren(UnitId unit, std::vector<Uuid> children)
+        : DatabaseRefused(Refusal::handle_has_children, unit), children_(std::move(children)) {
+        for (const auto child : children_) {
+            message_ += " " + child.text();
+        }
+    }
+
+    const std::vector<Uuid> &children() const noexcept {
+        return children_;
+    }
+
+    const char *what() const noexcept override {
+        return message_.c_str();
+    }
+};
+
 namespace detail {
 // Physical identity changed after observation, independent of working-set lineage.
 class StorageReplaced : public DatabaseRefused {
@@ -214,7 +236,8 @@ class StorageReplaced : public DatabaseRefused {
 } // namespace detail
 
 enum class Point {
-    retirement_durable,
+    deletion_durable,
+    deletion_file_removed,
     lifecycle_scan_started,
     lifecycle_scan_finished,
     state_built,

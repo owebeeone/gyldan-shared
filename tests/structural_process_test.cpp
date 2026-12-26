@@ -179,7 +179,7 @@ void exercise(Folder folder, std::string_view action, b::Uuid publisher, bool me
         require(protocol.resolve(intent) == expected, "incorrect resolution");
         require(protocol.resolve(intent) == expected, "resolution changed on retry");
         const auto after = open_protocol(folder).load();
-        require(after.pending().empty() && after.blocks(target) == (action != "abort"),
+        require(after.pending().empty() && after.blocks(target) == (action != "abort" && !merge),
                 "resolution left a gap or stale dependency");
         if (action != "abort") {
             after.require_adoptable(intent);
@@ -295,23 +295,23 @@ void concurrent_marker(const std::filesystem::path &path, bool retain) {
         }
     };
     try {
-        protocol.retire(id);
+        protocol.mark_deleted(id);
         throw std::runtime_error("missing sync fault");
-    } catch (const s::RetirementUncertain &uncertain) {
+    } catch (const s::DeletionUncertain &uncertain) {
         require(observed, "concurrent reader missed provisional marker");
         ObservedFile::fail_after_append = false;
         ObservedFile::prevent_cleanup = false;
         const auto settled = protocol.load();
         if (retain) {
-            require(protocol.inspect(Protocol::Evidence::checkpointed).retiring().at(id) ==
-                        uncertain.operation && settled.retiring().at(id) == uncertain.operation &&
-                        protocol.retire(id) == uncertain.operation,
+            require(protocol.inspect(Protocol::Evidence::checkpointed).deletions().at(id).operation ==
+                        uncertain.operation && settled.deletions().at(id).operation == uncertain.operation &&
+                        protocol.mark_deleted(id) == uncertain.operation,
                     "recovered marker changed identity");
             require(during->storage->get_handle("main").children().empty() &&
                         reader.storage->get_handle("main").children().empty(),
                     "recovered marker lost fence");
         } else {
-            require(settled.retiring().empty(), "rollback left marker");
+            require(settled.deletions().empty(), "rollback left marker");
             require(cached.version() == version, "poll drained a live child");
             require(during->storage->get_handle("main").child_by_id(id).version() == version,
                     "open cached a rolled-back marker");
@@ -333,7 +333,7 @@ int main(int argc, char **argv) {
             create(folder, main_id);
             create(folder, sibling);
             create(folder, target);
-        } else if (action == "uncertain-retirement" || action == "cleaned-retirement") {
+        } else if (action == "uncertain-deletion" || action == "cleaned-deletion") {
             auto protocol = open_protocol(folder);
             const auto first = core::ChangeNumber::first();
             const auto base = core::Version::compose({main_id, first});
@@ -342,24 +342,24 @@ int main(int argc, char **argv) {
             protocol.publish(main_id, attempt, records, core::Commits::make({}, first, {}, {}),
                              [](auto) {}, [] {}, [](auto) {});
             ObservedFile::fail_after_append = true;
-            ObservedFile::prevent_cleanup = action == "uncertain-retirement";
+            ObservedFile::prevent_cleanup = action == "uncertain-deletion";
             try {
-                protocol.retire(target);
-                throw std::runtime_error("sync failure reported retirement success");
-            } catch (const s::RetirementUncertain &error) {
+                protocol.mark_deleted(target);
+                throw std::runtime_error("sync failure reported deletion success");
+            } catch (const s::DeletionUncertain &error) {
                 if (ObservedFile::prevent_cleanup) {
-                    require(protocol.inspect().retiring().at(target) == error.operation,
+                    require(protocol.inspect().deletions().at(target).operation == error.operation,
                             "readable marker failed to fence the target");
                 } else {
-                    require(protocol.inspect().retiring().empty(),
+                    require(protocol.inspect().deletions().empty(),
                             "cleaned attempt left a phantom marker");
                 }
                 std::cout << error.operation.text() << '\n';
             }
-        } else if (action == "resume-retirement") {
+        } else if (action == "resume-deletion") {
             auto protocol = open_protocol(folder);
-            const auto operation = protocol.retire(target);
-            require(protocol.load().retiring().at(target) == operation,
+            const auto operation = protocol.mark_deleted(target);
+            require(protocol.load().deletions().at(target).operation == operation,
                     "takeover lost the protected marker");
             std::cout << operation.text() << '\n';
         } else {

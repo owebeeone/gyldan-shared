@@ -96,20 +96,32 @@ try:
         holder = None
         run("verify-mapping", case)
     for race in ("close", "held"):
-        case = at / ("retire-" + race)
+        case = at / ("delete-" + race)
         (case / ".gyldan").mkdir(parents=True)
         run("seed", case)
-        holder = spawn("retire-" + race, case)
+        holder = spawn("delete-" + race, case)
         ready(holder)
         if race == "close":
-            run("retire-busy", case)
+            run("delete-busy", case)
         else:
-            finish(spawn("retire-crash", case), expected=91)
-            run("retire-waiting", case)
+            finish(spawn("delete-crash", case), expected=91)
+            run("delete-waiting", case)
         finish(holder, "release\n")
         holder = None
         if race == "held":
-            run("retire-drained", case)
+            run("delete-drained", case)
+    for crash in ("crash", "crash-removing"):
+        case = at / ("delete-" + crash)
+        (case / ".gyldan").mkdir(parents=True)
+        run("seed", case)
+        finish(spawn("delete-" + crash, case), expected=91)
+        run("delete-drained", case)
+        run("delete-drained", case)
+    case = at / "merge-deleted"
+    (case / ".gyldan").mkdir(parents=True)
+    run("seed", case)
+    finish(spawn("merge-crash", case), expected=91)
+    run("merge-recover", case)
     case = at / "migration-reservation"
     (case / ".gyldan").mkdir(parents=True)
     run("seed", case)

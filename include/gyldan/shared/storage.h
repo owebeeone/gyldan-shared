@@ -44,10 +44,13 @@ using PhysicalFile = files::PhysicalFile;
 using CatalogReplacementRefused = catalog::ReplacementRefused;
 using CatalogLookupState = catalog::LookupState;
 
-struct Retirement {
+enum class HandleState { active, waiting, deleted, unknown };
+
+// Waiting means that the handle is permanently refused everywhere, but an
+// open reader or writer still holds its files. Writable sessions finish it.
+struct Deletion {
     Uuid operation;
-    // A point-in-time exclusive lease probe. Never authorizes removal.
-    bool drained;
+    HandleState state;
 };
 
 // A navigation hint, never a lease on a unit. The first parent owns the
@@ -70,8 +73,10 @@ class Storage {
         // (ENG-48): its switch and counters.
         std::shared_ptr<engine::read_index::ReadIndex> read_index{};
         std::function<engine::StructuralAudit(const std::vector<Uuid> &)> audit{};
-        std::function<Retirement(Uuid)> retire{};
-        std::function<std::map<Uuid, Uuid>()> markers{};
+        std::function<Deletion(Uuid)> delete_handle{};
+        std::function<HandleState(Uuid)> handle_state{};
+        std::function<std::map<Uuid, Uuid>()> pending_deletions{};
+        std::function<std::vector<Uuid>()> unused_handles{};
         std::shared_ptr<void> reconciliation{};
         std::function<std::vector<HandleRelationship>()> relationships{};
     };
@@ -128,6 +133,13 @@ class Storage {
         if (services_->check) {
             services_->check();
         }
+    }
+
+    template <class Service> static const Service &required(const Service &service) {
+        if (!service) {
+            throw DatabaseRefused(Refusal::unsupported_format);
+        }
+        return service;
     }
 
   public:
@@ -191,23 +203,30 @@ class Storage {
         return services_->audit(scope);
     }
 
-    // Explicit, irreversible alpha operation on this database only.
-    // Retry with the same child UUID to resolve uncertainty or observe drain.
-    Retirement retire_handle(Uuid child) {
+    // Irreversible. Deletes one handle and its files, never its children.
+    // Repeat with the same UUID to finish, or to learn an uncertain outcome.
+    Deletion delete_handle(Uuid handle) {
         check_access();
-        if (!services_->retire) {
-            throw DatabaseRefused(Refusal::unsupported_format);
-        }
-        return services_->retire(child);
+        return required(services_->delete_handle)(handle);
     }
 
-    // Readable markers fence admission even before writable confirmation.
-    std::map<Uuid, Uuid> retirement_markers() const {
+    // Main answers this. It works after the handle's files are gone.
+    HandleState handle_state(Uuid handle) const {
         check_access();
-        if (!services_->markers) {
-            throw DatabaseRefused(Refusal::unsupported_format);
-        }
-        return services_->markers();
+        return required(services_->handle_state)(handle);
+    }
+
+    // Deleted handles whose files are not all removed, by operation.
+    std::map<Uuid, Uuid> pending_deletions() const {
+        check_access();
+        return required(services_->pending_deletions)();
+    }
+
+    // A hint for housekeeping: handles with no children that nothing has open
+    // now, this session included. It reserves nothing.
+    std::vector<Uuid> unused_handles() const {
+        check_access();
+        return required(services_->unused_handles)();
     }
 
     std::vector<HandleRelationship> handle_relationships() const {

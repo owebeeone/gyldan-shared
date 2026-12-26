@@ -139,7 +139,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
             }
         }
 
-        const auto retired = factory.structural_journal().inspect().retiring();
+        const auto deleted = factory.structural_journal().inspect().deletions();
         std::vector<HandleRelationship> result{{root, {}}};
         std::set<Uuid> seen{root};
         for (std::size_t i = 0; i < result.size(); ++i) {
@@ -149,7 +149,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
             }
             auto view = factory.open(id).latest_checked();
             for (const auto child : Metadata::children_metadata(view).children) {
-                if (retired.contains(child)) {
+                if (deleted.contains(child)) {
                     continue;
                 }
                 auto definition = Metadata::child_definition(view, child);
@@ -221,21 +221,74 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto read_index = engine.read_index_owner();
         auto core = engine.open(std::move(uuids), std::move(router),
                                 factory.control()->guard(ViewUse::retained));
-        const auto markers = [factory] {
-            return factory.structural_journal().inspect().retiring();
-        };
         auto drain = [factory, engine](Uuid id) mutable {
             engine.drain_unit(id);
         };
-        auto poll = [factory, drain]() mutable {
+        // Marked handles whose files this process has not yet seen gone. Both
+        // the caller and the worker finish them, so one pass runs at a time.
+        struct Unfinished {
+            std::mutex mutex;
+            std::set<Uuid> units;
+            std::set<Uuid> finished;
+        };
+        auto unfinished = std::make_shared<Unfinished>();
+        const bool writable = factory.control()->access() == Access::read_write;
+        auto finish = [factory, drain, unfinished](Uuid id) mutable {
+            std::lock_guard held(unfinished->mutex);
+            if (unfinished->finished.contains(id)) {
+                return true;
+            }
+            unfinished->units.insert(id);
+            try {
+                drain(id);
+                if (factory.remove_deleted(id)) {
+                    unfinished->units.erase(id);
+                    unfinished->finished.insert(id);
+                    return true;
+                }
+            } catch (...) {
+                // The mark is durable. No later failure may relabel it as
+                // refused, and every later pass starts again from Main.
+            }
+            return false;
+        };
+        auto resume = [factory, unfinished, finish](const auto &deletions) mutable {
+            std::set<Uuid> units;
+            {
+                std::lock_guard held(unfinished->mutex);
+                for (const auto &[id, deletion] : deletions) {
+                    if (!unfinished->finished.contains(id)) {
+                        units.insert(id);
+                    }
+                }
+            }
+            if (units.empty()) {
+                return;
+            }
+            const auto selected = factory.structural_journal().select();
+            for (const auto id : units) {
+                if (Factory::Protocol::has_files(selected, id)) {
+                    finish(id);
+                } else {
+                    std::lock_guard held(unfinished->mutex);
+                    unfinished->units.erase(id);
+                    unfinished->finished.insert(id);
+                }
+            }
+        };
+        auto poll = [factory, drain, writable, unfinished, resume]() mutable {
             const auto opened = factory.opened();
-            if (opened.size() <= 1) {
+            const bool waiting = writable && [&] {
+                std::lock_guard held(unfinished->mutex);
+                return !unfinished->units.empty();
+            }();
+            if (opened.size() <= 1 && !waiting) {
                 return;
             }
             auto journal = factory.structural_journal();
-            const auto pending = journal.inspect(decltype(journal)::Evidence::checkpointed).retiring();
+            const auto index = journal.inspect(decltype(journal)::Evidence::checkpointed);
             for (const auto &entry : opened) {
-                if (pending.contains(entry.unit.uuid())) {
+                if (index.deleted(entry.unit.uuid())) {
                     try {
                         drain(entry.unit.uuid());
                     } catch (const core::WriterBusy &) {
@@ -243,22 +296,76 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
                     }
                 }
             }
+            if (writable) {
+                resume(index.deletions());
+            }
         };
+        if (writable) {
+            try {
+                // Finish what an earlier process left behind.
+                auto journal = factory.structural_journal();
+                resume(journal.inspect(decltype(journal)::Evidence::checkpointed).deletions());
+            } catch (...) {
+                // Leftover garbage never prevents an open.
+            }
+        }
         auto worker = std::make_shared<database_detail::Reconciliation<Process>>(process,
                                                                                 std::move(poll));
-        auto retire = [factory, drain, folder, process, database](Uuid id) mutable {
-            const auto operation = factory.retire_handle(id);
-            try {
-                drain(id);
-                AuthorityType locks(folder, *process);
-                const auto unit = UnitId::from_uuid(id);
-                auto access = locks.access(database, unit, files::LockHold::alone);
-                auto writer = locks.unit(database, unit);
-                return Retirement{operation, true};
-            } catch (...) {
-                // No post-commit failure may relabel a marker as refused.
-                return Retirement{operation, false};
+        auto remove = [factory, finish](Uuid id) mutable {
+            const auto operation = factory.mark_deleted(id);
+            return Deletion{operation, finish(id) ? HandleState::deleted : HandleState::waiting};
+        };
+        auto pending = [factory] {
+            std::map<Uuid, Uuid> result;
+            const auto journal = factory.structural_journal();
+            const auto index = factory.structural_journal().inspect();
+            if (index.deletions().empty()) {
+                return result;
             }
+            const auto selected = journal.select(factory.control()->access());
+            for (const auto &[id, deletion] : index.deletions()) {
+                if (Factory::Protocol::has_files(selected, id)) {
+                    result.emplace(id, deletion.operation);
+                }
+            }
+            return result;
+        };
+        auto state = [factory](Uuid id) {
+            auto journal = factory.structural_journal();
+            const auto index = journal.inspect();
+            if (index.deleted(id)) {
+                return Factory::Protocol::has_files(
+                           journal.select(factory.control()->access()), id)
+                           ? HandleState::waiting
+                           : HandleState::deleted;
+            }
+            return id == factory.root_uuid() || index.birth(id) ? HandleState::active
+                                                                : HandleState::unknown;
+        };
+        auto unused = [factory, folder, process, database] {
+            const auto rows = relationships(factory, folder, database);
+            std::set<Uuid> parents{factory.root_uuid()};
+            for (const auto &row : rows) {
+                parents.insert(row.parents.begin(), row.parents.end());
+            }
+            AuthorityType locks(folder, *process);
+            std::vector<Uuid> result;
+            for (const auto &row : rows) {
+                if (parents.contains(row.id)) {
+                    continue;
+                }
+                try {
+                    const auto unit = UnitId::from_uuid(row.id);
+                    static_cast<void>(locks.access(database, unit, files::LockHold::alone));
+                    result.push_back(row.id);
+                } catch (const core::WriterBusy &) {
+                } catch (const DatabaseRefused &error) {
+                    if (error.reason() != Refusal::busy) {
+                        throw;
+                    }
+                }
+            }
+            return result;
         };
         auto list = [factory, folder, database] {
             return relationships(factory, folder, database);
@@ -266,8 +373,12 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         auto supported =
             services(factory, std::move(folder), database, std::move(authority), std::move(process),
                      std::move(sealing), std::move(logging), std::move(read_index), options);
-        supported.retire = std::move(retire);
-        supported.markers = markers;
+        if (writable) {
+            supported.unused_handles = std::move(unused);
+        }
+        supported.delete_handle = std::move(remove);
+        supported.handle_state = std::move(state);
+        supported.pending_deletions = std::move(pending);
         supported.reconciliation = std::move(worker);
         supported.relationships = std::move(list);
         supported.audit = [engine = std::move(engine)](const std::vector<Uuid> &scope) {

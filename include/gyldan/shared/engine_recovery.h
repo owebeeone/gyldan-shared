@@ -39,6 +39,7 @@ template <class Factory> class EngineRecoveryReceiver {
     std::optional<RecoveryAnchor> represented_;
     JournalPublication cursor_;
     core::DecodeLimits limits_;
+    std::shared_ptr<const detail::StructuralIndex> lifecycle_;
     std::optional<journal::TransactionId> represented_input_;
     std::optional<journal::TransactionId> last_preflight_;
 
@@ -66,6 +67,10 @@ template <class Factory> class EngineRecoveryReceiver {
     }
 
     bool witnessed(core::LayerChange point) const {
+        // The replay plan checked Main's evidence for a deleted source.
+        if (lifecycle_ && lifecycle_->deleted(point.handle)) {
+            return true;
+        }
         const auto found = frontiers_.find(point.handle);
         return found != frontiers_.end() && point.change >= found->second.first &&
                point.change <= found->second.last;
@@ -170,11 +175,13 @@ template <class Factory> class EngineRecoveryReceiver {
         Database database, Storage storage, View captured, UnitId unit, JournalPublication initial,
         typename Database::ReplayMode mode,
         typename Database::ChildReplayPolicy children = Database::ChildReplayPolicy::adoption_only,
-        core::DecodeLimits limits = {})
+        core::DecodeLimits limits = {},
+        std::shared_ptr<const detail::StructuralIndex> lifecycle = {})
         : storage_(std::move(storage)), captured_(std::move(captured)), unit_(unit),
           database_(database.uuid()), mode_(mode),
           receiver_(std::move(database), NativeMarkEncoding{}, mode, children),
-          cursor_(std::move(initial)), limits_(limits) {
+          cursor_(std::move(initial)), limits_(limits),
+          lifecycle_(std::move(lifecycle)) {
         if (!captured_.empty()) {
             descriptor_ = engine::UnitMetadata<Storage>::require(captured_);
             if (descriptor_->database_uuid != database_ ||

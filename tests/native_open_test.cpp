@@ -561,7 +561,7 @@ void normal_lifecycle_recovery() {
             auto writer = Writer::open(fixture.folder.open(info.name), lease.held_lock(), *fixture.process,
                                        Reopen{&fixture.folder, info.name});
             auto tx = writer.begin(j::TransactionId::from_uuid(f::SystemUuidSource{}.next()));
-            tx.commit(d::StructuralIndex::retirement(leaf, operation));
+            tx.commit(d::StructuralIndex::deletion(leaf, operation, {}));
         }
         require(cached.children().empty(), "cached negative survived a new marker");
         try {
@@ -584,7 +584,7 @@ void normal_lifecycle_recovery() {
         } catch (const s::DatabaseRefused &error) {
             require(error.reason() == s::Refusal::handle_deleted, "wrong retirement refusal");
         }
-        require(result.factory.structural_journal().inspect().retiring().at(leaf) == operation,
+        require(result.factory.structural_journal().inspect().deletions().at(leaf).operation == operation,
                 "lost retirement identity");
     }
     fixture_phase = "rebuild survivor from journals alone";

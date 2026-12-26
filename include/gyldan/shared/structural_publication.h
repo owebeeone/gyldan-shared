@@ -1,7 +1,7 @@
 #pragma once
 #include <gyldan/shared/structural_index.h>
 #include <gyldan/shared/unit_files.h>
-#include <gyldan/shared/native_replay.h>
+#include <gyldan/shared/native_replay_plan.h>
 
 namespace gyldan::shared::detail {
 // The provider pins the catalog and supplies the full validated inventory.
@@ -186,7 +186,7 @@ class StructuralJournal {
                                                       : root->held_lock();
         auto main = stabilize(main_, proof);
         if (std::ranges::any_of(intent.dependencies, [&](auto id) {
-                return main.index.retiring().contains(id);
+                return main.index.deleted(id);
             })) {
             throw DatabaseRefused(Refusal::handle_deleted, UnitId::from_uuid(intent.publisher));
         }
@@ -223,7 +223,7 @@ class StructuralJournal {
         // An unprotected suffix can fence access, but cannot justify permanent
         // local eviction. On a racing append defer eviction until a later poll.
         // This read-only proof never authorizes a namespace mutation.
-        if (evidence == Evidence::checkpointed && !index.retiring().empty() &&
+        if (evidence == Evidence::checkpointed && !index.deletions().empty() &&
             (!latest.previous || !reader.latest_commit_follows(
                 previous.before, previous.previous, *latest.previous, latest.before))) {
             throw DatabaseRefused(Refusal::not_trusted, UnitId::from_uuid(main_));
@@ -231,47 +231,132 @@ class StructuralJournal {
         return index;
     }
 
-    // Both close and retirement take structural authority before Main's
+    using Selection = DiscoverySelection<Folder>;
+
+    Selection select(Access access = Access::read_write) const {
+        auto selected = Discovery(folder_).select(DatabaseSelector::by_id(database_), access);
+        const auto root = selected.root_journal();
+        const auto &known = inventory_.at(main_);
+        if (root.physical != known.physical || root.header != known.header) {
+            throw DatabaseRefused(Refusal::files_replaced, root.header.unit);
+        }
+        return selected;
+    }
+
+    static bool has_files(const Selection &selected, StructuralId unit) {
+        return std::ranges::any_of(selected.database().files(), [&](const auto &file) {
+            return file.header.unit.uuid() == unit;
+        });
+    }
+
+    // Both close and deletion take structural authority before Main's
     // writer. The closer retains this lease until publication or rollback.
     Lease reserve_close() {
         auto held = authority_.structural(database_);
-        if (!inspect().retiring().empty()) {
-            throw DatabaseRefused(Refusal::busy, UnitId::from_uuid(main_));
+        const auto index = inspect();
+        if (!index.deletions().empty()) {
+            const auto selected = select();
+            for (const auto &[unit, deletion] : index.deletions()) {
+                if (has_files(selected, unit)) {
+                    throw DatabaseRefused(Refusal::busy, UnitId::from_uuid(unit));
+                }
+            }
         }
         return held;
     }
 
-    StructuralId retire(StructuralId target) {
+  private:
+    // The deleted journal is the only source of these frontiers. Main keeps
+    // the ones that surviving merges need before anything can be removed.
+    DeletedObservations observations(StructuralId target, const Selection &selected,
+                                     const StructuralIndex &index) {
+        DeletedObservations result;
+        const auto named = index.named_changes(target);
+        if (named.empty()) {
+            return result;
+        }
+        const auto unit = UnitId::from_uuid(target);
+        NativeReplaySeeds seeds;
+        seeds.structural = std::make_shared<const StructuralIndex>(index);
+        for (const auto change : named) {
+            seeds.observe.emplace(unit, change);
+        }
+        const auto lookup = [&](UnitId wanted) {
+            auto journal = selected.journal_chain(wanted).front().journal;
+            return NativeReplayInput<File>{
+                std::move(journal), open_file(wanted.uuid(), files::FileAccess::read_only)};
+        };
+        const auto dependencies = [](const auto &header) {
+            return engine::replay_dependencies(header);
+        };
+        NativeReplayPlan plan(UnitId::from_uuid(main_), std::span<const UnitId>{}, lookup,
+                              dependencies, std::move(seeds));
+        plan.validate();
+        for (const auto change : named) {
+            result.emplace(change, plan.observations(unit, change));
+        }
+        return result;
+    }
+
+  public:
+    // Permanently fence a handle. Its files become garbage, but only remove
+    // may take them away, after every reader and writer has released them.
+    // A publication whose last step met a busy lock stays pending in Main,
+    // though its outcome is already durable. Finish those left by any session.
+    void settle() {
+        const auto pending = inspect().pending();
+        if (pending.empty()) {
+            return;
+        }
+        const auto selected = select();
+        for (const auto &intent : pending) {
+            inventory_.insert_or_assign(
+                intent.publisher,
+                selected.journal_chain(UnitId::from_uuid(intent.publisher)).front().journal);
+        }
+        for (const auto &intent : pending) {
+            static_cast<void>(resolve(intent));
+        }
+    }
+
+    StructuralId mark_deleted(StructuralId target) {
         const auto unit = UnitId::from_uuid(target);
         if (target == main_) {
-            throw DatabaseRefused(Refusal::lineage_mismatch, unit);
+            throw DatabaseRefused(Refusal::main_handle, unit);
         }
+        settle();
         auto structural = authority_.structural(database_);
         auto gate = authority_.admission(database_, unit);
         auto lease = authority_.unit(database_, UnitId::from_uuid(main_));
         auto main = stabilize(main_, lease.held_lock());
-        const auto &markers = main.index.retiring();
-        if (const auto found = markers.find(target); found != markers.end()) {
-            return found->second;
+        if (const auto *found = main.index.deletion_of(target)) {
+            return found->operation;
         }
         if (main.closed) {
             throw core::StateError(core::StateFault::closed_handle);
-        }
-        if (!main.index.pending().empty() || main.index.blocks(target)) {
-            throw DatabaseRefused(Refusal::busy, unit);
         }
         const auto birth = main.index.birth(target);
         if (!birth) {
             throw core::KeyError(core::KeyFault::unknown_instance);
         }
+        const auto selected = select();
+        auto children = main.index.dependents(target);
+        for (const auto &[id, deletion] : main.index.deletions()) {
+            // A reader of a waiting child can still use this handle's files.
+            if (std::ranges::any_of(deletion.links, [&](const auto &link) {
+                    return link.parent == target;
+                }) && has_files(selected, id)) {
+                children.insert(id);
+            }
+        }
+        if (!children.empty()) {
+            throw HandleHasChildren(unit, {children.begin(), children.end()});
+        }
+        if (!main.index.pending().empty() || main.index.blocks(target)) {
+            throw DatabaseRefused(Refusal::busy, unit);
+        }
         // Validate every publisher, including journals absent from the
         // Engine cache. No new dependency can register during this scan.
-        auto selected = Discovery(folder_).select(DatabaseSelector::by_id(database_));
-        const auto root = selected.root_journal();
-        if (root.physical != inventory_.at(main_).physical ||
-            root.header != inventory_.at(main_).header) {
-            throw DatabaseRefused(Refusal::files_replaced, root.header.unit);
-        }
         const auto journal = selected.journal_chain(unit).front().journal;
         const auto header = core::Record::decode(birth->header);
         std::vector<UnitId> parents;
@@ -282,7 +367,8 @@ class StructuralJournal {
             throw DatabaseRefused(Refusal::lineage_mismatch, unit);
         }
         for (const auto &item : selected.database().files()) {
-            if (item.header.role != catalog::FileRole::unit_journal) {
+            if (item.header.role != catalog::FileRole::unit_journal ||
+                main.index.deleted(item.header.unit.uuid())) {
                 continue;
             }
             const auto owner = item.header.unit;
@@ -294,15 +380,68 @@ class StructuralJournal {
             main.publications.insert(other.publications.begin(), other.publications.end());
         }
         main.index.verify_publications(main.publications);
+        const auto evidence = observations(target, selected, main.index);
         const auto operation = files::SystemUuidSource{}.next();
         auto current = writer(main_, lease.held_lock());
         auto tx = current.begin(journal::TransactionId::from_uuid(files::SystemUuidSource{}.next()));
         try {
-            tx.commit(StructuralIndex::retirement(target, operation));
+            tx.commit(StructuralIndex::deletion(target, operation, evidence));
         } catch (...) {
-            std::throw_with_nested(RetirementUncertain(unit, operation));
+            std::throw_with_nested(DeletionUncertain(unit, operation));
         }
         return operation;
+    }
+
+    // Main's protected mark is the only authority to remove these files, and
+    // a validated header is the only proof of ownership. Lock files stay.
+    // Returns false while another reader, writer or remover holds the handle.
+    template <class Observe> bool remove_deleted(StructuralId target, Observe observe) {
+        const auto unit = UnitId::from_uuid(target);
+        if (target == main_) {
+            throw DatabaseRefused(Refusal::main_handle, unit);
+        }
+        std::vector<Lease> held;
+        std::optional<typename AuthorityType::OrderedLeases> leases;
+        try {
+            held.push_back(authority_.admission(database_, unit));
+            held.push_back(authority_.access(database_, unit, files::LockHold::alone));
+            leases.emplace(writers(target));
+            held.push_back(authority_.unit(database_, unit, catalog::LockPurpose::seal_job));
+            held.push_back(authority_.unit(database_, unit, catalog::LockPurpose::maintenance));
+        } catch (const core::WriterBusy &) {
+            return false;
+        } catch (const DatabaseRefused &error) {
+            if (error.reason() != Refusal::busy) {
+                throw;
+            }
+            return false;
+        }
+        const auto main = stabilize(main_, leases->for_unit(UnitId::from_uuid(main_)));
+        if (!main.index.deleted(target)) {
+            throw DatabaseRefused(Refusal::busy, unit);
+        }
+        const auto selected = select();
+        std::vector<catalog::KnownFile> owned;
+        for (const auto &file : selected.database().files()) {
+            if (file.header.unit == unit) {
+                owned.push_back(file);
+            }
+        }
+        // A remaining journal keeps partly removed files recognizable.
+        std::ranges::stable_partition(owned, [](const auto &file) {
+            return file.header.role != catalog::FileRole::unit_journal;
+        });
+        for (const auto &file : owned) {
+            for (const auto &lease : held) {
+                lease.proof().check_exclusive();
+            }
+            if (folder_.physical(file.name) != file.physical) {
+                throw DatabaseRefused(Refusal::files_replaced, unit, file.header.file);
+            }
+            static_cast<void>(folder_.remove(file.name));
+            observe();
+        }
+        return !has_files(select(), target);
     }
 
     StructuralIndex load() {

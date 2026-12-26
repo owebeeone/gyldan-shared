@@ -266,11 +266,9 @@ class NativeOpen {
                     index = inspect();
                 }
             }
-            for (const auto &[id, operation] : index.retiring()) {
-                if (id == context.root.uuid()) {
-                    throw DatabaseRefused(Refusal::journal_invalid, context.root);
-                }
-                static_cast<void>(selected.journal_chain(UnitId::from_uuid(id)));
+            // A deleted handle's files can already be missing or incomplete.
+            if (index.deleted(context.root.uuid())) {
+                throw DatabaseRefused(Refusal::journal_invalid, context.root);
             }
             return std::make_shared<const Index>(std::move(index));
         }
@@ -349,7 +347,7 @@ class NativeOpen {
                     throw error;
                 };
                 try {
-                    return current.inspect().retiring().contains(id);
+                    return current.inspect().deleted(id);
                 } catch (const detail::StorageReplaced &error) {
                     lost(error);
                 } catch (const files::NotFound &) {
@@ -1283,7 +1281,8 @@ class NativeOpen {
                 Receiver checking(owner(unit, storage, captured, *factory), storage, captured, unit,
                                   {saved ? saved->before : input.beginning_position(),
                                    saved ? saved->previous : std::nullopt},
-                                  mode);
+                                  mode, Engine::ChildReplayPolicy::adoption_only, {},
+                                  inspect_lifecycle());
                 unchanged = preflight(input, saved, checking);
             }
             if (saved && unchanged) {
@@ -1338,7 +1337,7 @@ class NativeOpen {
                               {saved ? saved->before : input.beginning_position(),
                                saved ? saved->previous : std::nullopt},
                               mode, Engine::ChildReplayPolicy::adoption_only,
-                              context.options.replay_decode_limits);
+                              context.options.replay_decode_limits, inspect_lifecycle());
             ObservedReceiver observed{*this, unit, receiver};
             const auto recovered = catch_up(input, saved, observed);
             static_cast<void>(receiver.finish());

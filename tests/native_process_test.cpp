@@ -310,22 +310,20 @@ struct CrashTraits : s::DiskTraits {
     using watch = CrashWatch;
 };
 
-void retirement_process(const std::filesystem::path &at, std::string_view action) {
+void deletion_process(const std::filesystem::path &at, std::string_view action) {
     native_process_stage = "retirement and close takeover";
     s::Sources<CrashTraits> sources{};
     const auto watch = sources.watch.state;
     f::DiskFolders folders;
-    s::Options options;
-    options.enable_handle_retirement = true;
     auto opened = s::Database<CrashTraits>::open(folders, s::FolderPath::from_native(at),
-                                                 s::Access::read_write, options, std::move(sources));
+                                                 s::Access::read_write, {}, std::move(sources));
     auto root = opened.storage->get_handle("main");
-    if (action == "retire-close") {
+    if (action == "delete-close") {
         watch->point = s::Point::state_built;
         watch->pause = true;
         watch->armed = true;
         root.close();
-    } else if (action == "retire-held") {
+    } else if (action == "delete-held") {
         auto child = root.children().at(0);
         const auto id = child.uuid();
         await_release();
@@ -336,27 +334,88 @@ void retirement_process(const std::filesystem::path &at, std::string_view action
         } catch (const s::DatabaseRefused &error) {
             require(error.reason() == s::Refusal::handle_deleted, "wrong cached refusal");
         }
-        require(opened.storage->retirement_markers().contains(id), "missing durable marker");
-    } else if (action == "retire-crash" || action == "retire-busy") {
+        require(opened.storage->pending_deletions().contains(id), "missing durable marker");
+    } else if (action == "delete-crash" || action == "delete-busy") {
         const auto id = root.children().at(0).uuid();
-        watch->point = s::Point::retirement_durable;
-        watch->armed = action == "retire-crash";
+        watch->point = s::Point::deletion_durable;
+        watch->armed = action == "delete-crash";
         try {
-            opened.storage->retire_handle(id);
+            opened.storage->delete_handle(id);
             throw std::runtime_error("unexpected successful retirement");
         } catch (const s::DatabaseRefused &error) {
-            require(action == "retire-busy" && error.reason() == s::Refusal::busy,
+            require(action == "delete-busy" && error.reason() == s::Refusal::busy,
                     "retirement did not contend with Main close");
         }
-        require(opened.storage->retirement_markers().empty(), "busy retirement set a marker");
-    } else {
-        const auto markers = opened.storage->retirement_markers();
+        require(opened.storage->pending_deletions().empty(), "busy retirement set a marker");
+    } else if (action == "delete-crash-removing") {
+        // The first file is gone, and the journal still identifies the rest.
+        const auto id = root.children().at(0).uuid();
+        watch->point = s::Point::deletion_file_removed;
+        watch->armed = true;
+        opened.storage->delete_handle(id);
+        throw std::runtime_error("deletion missed its crash point");
+    } else if (action == "delete-waiting") {
+        const auto markers = opened.storage->pending_deletions();
         require(markers.size() == 1 && root.children().empty(), "reopen missed marker");
         const auto [id, operation] = *markers.begin();
-        auto retry = opened.storage->retire_handle(id);
-        require(retry.operation == operation && retry.drained == (action == "retire-drained"),
-                "wrong operation or cross-process drain state");
+        const auto retry = opened.storage->delete_handle(id);
+        require(retry.operation == operation && retry.state == s::HandleState::waiting,
+                "wrong operation or removed files under another process");
+    } else {
+        require(action == "delete-drained" && opened.storage->pending_deletions().empty() &&
+                    root.children().empty(),
+                "a writable open did not finish the deletion");
+        const auto selected = s::Discovery(folders.open(s::FolderPath::from_native(at / ".gyldan")))
+                                  .select();
+        for (const auto &file : selected.database().files()) {
+            require(file.header.unit.uuid() == root.uuid(), "a finished deletion left files");
+        }
     }
+}
+
+// A merge reaches its destination's journal, but not that handle's segments,
+// before the process exits. The source is then deleted while the destination
+// is still closed, so the destination must recover the merge without it.
+void merge_process(const std::filesystem::path &at, std::string_view action) {
+    native_process_stage = "recover a merge from a deleted handle";
+    s::Sources<CrashTraits> sources{};
+    const auto watch = sources.watch.state;
+    f::DiskFolders folders;
+    auto opened = s::Database<CrashTraits>::open(folders, s::FolderPath::from_native(at),
+                                                 s::Access::read_write, {}, std::move(sources));
+    auto root = opened.storage->get_handle("main");
+    if (action == "merge-crash") {
+        auto middle = root.children().at(0);
+        auto leaf = middle.create_handle(core::HandleMode::overlay);
+        leaf.start_transaction();
+        const auto kind = leaf.create_instance(core::builtins::concept_id, "Recovered");
+        leaf.commit();
+        static_cast<void>(kind);
+        watch->point = s::Point::record_durable;
+        watch->armed = true;
+        leaf.merge_all_to_parent();
+        throw std::runtime_error("merge missed its crash point");
+    }
+    std::optional<core::Uuid> leaf;
+    const auto selected = s::Discovery(folders.open(s::FolderPath::from_native(at / ".gyldan")))
+                              .select();
+    for (const auto &file : selected.database().files()) {
+        if (!file.header.parents.empty() && file.header.parents.front().uuid() != root.uuid()) {
+            leaf = file.header.unit.uuid();
+        }
+    }
+    require(leaf.has_value(), "merge fixture has no leaf");
+    require(opened.storage->delete_handle(*leaf).state == s::HandleState::deleted,
+            "closed merge source kept waiting");
+    auto middle = root.children().at(0);
+    require(middle.children().empty(), "recovery revived the deleted source");
+    auto kinds = middle.instances_of(core::builtins::concept_id);
+    bool found = false;
+    while (const auto item = kinds.next()) {
+        const auto name = middle.try_get(item->instance_uuid(), "name", core::Key::none());
+        found = found || name == core::Value::string("Recovered");
+    }
+    require(found, "recovery lost a merge from the deleted source");
 }
 
 void crash_commit(const std::filesystem::path &at, std::string_view boundary, bool overlay) {
@@ -473,8 +532,10 @@ int main(int argc, char **argv) {
         if (overlay) {
             action.remove_prefix(prefix.size());
         }
-        if (action.starts_with("retire-")) {
-            retirement_process(at, action);
+        if (action.starts_with("delete-")) {
+            deletion_process(at, action);
+        } else if (action.starts_with("merge-")) {
+            merge_process(at, action);
         } else if (action == "hold-mapping") {
             hold_final_mapping(at);
         } else if (action == "probe-mapping" || action == "verify-mapping") {

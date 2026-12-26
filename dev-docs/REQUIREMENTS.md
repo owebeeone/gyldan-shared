@@ -639,7 +639,10 @@ always be made again from them.
   only after bootstrap succeeds. Replay and rebuild create the baseline from
   those recorded operations. A child inherits the baseline and performs no
   separate bootstrap. No additional baseline-version marker is required.
-- **SHR-72.** History is kept for good. gyldan-shared never deletes, cuts
+- **SHR-72.** History is kept for good, except that of a child handle which
+  the operator deletes. Once its deletion is durable in Main's journal, that
+  child's journal and segments are removed as whole files. Otherwise
+  gyldan-shared never deletes, cuts
   short, compacts or rewrites a journal that holds a frame, and nothing
   takes the place of a journal's history. The only bytes ever cut off a
   journal are those gyldan-journal proves safe to cut: a torn suffix, or the
@@ -1167,8 +1170,8 @@ the tests use it.
   [gyldan-engine](../../gyldan-engine/dev-docs/REQUIREMENTS.md).
 - The journal's format and the common header.
 - Reclaiming used space in segments. Sealed-file EOF truncation is deferred
-  (SHR-103). Space in a journal is never reclaimed
-  (SHR-72).
+  (SHR-103). Space within a journal is never reclaimed
+  (SHR-72). Deleting a child handle removes its whole journal.
 - Sharing a database between machines.
 
 ## Deferred

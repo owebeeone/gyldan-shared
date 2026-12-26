@@ -611,7 +611,7 @@ Full private replay reuses the writer mapping only after a successful
 publication and only under the same exclusive unit proof. The private
 controller has already admitted the unit under exclusive open authority.
 It checks the proof and session on every transaction without rescanning
-Main for retirement on each write. Ordinary opens and catch-up retain
+Main for deletions on each write. Ordinary opens and catch-up retain
 their lifecycle checks. Aborts discard the candidate, and activation
 releases the private writer cache. Historical views keep a separate reader.
 
@@ -622,9 +622,20 @@ acquires Main itself only when the operation holds none.
 
 Lifecycle checks compare Main with the journal observed at open. A child read
 refuses with `files_replaced` or `journal_missing` if Main has changed or
-gone, including a fixed view, because retirement cannot be ruled out. Views
+gone, including a fixed view, because deletion cannot be ruled out. Views
 of Main remain readable. Write admission that meets the same loss also
 retires the session and releases its other writers.
+
+A deletion is one Main control record holding the handle, the operation ID
+and the merge evidence that surviving receivers need for replay: the source
+captures that their merges name. Replay reads this in place of the deleted
+child's journal, so a merged child can be deleted and every survivor still
+rebuilds from journals alone. A marked handle's files are garbage. Any of
+them may be missing, and any found are removed. Removal holds the lifecycle
+gate, exclusive access, Main's writer and the child's writer, reads the mark
+from Main's protected journal prefix, then deletes segments before the
+journal. No completion record is needed: `deleted` means marked with no files
+left. Capture tools that hold both writer locks therefore exclude removal.
 
 Seal work refers to a mapped context, which owns all its pending jobs.
 Consecutive publications on one mapping share a queue entry. When a

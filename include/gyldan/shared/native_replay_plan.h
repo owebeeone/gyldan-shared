@@ -56,6 +56,9 @@ struct NativeReplaySeeds {
     std::function<std::optional<engine::capture::Frontier>(UnitId, core::ChangeNumber)>
         observations{};
     std::shared_ptr<const detail::StructuralIndex> structural{};
+    // Publications whose causal frontiers the caller will read after
+    // validation. With no other request, only their own history is read.
+    std::set<std::pair<UnitId, core::ChangeNumber>> observe{};
 };
 enum class NativeReplayCut { full_tail, required_prefix };
 
@@ -122,6 +125,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     using Frontier = engine::capture::Frontier;
     std::function<std::optional<Frontier>(UnitId, core::ChangeNumber)> checkpoint_frontier_;
     std::set<Coordinate> observation_pins_;
+    std::set<Coordinate> requested_observations_;
     std::map<Coordinate, Frontier> observed_;
     bool needs_observations_ = false;
     std::map<UnitId, engine::UnitDefinition> checkpoint_adoptions_;
@@ -161,6 +165,17 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         return std::ranges::equal(links, parents, {}, &core::ParentLink::parent, &UnitId::uuid);
     }
 
+    // Main's lifecycle index replaces the journal of a deleted handle.
+    const detail::HandleDeletion *deletion(core::Uuid unit) const {
+        return structural_ ? structural_->deletion_of(unit) : nullptr;
+    }
+
+    // Deletion requires that no live handle was ever born from the deleted
+    // one's ancestry. Its birth still adds an ordinal to its first parent.
+    bool deleted_birth(const Header &header) const {
+        return header.kind == engine::ReplayKind::child && deletion(header.handle);
+    }
+
     // Even a zero-change secondary occurrence needs the owner's committed
     // adoption. Its own journal can still be absent for adoption-only replay.
     void require_capture(const core::Version &capture, UnitId reading) {
@@ -171,6 +186,9 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         for (std::size_t i = 0; i < nodes.size(); ++i) {
             const auto point = capture.layer(i);
             const auto unit = UnitId::from_uuid(point.handle);
+            if (deletion(point.handle)) {
+                continue;
+            }
             if (unit != reading || i + 1 < nodes.size()) {
                 observation_pins_.emplace(unit, point.change);
             }
@@ -183,8 +201,8 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             if (point.change != core::ChangeNumber::before_first() || unit == root_) {
                 require_change(unit, point.change);
             } else {
-                const auto owner =
-                    UnitId::from_uuid(capture.layer(nodes[i].links.front().target).handle);
+                const auto parent = static_cast<std::size_t>(nodes[i].links.front().target);
+                const auto owner = UnitId::from_uuid(capture.layer(parent).handle);
                 if (!checkpoint_adoption(unit, owner)) {
                     require_birth(unit, owner);
                 }
@@ -345,7 +363,18 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     struct RequiredPrefixReached {};
 
     void discover() {
-        if (seeds_.empty() || seeds_.contains(root_)) {
+        const bool only_observing =
+            !requested_observations_.empty() && requested_.empty() && seeds_.empty();
+        for (const auto &[unit, change] : requested_observations_) {
+            needs_observations_ = true;
+            observation_pins_.emplace(unit, change);
+            if (change != core::ChangeNumber::before_first()) {
+                require_change(unit, change);
+            } else {
+                static_cast<void>(ensure(unit));
+            }
+        }
+        if (!only_observing && (seeds_.empty() || seeds_.contains(root_))) {
             require_full(root_);
         }
         for (const auto requested : requested_) {
@@ -400,25 +429,31 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                         }
                         births_seen.insert(child);
                     }
-                    if (header.source && !header.legacy_no_source_evidence) {
-                        needs_observations_ = true;
-                        for (const auto point : header.source->layers()) {
-                            observation_pins_.emplace(UnitId::from_uuid(point.handle),
-                                                      point.change);
+                    const bool gone = deleted_birth(header);
+                    if (!gone) {
+                        if (header.source && !header.legacy_no_source_evidence) {
+                            needs_observations_ = true;
+                            for (const auto point : header.source->layers()) {
+                                observation_pins_.emplace(UnitId::from_uuid(point.handle),
+                                                          point.change);
+                            }
                         }
-                    }
-                    captures(header, [&](const auto &capture) {
-                        require_capture(capture, entry.file.header.unit);
-                    });
-                    for (const auto coordinate : std::invoke(dependencies_, header)) {
-                        const auto dependency = UnitId::from_uuid(coordinate.handle);
-                        // A child's zero state is established by its parent's
-                        // committed creation, not by reading an empty child file.
-                        if (dependency != entry.file.header.unit &&
-                            coordinate.change != core::ChangeNumber::before_first()) {
-                            require_change(dependency, coordinate.change);
-                        } else if (dependency != entry.file.header.unit) {
-                            static_cast<void>(checkpoint_adoption(dependency));
+                        captures(header, [&](const auto &capture) {
+                            require_capture(capture, entry.file.header.unit);
+                        });
+                        for (const auto coordinate : std::invoke(dependencies_, header)) {
+                            const auto dependency = UnitId::from_uuid(coordinate.handle);
+                            if (deletion(coordinate.handle)) {
+                                continue;
+                            }
+                            // A child's zero state is established by its parent's
+                            // committed creation, not by reading an empty child file.
+                            if (dependency != entry.file.header.unit &&
+                                coordinate.change != core::ChangeNumber::before_first()) {
+                                require_change(dependency, coordinate.change);
+                            } else if (dependency != entry.file.header.unit) {
+                                static_cast<void>(checkpoint_adoption(dependency));
+                            }
                         }
                     }
                     if (entry.cut == NativeReplayCut::required_prefix &&
@@ -579,15 +614,17 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                 }
                 continue;
             }
+            const auto *gone = deletion(unit.uuid());
             const auto adopted = adoptions_.find(unit);
             const auto checkpoint = checkpoint_adoptions_.find(unit);
-            if (adopted == adoptions_.end() && checkpoint == checkpoint_adoptions_.end()) {
+            if (!gone && adopted == adoptions_.end() && checkpoint == checkpoint_adoptions_.end()) {
                 throw RecoveryRefused(RecoveryFault::missing_dependencies);
             }
             const auto &links =
-                adopted != adoptions_.end() ? adopted->second.links : checkpoint->second.links;
+                gone                          ? gone->links
+                : adopted != adoptions_.end() ? adopted->second.links : checkpoint->second.links;
             const auto coordinate = capture.layer(i);
-            if (coordinate.change != core::ChangeNumber::before_first()) {
+            if (!gone && coordinate.change != core::ChangeNumber::before_first()) {
                 const auto &lower = bounds_.at({unit, coordinate.change});
                 if (!engine::capture::at_least(capture.subview(i), *lower)) {
                     throw DatabaseRefused(Refusal::lineage_mismatch, unit);
@@ -642,7 +679,13 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                                       UnitId::from_uuid(header.journal_handle));
             }
         }
+        if (deleted_birth(header)) {
+            return true;
+        }
         const auto available = [&](const auto point) {
+            if (deletion(point.handle)) {
+                return true;
+            }
             const auto found = progress.find(point.handle);
             return found != progress.end() && point.change <= found->second.latest;
         };
@@ -688,6 +731,13 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             return prior->second;
         }
         const auto &[unit, revision] = point;
+        if (const auto *gone = deletion(unit.uuid())) {
+            const auto found = gone->observations.find(revision);
+            if (found == gone->observations.end()) {
+                throw RecoveryRefused(RecoveryFault::missing_dependencies);
+            }
+            return found->second;
+        }
         if (const auto found = latest.find(unit);
             found != latest.end() && found->second.first == revision) {
             return found->second.second;
@@ -724,7 +774,8 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     }
 
     void publication_observations(const Header &header, Latest &latest) {
-        if (!needs_observations_ || header.kind == engine::ReplayKind::close) {
+        if (!needs_observations_ || header.kind == engine::ReplayKind::close ||
+            deleted_birth(header)) {
             return;
         }
         const auto unit = UnitId::from_uuid(header.handle);
@@ -824,6 +875,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         adopted_ = std::move(seeds.adopted);
         checkpoint_ = std::move(seeds.checkpoint);
         checkpoint_frontier_ = std::move(seeds.observations);
+        requested_observations_ = std::move(seeds.observe);
         for (auto &seed : seeds.units) {
             if (seed.base.layers().front().handle != seed.owner.uuid() || !rooted(seed.base) ||
                 (seed.initial_root &&
@@ -933,6 +985,11 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         Frontier result;
         include_observations(result, capture, {});
         return result;
+    }
+
+    Frontier observations(UnitId unit, core::ChangeNumber change) const {
+        require_validated();
+        return layer_observations({unit, change}, {});
     }
 
     template <class Visit> void for_each(Visit &&visit) {
