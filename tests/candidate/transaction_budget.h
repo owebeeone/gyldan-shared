@@ -183,6 +183,10 @@ template <class Traits> class TransactionBudget {
         return admit(&Usage::workers, worker_capacity_, limits_.window, BudgetFault::worker_busy);
     }
 
+    Bytes window() const noexcept {
+        return limits_.window;
+    }
+
     [[nodiscard]] Charge recovery() {
         return admit(&Usage::recovery, limits_.window, limits_.window, BudgetFault::recovery_busy);
     }

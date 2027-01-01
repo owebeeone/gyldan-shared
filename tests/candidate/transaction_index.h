@@ -39,6 +39,54 @@ template <files::File File> class TransactionIndex {
         std::size_t levels = 0;
     };
 
+    // A cursor holds at most one fixed-size directory per level. Child pages
+    // are loaded only when visited. Ranges never borrow cursor storage.
+    class Cursor {
+        Range image_;
+        std::array<Page, max_depth> pages_{};
+        std::array<std::size_t, max_depth> positions_{};
+        std::size_t depth_ = 0;
+
+        void descend(Location node, std::size_t levels) {
+            while (depth_ < levels) {
+                auto &page = pages_[depth_];
+                page = load(image_, node);
+                positions_[depth_++] = 0;
+                node = page.items[0].target;
+            }
+        }
+
+      public:
+        Cursor(Range image, Root root) : image_(std::move(image)) {
+            descend(root.node, root.levels);
+        }
+
+        bool finished() const noexcept {
+            return depth_ == 0;
+        }
+
+        Entry current() const {
+            return pages_[depth_ - 1].items[positions_[depth_ - 1]];
+        }
+
+        Range slice(Location location) const {
+            return image_.slice(location.at, location.bytes);
+        }
+
+        void advance() {
+            const auto levels = depth_;
+            while (depth_) {
+                auto &position = positions_[depth_ - 1];
+                const auto &page = pages_[depth_ - 1];
+                if (++position < page.size) {
+                    descend(page.items[position].target, levels);
+                    return;
+                }
+                --depth_;
+            }
+        }
+    };
+
     struct Split {
         Entry first;
         std::optional<Entry> second;
@@ -122,6 +170,31 @@ template <files::File File> class TransactionIndex {
     Location append(base::ByteView bytes) {
         const auto at = scratch_.end();
         return {at, scratch_.append(bytes).size()};
+    }
+
+    Location copy_range(const Range &range) {
+        const auto at = scratch_.end();
+        range.visit([&](base::ByteView bytes) { scratch_.append(bytes); });
+        return {at, range.size()};
+    }
+
+    static int compare_ranges(const Range &left, const Range &right) {
+        auto at = Offset::zero();
+        const auto end = at + std::min(left.size(), right.size());
+        while (at < end) {
+            const auto size = std::min(Count::bytes(page_bytes), distance(at, end));
+            const auto a = left.read(at, size);
+            const auto b = right.read(at, size);
+            const auto mismatch = std::ranges::mismatch(a, b);
+            if (mismatch.in1 != a.end()) {
+                return *mismatch.in1 < *mismatch.in2 ? -1 : 1;
+            }
+            at = at + size;
+        }
+        if (left.size() == right.size()) {
+            return 0;
+        }
+        return left.size() < right.size() ? -1 : 1;
     }
 
     Entry store(std::span<const Entry> items) {
@@ -226,9 +299,68 @@ template <files::File File> class TransactionIndex {
         }
     }
 
+    void install(const TransactionIndex &other) {
+        if (&scratch_ != &other.scratch_) {
+            throw std::invalid_argument("different scratch store");
+        }
+        root_ = other.root_;
+    }
+
     Snapshot snapshot() const {
         return Snapshot(scratch_.range(Offset::zero(), distance(Offset::zero(), scratch_.end())),
                         root_);
+    }
+
+    // Stream two sorted roots into fresh pages. Right wins equal keys.
+    // Keep a half page at each level so the last page never underfills.
+    void merge(const Snapshot &left, const Snapshot &right) {
+        Cursor a(left.image_, left.root_);
+        Cursor b(right.image_, right.root_);
+        std::array<Page, max_depth> pending{};
+        std::size_t height = 0;
+        const auto push = [&](std::size_t level, Entry entry) {
+            for (;;) {
+                if (level == max_depth) {
+                    throw ScratchFull();
+                }
+                height = std::max(height, level + 1);
+                auto &page = pending[level];
+                page.items[page.size++] = entry;
+                if (page.size <= fanout) {
+                    return;
+                }
+                page.size /= 2;
+                entry = store(std::span(page.items).first(page.size));
+                std::copy_n(page.items.begin() + page.size, page.size, page.items.begin());
+                ++level;
+            }
+        };
+        while (!a.finished() || !b.finished()) {
+            const auto order =
+                a.finished()   ? 1
+                : b.finished() ? -1
+                               : compare_ranges(a.slice(a.current().key), b.slice(b.current().key));
+            auto &chosen = order < 0 ? a : b;
+            const auto item = chosen.current();
+            push(0, {copy_range(chosen.slice(item.key)), copy_range(chosen.slice(item.target))});
+            if (order <= 0) {
+                a.advance();
+            }
+            if (order >= 0) {
+                b.advance();
+            }
+        }
+        Root result;
+        for (std::size_t level = 0; level < height; ++level) {
+            auto &page = pending[level];
+            const auto parent = store(std::span(page.items).first(page.size));
+            if (level + 1 == height) {
+                result = {parent.target, height};
+            } else {
+                push(level + 1, parent);
+            }
+        }
+        root_ = result;
     }
 
     void put(base::ByteView key, base::ByteView value) {
