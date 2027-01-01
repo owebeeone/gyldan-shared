@@ -78,7 +78,7 @@ void run(Pool &pool, f::DiskFolders::folder &folder) {
     constexpr c::ScratchLimits limits{Count::mebibytes(1), Count::bytes(512)};
     c::ScratchVolume storage(Count::mebibytes(2));
     {
-        const auto retained = [&] {
+        auto retained = [&] {
             Workspace first(pool, storage, folder, limits);
             first.stage([](auto put) {
                 put(b::view_of("a"), b::view_of("one"));
@@ -130,6 +130,23 @@ void run(Pool &pool, f::DiskFolders::folder &folder) {
         require(read_key(retained, "a") == std::string(1300, 'v'));
         auto recovery = pool.recovery();
         require(read_key(retained, "empty") == "");
+        auto occupied = storage.reserve(limits.quota);
+        unsigned chunks = 0;
+        retained.lookup(b::view_of("a"), [&](std::optional<b::ByteView> chunk) {
+            require(chunk && !chunk->empty());
+            if (++chunks == 1) {
+                auto last = std::move(retained);
+                return;
+            }
+            try {
+                Workspace replacement(pool, storage, folder, limits);
+                throw std::runtime_error("refunded a live lookup");
+            } catch (const c::ScratchFull &) {
+                require(pool.usage().cache == Traits::file_budget);
+            }
+        });
+        require(chunks == 3 && storage.allocated() == limits.quota);
+        Workspace replacement(pool, storage, folder, limits);
     }
     require(storage.allocated().is_zero() && pool.usage() == idle);
 }

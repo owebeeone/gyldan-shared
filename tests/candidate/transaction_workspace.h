@@ -126,6 +126,12 @@ template <class Traits, files::TemporaryFolder Folder> class TransactionWorkspac
 
         // Return no range to the caller. Any captured bytes are caller-owned.
         template <class Consumer> void lookup(base::ByteView key, Consumer &&consume) const {
+            // A callback may move or release this snapshot. Retain all generation
+            // charges until the last local file range has been destroyed.
+            const auto retained = owner_;
+            if (!retained) {
+                throw std::logic_error("moved transaction snapshot");
+            }
             auto worker = pool_.worker();
             const auto found = root_.find(key);
             if (!found) {
@@ -176,6 +182,9 @@ template <class Traits, files::TemporaryFolder Folder> class TransactionWorkspac
     }
 
     void merge(const Snapshot &left, const Snapshot &right) {
+        if (!left.owner_ || !right.owner_) {
+            throw std::logic_error("moved transaction snapshot");
+        }
         Mutation guard(active_);
         auto worker = pool_.worker();
         index_.merge(left.root_, right.root_);
