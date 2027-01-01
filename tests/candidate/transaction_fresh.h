@@ -318,7 +318,7 @@ auto frontier(auto &unit) {
 template <class Unit> void exercise(unsigned rows, bool batch) {
     using Backend = typename Unit::BackendType;
     using Layout = engine::ModelLayout<Backend>;
-    const auto size = mapped::SegmentSize::standard();
+    const auto size = p::Space::capacity_hint;
     p::Fixture directory(size);
     sc::test::Fixture journal_fixture(directory.folder);
     Unit live(size);
@@ -387,6 +387,29 @@ template <class Unit> void exercise(unsigned rows, bool batch) {
     }
     const auto plan = frontier(live);
     p::compare(live, rebuilt, plan, frontier(rebuilt));
+    if (p::Space::activate_cold) {
+        auto &space = rebuilt.space;
+        using Progress = mapped::SealProgress;
+        unsigned sealed = 0;
+        for (;;) {
+            const auto job = space.seal_next();
+            if (job.progress == Progress::idle) {
+                break;
+            }
+            require(job.progress == Progress::completed && job.durable_seal, "seal failed");
+            ++sealed;
+        }
+        require(sealed + 1 == d::raw(plan.allocation_mark().segment()), "incomplete seals");
+        auto token = space.prepare_activation(space.snapshot().head());
+        space.make_candidate_durable(token);
+        require(space.activate(std::move(token)) == p::Space::Activation::ready, "not ready");
+        auto current = rebuilt.backend.latest();
+        auto id = b::CountingUuidSource::continuing_after(attempt.uuid());
+        const auto slot = Layout::slot(current, {id.next(), property(0), k::Key::none()});
+        require(slot.value == k::Value::string("0") && slot.last_write == model_change,
+                "first ready read mismatch");
+        std::cout << "verified_seals=" << sealed << ' ';
+    }
     std::cout << "batch=" << batch << " accesses=" << p::Space::accesses
               << " access_bytes=" << p::Space::access_bytes
               << " address_bytes=" << p::Space::address_bytes << " rows=" << rows

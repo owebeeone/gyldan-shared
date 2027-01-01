@@ -37,6 +37,7 @@ int main(int argc, char **argv) {
     p::Space::windows = true;
     p::Space::hot = 9;
     p::Space::close_files = argc == 1;
+    p::Space::activate_cold = argc == 1;
     try {
         unsigned rows = 128;
         if (argc == 1) {
@@ -44,9 +45,16 @@ int main(int argc, char **argv) {
         }
         if (argc > 1) {
             const std::string_view mode(argv[1]);
-            require(mode == "cache" || mode == "double" || mode == "handles",
-                    "choose cache, double or handles");
-            p::Space::close_files = mode == "handles";
+            require(mode == "cache" || mode == "double" || mode == "handles" ||
+                        mode == "activate" || mode == "compact",
+                    "choose cache, double, handles, activate or compact");
+            if (mode == "compact") {
+                p::Space::capacity_hint = mapped::SegmentSize::of(b::ByteCount::mebibytes(1));
+                p::Space::hot *= 4;
+                p::Space::retain *= 4;
+            }
+            p::Space::activate_cold = mode == "activate" || mode == "compact";
+            p::Space::close_files = mode == "handles" || p::Space::activate_cold;
             rows = mode == "cache" ? 1024U : 2048U;
         }
         exercise<p::DirectUnit>(rows, true);

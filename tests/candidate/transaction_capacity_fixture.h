@@ -101,7 +101,10 @@ struct Space : FileSpace {
     inline static thread_local std::size_t evictions = 0;
     inline static thread_local std::size_t high_water = 0;
     inline static thread_local unsigned hot = 0;
+    inline static thread_local unsigned retain = 6;
+    inline static thread_local auto capacity_hint = m::SegmentSize::standard();
     inline static thread_local bool close_files = false;
+    inline static thread_local bool activate_cold = false;
     inline static thread_local unsigned read_retries = 0;
     using Parent::view;
 
@@ -152,7 +155,7 @@ struct Space : FileSpace {
     // operations. No fixed leases or borrowed payloads survive the boundary.
     void reserve_tree() {
         if (hot && MeasuredMapping::live > 48ULL * 1024 * 1024) {
-            trim(6);
+            trim(retain);
         }
     }
 
