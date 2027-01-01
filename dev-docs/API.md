@@ -67,7 +67,11 @@ headers remain version 1.0.
 
 `Options::replay_decode_limits` controls the Core decode budget per record or
 commit during open, recovery and outcome lookup. The defaults are 500,000 CBOR
-items, 16 MiB per document, 8 MiB per string and 32 nesting levels. New Shared
+tree items, 16 MiB per document, 8 MiB per string and 32 nesting levels.
+Encoding 5 decision rows decode directly outside the general tree. The
+array itself counts once. Older alpha readers including RC2 still count
+every row and can refuse wider commits under their original defaults.
+Update readers before writing wider transactions. New Shared
 journal writes must meet these defaults before records are staged or a commit
 becomes durable. A write that exceeds them raises
 `core::ValueError(core::ValueFault::value_too_large)`. A larger read budget can

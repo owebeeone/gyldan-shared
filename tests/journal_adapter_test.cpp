@@ -88,9 +88,9 @@ struct Fixture {
                 "journal was not created");
     }
 
-    Adapter adapter() {
+    Adapter adapter(b::ByteCount buffer = b::ByteCount::bytes(1)) {
         return Adapter::open(folder.open(filename), held, process, Reopen{&folder, filename},
-                             fixture_unit, {b::ByteCount::bytes(1)}, sink);
+                             fixture_unit, {buffer}, sink);
     }
 
     auto reader() {
@@ -323,7 +323,7 @@ void partial_streamed_batch_can_never_commit() {
 
 void replay_budget_refusal_keeps_an_attempt_at_its_accepted_prefix() {
     Fixture fixture;
-    auto adapter = fixture.adapter();
+    auto adapter = fixture.adapter(b::ByteCount::kibibytes(64));
     auto attempt = adapter.begin(fixture_unit, first_id);
     const auto initial = core::Records::root(fixture_unit, "main");
     attempt.add(initial);
@@ -345,23 +345,6 @@ void replay_budget_refusal_keeps_an_attempt_at_its_accepted_prefix() {
                 adapter.health() == j::WriterHealth::healthy,
             "a replay-incompatible record changed a healthy attempt");
 
-    std::vector<core::ReplayDecision> decisions;
-    auto operation = core::OperationNumber::first();
-    for (std::size_t i = 0; i < 100001; ++i) {
-        decisions.push_back({operation, core::ReplayEffect::effective});
-        operation = operation.next();
-    }
-    const auto large_commit = core::Commits::make(
-        core::ChangeNumber::first(), core::ChangeNumber::before_first(), decisions, {});
-    refused = false;
-    try {
-        attempt.make_durable(large_commit);
-    } catch (const core::ValueError &error) {
-        refused = error.reason() == core::ValueFault::value_too_large;
-    }
-    require(refused && fixture.read_file().length() == before && !adapter.last_commit(),
-            "a replay-incompatible commit wrote to the journal");
-
     require(attempt.make_durable(fixture.body()).durability == e::Durability::confirmed,
             "default replay budget refusal stopped a healthy attempt");
     auto scan = fixture.reader();
@@ -374,6 +357,40 @@ void replay_budget_refusal_keeps_an_attempt_at_its_accepted_prefix() {
         static_cast<void>(core::decode_commit(committed.commit_body));
     });
     require(commits == 1, "expected exactly one default-decodable commit");
+
+    auto wide = adapter.begin(fixture_unit, second_id);
+    const auto zero = core::ChangeNumber::before_first();
+    wide.add(core::Records::begin(fixture_unit, core::Version::compose({fixture_unit, zero})));
+    constexpr std::size_t count = 1024 * 129;
+    const auto record = core::Records::set_store("hot", core::Key::none(),
+                                                  core::Value::string("value"));
+    const std::vector<core::Record> block(1024, record);
+    std::vector<core::ReplayDecision> decisions;
+    auto operation = core::OperationNumber::first();
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i % block.size() == 0) {
+            wide.add_batch(block);
+        }
+        decisions.push_back({operation, i + 1 == count ? core::ReplayEffect::effective
+                                                       : core::ReplayEffect::dropped});
+        operation = operation.next();
+    }
+    const auto body = core::Commits::make(core::ChangeNumber::first(), zero, decisions, {});
+    require(wide.make_durable(body).durability == e::Durability::confirmed,
+            "wide commit was rejected");
+    auto reopened = fixture.reader();
+    unsigned matches = 0;
+    const auto ended = reopened.for_each_committed([&](const auto &committed) {
+        if (committed.id == j::TransactionId::from_uuid(second_id)) {
+            ++matches;
+            const auto decoded = core::decode_commit(committed.commit_body);
+            require(committed.records.size() == count + 1 && decoded.encoded() == body.encoded() &&
+                        decoded.wire().decisions.size() == count &&
+                        decoded.wire().decisions.back().effective,
+                    "default reader could not replay the full decision table");
+        }
+    });
+    require(ended.end == j::JournalEnd::clean && matches == 1, "missing or duplicate wide commit");
 }
 
 void native_batch_size_refusal_keeps_earlier_records_and_writes_nothing() {
