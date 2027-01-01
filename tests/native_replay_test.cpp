@@ -258,6 +258,61 @@ struct ReplayProbe {
     }
 };
 
+void indexed_effects_outlive_reader_and_retry_after_io_failure() {
+    Fixture fixture;
+    auto writer = fixture.writer();
+    Fixture::root(writer);
+    auto tx = writer.begin(attempt(201));
+    const auto zero = core::ChangeNumber::before_first();
+    tx.add(core::encode(core::Records::begin(owner().uuid(),
+                                             core::Version::compose({owner().uuid(), zero}))));
+    std::vector<core::ReplayDecision> decisions;
+    const auto value = [](unsigned n) {
+        return std::to_string(n) + std::string(n == 32 ? 70000 : 4096, 'a');
+    };
+    for (unsigned n = 1; n <= 64; ++n) {
+        tx.add(core::encode(core::Records::set_store("setting", core::Key::text(std::to_string(n)),
+                                                     core::Value::string(value(n)))));
+        decisions.push_back({core::NumericCodec::from_external<core::OperationNumber>(n),
+                             core::ReplayEffect::effective});
+    }
+    tx.commit(core::Commits::make(core::ChangeNumber::first(), zero, decisions, {}).encoded());
+    std::optional<s::NativeReplayEffects> retained;
+    fixture.stream().effects([&](auto plan, const auto &) {
+        if (plan.header().transaction == id(201)) {
+            retained.emplace(std::move(plan));
+        }
+    }, false);
+    require(retained.has_value(), "missing indexed plan");
+    auto file = fixture.read_file();
+    file.faults().fail_always(f::IoFault::read, std::make_error_code(std::errc::io_error));
+    ReplayProbe probe;
+    bool refused = false;
+    try {
+        retained->apply(probe);
+    } catch (const f::IoError &) {
+        refused = true;
+    }
+    file.heal();
+    require(refused && probe.aborts == 1 && !probe.effects && !probe.publications,
+            "missing indexed payload escaped abort");
+    struct Check : ReplayProbe {
+        std::vector<core::Record> rows;
+        void apply(Candidate &, const core::Record &row, std::optional<core::OperationNumber> op) {
+            rows.push_back(row);
+            require(op && core::NumericCodec::to_external(*op) == rows.size(), "wrong ordinal");
+        }
+    } check;
+    retained->apply(check);
+    require(check.publications == 1 && check.rows.size() == 64, "incomplete retry");
+    for (unsigned n = 1; n <= 64; ++n) {
+        const auto &item = *check.rows[n - 1].wire().set_store;
+        require(core::RecordFields::value(item.value) == core::Value::string(value(n)) &&
+                    core::RecordFields::key(item.key) == core::Key::text(std::to_string(n)),
+                "indexed window lost record ownership or order");
+    }
+}
+
 void public_engine_plan_pairs_the_native_prior_mark() {
     Fixture fixture;
     auto writer = fixture.writer();
@@ -407,6 +462,7 @@ int main() {
     try {
         native_positions_owning_documents_and_child_parent();
         fixed_eof_rescans_and_copied_location();
+        indexed_effects_outlive_reader_and_retry_after_io_failure();
         public_engine_plan_pairs_the_native_prior_mark();
         decoding_refusals_and_limits();
         streaming_is_read_only_and_io_is_not_absence();

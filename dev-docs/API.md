@@ -695,3 +695,11 @@ Checkpoint repair admission also validates logical records incrementally,
 including records omitted from application. Pending charges and decode
 limits still apply. Effective data and the commit body can grow with the
 transaction.
+
+When native files support pinning, effective replay plans retain the
+source file and selected byte locations instead of decoded payloads.
+Application reads through a private 64 KiB window or one larger document
+and repeats decoding with the admitted limits. A plan may outlive the
+stream. Keep the underlying journal range immutable until application
+completes. A read or decode error during application aborts the private
+candidate. Non-pinnable providers retain the decoded records.

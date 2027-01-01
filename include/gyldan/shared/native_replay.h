@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 #include <gyldan/core/recorded_unit.h>
@@ -171,18 +172,33 @@ NativeReplayEffects decode_effects(const journal::CommitSummary &transaction,
     try {
         auto body = core::decode_commit(transaction.commit_body, limits);
         decoding_commit = false;
-        return NativeReplayEffects::read(owner.uuid(), transaction.id.uuid(), std::move(before),
-                                         std::move(body), [&](auto next) {
+        auto at = base::ByteOffset::zero();
+        std::optional<NativeReplayEffects::Backing> backing;
+        if constexpr (requires { records.index(); }) {
+            if (!body.wire().decisions.empty()) {
+                const auto index = records.index();
+                using Window = typename std::remove_reference_t<decltype(*index)>::Window;
+                backing.emplace(NativeReplayEffects::Backing{
+                    [index, &at](const core::Record &record) { index->keep(at, record.encoded()); },
+                    [index, limits, window = Window{}](std::size_t ordinal) mutable {
+                        return core::decode_record(index->read(ordinal, window), limits);
+                    }});
+            }
+        }
+        const auto source = [&](auto next) {
             bool first = true;
-            records([&](base::ByteView bytes) {
+            records.located([&](base::ByteView bytes, base::ByteOffset position) {
                 const auto record = core::decode_record(bytes, limits);
                 if (first) {
                     require_journal_owner(record, owner, transaction.end);
                     first = false;
                 }
+                at = position;
                 next(record);
             });
-        });
+        };
+        return NativeReplayEffects::read(owner.uuid(), transaction.id.uuid(), std::move(before),
+                                         std::move(body), source, std::move(backing));
     } catch (const core::DecodeBudgetExceeded &error) {
         throw JournalDecodeRefused(error, decoding_commit, owner, transaction.id.uuid(),
                                    transaction.end);
