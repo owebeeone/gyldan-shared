@@ -345,6 +345,31 @@ void replay_budget_refusal_keeps_an_attempt_at_its_accepted_prefix() {
                 adapter.health() == j::WriterHealth::healthy,
             "a replay-incompatible record changed a healthy attempt");
 
+    // Creation UUIDs still enter the general tree. Exercise the commit
+    // guard independently of the record guard and direct decision reader.
+    {
+        std::vector<b::Uuid> creations;
+        for (std::uint32_t i = 1; i <= 500000; ++i) {
+            auto bytes = fixture_unit.bytes();
+            bytes[13] = static_cast<std::uint8_t>(i >> 16);
+            bytes[14] = static_cast<std::uint8_t>(i >> 8);
+            bytes[15] = static_cast<std::uint8_t>(i);
+            creations.push_back(b::Uuid::from_bytes(bytes));
+        }
+        const auto oversized = core::Commits::make(
+            core::ChangeNumber::first(), core::ChangeNumber::before_first(),
+            {{core::OperationNumber::first(), core::ReplayEffect::effective}}, creations);
+        refused = false;
+        try {
+            attempt.make_durable(oversized);
+        } catch (const core::ValueError &error) {
+            refused = error.reason() == core::ValueFault::value_too_large;
+        }
+        require(refused && fixture.read_file().length() == before && !adapter.last_commit() &&
+                    adapter.health() == j::WriterHealth::healthy,
+                "a replay-incompatible commit changed a healthy attempt");
+    }
+
     require(attempt.make_durable(fixture.body()).durability == e::Durability::confirmed,
             "default replay budget refusal stopped a healthy attempt");
     auto scan = fixture.reader();
