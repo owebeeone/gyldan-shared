@@ -69,8 +69,24 @@ void leases() {
     Table::transaction next(table, later, saved);
     invalid([&] { static_cast<void>(made.ref.write_bytes(next)); });
     invalid([&] { static_cast<void>(holder.ref.write(next)); });
+    auto fresh = allocate(next);
+    auto target = Table::fixed_ref<Holder>::create(
+        next, [&](Holder &object) { object.target.store(next, fresh.ref); });
+    auto bytes = std::move(fresh.object);
+    auto object = std::move(target.object);
+    const auto inspect = [&](Holder &entry) {
+        require(entry.target.load(next) == fresh.ref, "moved holder lost target");
+    };
+    bytes.with_bytes(touch);
+    object.with_object(inspect);
+    invalid([&] { fresh.object.with_bytes(touch); });
+    invalid([&] { target.object.with_object(inspect); });
     table.discarded(next);
     unit.store->abandon(std::move(later));
+    invalid([&] { fresh.object.with_bytes(touch); });
+    invalid([&] { target.object.with_object(inspect); });
+    invalid([&] { bytes.with_bytes(touch); });
+    invalid([&] { object.with_object(inspect); });
 }
 } // namespace
 
