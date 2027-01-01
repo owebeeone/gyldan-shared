@@ -27,13 +27,16 @@ using Operation = es::Operation;
 using Cell = es::Cell;
 
 inline constexpr auto cell_limit = core::DecodeLimits{}.record_bytes;
+// Canonical keys escape each zero byte as two bytes. Include room for
+// UUIDs, separators, type tags and an activation scope ordinal.
+inline constexpr auto key_limit = cell_limit + cell_limit + Count::bytes(128);
 inline constexpr auto pin_bytes = Count::kibibytes(4);
 inline constexpr auto traversal = Count::kibibytes(64);
 
-inline Count checked(base::ByteView bytes) {
+inline Count checked(base::ByteView bytes, Count limit = cell_limit) {
     const auto size = Count::bytes(bytes.size());
-    if (size > cell_limit) {
-        throw std::length_error("workspace cell exceeds document limit");
+    if (size > limit) {
+        throw std::length_error("workspace item exceeds allowance");
     }
     return size;
 }
@@ -92,8 +95,8 @@ template <files::File File> struct Provider {
 
     using Pin = std::shared_ptr<Backing>;
 
-    static base::Bytes materialize(const Range &range) {
-        if (range.size() > cell_limit + Count::bytes(1)) {
+    static base::Bytes materialize(const Range &range, Count limit = cell_limit) {
+        if (range.size() > limit) {
             throw std::runtime_error("invalid workspace extent");
         }
         base::Bytes bytes;
@@ -115,7 +118,7 @@ template <files::File File> struct Provider {
 
     static std::optional<base::Bytes> lookup(const Pin &pin, const Root &root, es::Table table,
                                              base::ByteView key) {
-        auto charge = pin->pool.cache(pin->cursor_budget() + checked(key));
+        auto charge = pin->pool.cache(pin->cursor_budget() + checked(key, key_limit));
         auto range = root.find(tagged(table, key));
         if (!range || range->size().is_zero()) {
             return {};
@@ -188,7 +191,7 @@ template <files::File File> struct Provider {
                 }
                 if (!data.size().is_zero()) {
                     this->item.emplace(this->pin->pool.cache(key.size() + data.size()));
-                    auto bytes = materialize(key);
+                    auto bytes = materialize(key, key_limit + Count::bytes(1));
                     bytes.erase(bytes.begin());
                     return Cell{std::move(bytes), value(data)};
                 }
@@ -200,7 +203,7 @@ template <files::File File> struct Provider {
     };
 
     static auto cells(const Pin &pin, const Root &root, es::Table table, base::ByteView prefix) {
-        auto charge = pin->pool.cache(pin->cursor_budget() + checked(prefix));
+        auto charge = pin->pool.cache(pin->cursor_budget() + checked(prefix, key_limit));
         return std::make_unique<Cells>(pin, std::move(charge), root, tagged(table, prefix));
     }
 
@@ -335,7 +338,7 @@ template <files::File File> struct Provider {
 
         void put(es::Table table, base::ByteView key, base::ByteView bytes) override {
             mutate([&] {
-                auto buffer = pin->pool.cache(checked(key) + checked(bytes) + Count::bytes(2));
+                auto buffer = pin->pool.cache(checked(key, key_limit) + checked(bytes) + Count::bytes(2));
                 base::Bytes encoded;
                 encoded.reserve(bytes.size() + 1);
                 encoded.push_back(1);
@@ -346,7 +349,7 @@ template <files::File File> struct Provider {
 
         void erase(es::Table table, base::ByteView key) override {
             mutate([&] {
-                auto buffer = pin->pool.cache(checked(key) + Count::bytes(1));
+                auto buffer = pin->pool.cache(checked(key, key_limit) + Count::bytes(1));
                 candidate.put(tagged(table, key), {});
             });
         }
