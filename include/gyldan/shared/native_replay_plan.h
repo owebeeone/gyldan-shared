@@ -76,8 +76,8 @@ struct NativeReplayPrefix {
 // required source unit are retained; Journal owns its own outcome bookkeeping.
 template <files::File File, class Lookup, class Dependencies> class NativeReplayPlan {
     using Stream = NativeReplayStream<File>;
-    using Plan = engine::ValidatedChange<NativeReplayTraits>;
-    using Header = typename Plan::header_type;
+    using Plan = NativeReplayEffects;
+    using Header = engine::BasicReplayHeader<JournalPublication>;
 
     struct Entry {
         catalog::KnownFile file;
@@ -355,9 +355,8 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
     }
 
     template <class Visit> journal::JournalEnded scan(Entry &entry, Visit &&visit) {
-        return entry.cut == NativeReplayCut::full_tail
-                   ? entry.stream.for_each(std::forward<Visit>(visit))
-                   : entry.stream.for_each_prefix(std::forward<Visit>(visit));
+        return entry.stream.effects(std::forward<Visit>(visit),
+                                    entry.cut == NativeReplayCut::required_prefix);
     }
 
     struct RequiredPrefixReached {};
@@ -398,14 +397,14 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             auto reached = entry.seed ? entry.seed->base.layers().front().change
                                       : core::ChangeNumber::before_first();
             try {
-                entry.ended = scan(entry, [&](NativeChangeRecords change,
+                entry.ended = scan(entry, [&](const Plan &change,
                                               const journal::JournalPosition &end) {
-                    const auto plan = engine::validate_change(change);
+                    const auto &plan = change;
                     const auto &header = plan.header();
                     ++entry.prefix_count;
                     reached = header.change.value_or(header.after_change);
                     entry.prefix = NativeReplayPrefix{
-                        change.before, journal::TransactionId::from_uuid(change.transaction), end,
+                        change.header().before, journal::TransactionId::from_uuid(change.header().transaction), end,
                         reached};
                     if (header.kind == engine::ReplayKind::child) {
                         const auto child = UnitId::from_uuid(header.handle);
@@ -495,11 +494,11 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             auto &parent = *entries_.at(adoption->second.parent);
             try {
                 const auto ended =
-                    scan(parent, [&](const NativeChangeRecords &change, const auto &) {
-                        if (change.transaction != adoption->second.transaction.uuid()) {
+                    scan(parent, [&](const Plan &change, const auto &) {
+                        if (change.header().transaction != adoption->second.transaction.uuid()) {
                             return;
                         }
-                        const auto plan = engine::validate_change(change);
+                        const auto &plan = change;
                         const auto &header = plan.header();
                         if (header.kind != engine::ReplayKind::child ||
                             header.handle != unit.uuid() || header.links.empty()) {
@@ -507,7 +506,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
                         }
                         entry->child =
                             NativeChildProof{unit, adoption->second.parent, header.links,
-                                             adoption->second.transaction, change.before};
+                                             adoption->second.transaction, change.header().before};
                         throw RequiredPrefixReached{};
                     });
                 require_readable(ended);
@@ -534,14 +533,14 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         std::size_t index = 0;
         try {
             const auto ended = scan(
-                entry, [&](const NativeChangeRecords &change, const journal::JournalPosition &end) {
-                    if (!attempts.insert(change.transaction).second) {
+                entry, [&](Plan change, const journal::JournalPosition &end) {
+                    if (!attempts.insert(change.header().transaction).second) {
                         throw DatabaseRefused(Refusal::journal_invalid, entry.file.header.unit);
                     }
                     if (index++ < entry.consumed) {
                         return;
                     }
-                    entry.next = engine::validate_change(change);
+                    entry.next.emplace(std::move(change));
                     entry.next_end = end;
                     if (!consume() || entry.consumed == entry.prefix_count) {
                         throw PrefixComplete{};
@@ -578,8 +577,8 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
             std::size_t seen = 0;
             try {
                 const auto ended =
-                    scan(*entry, [&](const NativeChangeRecords &change, const auto &) {
-                        const auto plan = engine::validate_change(change);
+                    scan(*entry, [&](const Plan &change, const auto &) {
+                        const auto &plan = change;
                         const auto &header = plan.header();
                         if (header.change && header.base) {
                             const auto point = bounds_.find({id, *header.change});
@@ -828,7 +827,7 @@ template <files::File File, class Lookup, class Dependencies> class NativeReplay
         };
         const auto deliver = [&](Entry *selected) {
             const auto &header = selected->next->header();
-            std::invoke(visit, header, selected->next->recorded_change(), *selected->next_end);
+            std::invoke(visit, header, *selected->next, *selected->next_end);
             if (header.kind == engine::ReplayKind::root ||
                 header.kind == engine::ReplayKind::child) {
                 progress.emplace(header.handle, Progress{core::ChangeNumber::before_first()});

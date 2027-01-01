@@ -280,7 +280,7 @@ void adopting_child_does_not_require_its_journal() {
     require(plan.units() == std::vector{fixture_root} && world.lookups[fixture_child] == 0,
             "parent adoption loaded a missing child journal");
     unsigned changes = 0;
-    plan.for_each([&](const s::NativeChangeRecords &, const auto &) { ++changes; });
+    plan.for_each([&](const s::NativeReplayEffects &, const auto &) { ++changes; });
     require(changes == 3, "root-only replay dropped parent-owned Child event");
     world.add(fixture_child, fixture_root);
     world.set(fixture_child, zero, {{fixture_root.uuid(), one}});
@@ -361,14 +361,14 @@ void causal_merge_reads_only_required_sources_and_keeps_fixed_eof() {
     world.set(fixture_child, one, {{fixture_root.uuid(), one}});
     world.set(fixture_root, one.next());
     std::vector<b::Uuid> order;
-    plan.for_each([&](const s::NativeChangeRecords &change, const auto &) {
-        order.push_back(change.transaction);
+    plan.for_each([&](const s::NativeReplayEffects &change, const auto &) {
+        order.push_back(change.header().transaction);
     });
     require(order == std::vector{root, first, birth, child_change, merge},
             "causal source merge followed independent journal order or newer EOF");
     std::vector<b::Uuid> again;
-    plan.for_each([&](const s::NativeChangeRecords &change, const auto &) {
-        again.push_back(change.transaction);
+    plan.for_each([&](const s::NativeReplayEffects &change, const auto &) {
+        again.push_back(change.header().transaction);
     });
     require(again == order && plan.database() == c::DatabaseId::from_uuid(id(1)),
             "source rescan changed captured input or database identity");
@@ -488,7 +488,7 @@ void earlier_ready_journal_preempts_a_streaming_child() {
                              Dependencies{});
     plan.validate();
     std::vector<b::Uuid> seen;
-    plan.for_each([&](const auto &change, const auto &) { seen.push_back(change.transaction); });
+    plan.for_each([&](const auto &change, const auto &) { seen.push_back(change.header().transaction); });
     require(seen == std::vector{root, first, birth, a, b, merge, c},
             "streaming changed the deterministic replay order");
 }
@@ -724,7 +724,7 @@ void seeded_source_never_decodes_earlier_records_and_keeps_fixed_tail() {
             "seeded full-tail preflight hid a torn uncommitted suffix");
     std::vector<b::Uuid> replayed;
     plan.for_each(
-        [&](const auto &change, const auto &) { replayed.push_back(change.transaction); });
+        [&](const auto &change, const auto &) { replayed.push_back(change.header().transaction); });
     require(replayed == std::vector{next},
             "seeded replay read or emitted records before its certified boundary");
     require(file.read(b::ByteOffset::zero(), file.length()) == untouched,
@@ -733,7 +733,7 @@ void seeded_source_never_decodes_earlier_records_and_keeps_fixed_tail() {
     world.set(fixture_root, one.next());
     replayed.clear();
     plan.for_each(
-        [&](const auto &change, const auto &) { replayed.push_back(change.transaction); });
+        [&](const auto &change, const auto &) { replayed.push_back(change.header().transaction); });
     require(replayed == std::vector{next}, "seeded rescan followed a later EOF");
     require(fence->blocked_reads == 0, "seeded input attempted a whole-prefix native record read");
     s::NativeReplayPlan unseeded(fixture_root, world.source(), Dependencies{});
@@ -775,7 +775,7 @@ void seeded_child_adoption_is_lazy_distinct_and_supports_historical_sources() {
                 plan.cut(fixture_child) == s::NativeReplayCut::required_prefix,
             "seeded source closure lost exact historical dependency proof");
     std::vector<b::Uuid> order;
-    plan.for_each([&](const auto &change, const auto &) { order.push_back(change.transaction); });
+    plan.for_each([&](const auto &change, const auto &) { order.push_back(change.header().transaction); });
     require(order == std::vector{source, merge},
             "seeded scheduler did not start from checkpoint progress");
     s::NativeReplayPlan missing_proof(
@@ -811,7 +811,7 @@ void seeded_zero_child_requires_no_child_journal_and_child_owner_starts_at_its_s
         plan.validate();
         unsigned count = 0;
         plan.for_each([&](const auto &change, const auto &) {
-            require(change.transaction == merge, "unexpected zero-child seed replay");
+            require(change.header().transaction == merge, "unexpected zero-child seed replay");
             ++count;
         });
         require(count == 1 && plan.units() == std::vector{fixture_root} &&
@@ -840,8 +840,8 @@ void seeded_zero_child_requires_no_child_journal_and_child_owner_starts_at_its_s
         plan.validate();
         unsigned selected = 0;
         plan.for_each([&](const auto &change, const auto &) {
-            if (change.handle == fixture_child.uuid()) {
-                require(change.transaction == next, "child replay consulted earlier own records");
+            if (change.header().journal_handle == fixture_child.uuid()) {
+                require(change.header().transaction == next, "child replay consulted earlier own records");
                 ++selected;
             }
         });
@@ -1046,7 +1046,7 @@ void genesis_seed_does_not_invent_an_existing_root() {
     s::NativeReplayPlan plan(fixture_root, world.source(), Dependencies{}, initial);
     plan.validate();
     std::vector<b::Uuid> order;
-    plan.for_each([&](const auto &change, const auto &) { order.push_back(change.transaction); });
+    plan.for_each([&](const auto &change, const auto &) { order.push_back(change.header().transaction); });
     require(order == std::vector{root, first},
             "genesis checkpoint fabricated a logical root before replay");
     auto existing = initial;

@@ -1871,16 +1871,16 @@ class NativeOpen {
                 bool repair_complete =
                     repairing && !selected->sealing.replay && genesis &&
                     replay->checkpoint(replay->space())->generation() == selected->seal.generation;
-                plan.for_each([&](const NativeChangeRecords &change, const auto &) {
-                    if (change.handle != unit.uuid() || repair_complete) {
+                plan.for_each([&](const NativeReplayEffects &change, const auto &) {
+                    if (change.header().journal_handle != unit.uuid() || repair_complete) {
                         return;
                     }
                     GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change,
                                     "handle", (unit).uuid().text());
                     context.observer.reached(Point::applying_change, unit);
-                    engine::apply_change(receiver, engine::validate_change(change));
+                    change.apply(receiver);
                     if (repairing && selected->sealing.replay &&
-                        change.transaction == selected->sealing.replay->own()) {
+                        change.header().transaction == selected->sealing.replay->own()) {
                         repair_complete = true;
                     }
                 });
@@ -2110,15 +2110,15 @@ class NativeOpen {
                                                                 std::to_string(ordinal)};
                     receiver.initialize_required_unit(definition);
                 }
-                plan.for_each([&](const NativeChangeRecords &change, const auto &) {
-                    if (change.handle != selected_unit.uuid()) {
+                plan.for_each([&](const NativeReplayEffects &change, const auto &) {
+                    if (change.header().journal_handle != selected_unit.uuid()) {
                         return;
                     }
                     GYLDAN_LOG_INFO(logger, "recovery.phase", "phase", Point::applying_change,
-                                    "handle", UnitId::from_uuid(change.handle).uuid().text());
+                                    "handle", UnitId::from_uuid(change.header().journal_handle).uuid().text());
                     context.observer.reached(Point::applying_change,
-                                             UnitId::from_uuid(change.handle));
-                    engine::apply_change(receiver, engine::validate_change(change));
+                                             UnitId::from_uuid(change.header().journal_handle));
+                    change.apply(receiver);
                     // A capacity retry can replace the whole mapping. Once this
                     // publication succeeds, seal earlier work under the same
                     // exclusion before retaining another generation of mappings.

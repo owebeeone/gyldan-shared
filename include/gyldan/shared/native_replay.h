@@ -126,6 +126,73 @@ inline JournalDocuments decode_journal_documents(const journal::CommittedTransac
     }
 }
 
+inline void require_journal_owner(const core::Record &opening, UnitId journal_owner,
+                                  const JournalPosition &end) {
+    const auto &first = opening.wire();
+    core::Uuid owner;
+    switch (first.kind) {
+    case core::RecordKind::Root: {
+        owner = core::RecordFields::uuid(first.root->handle);
+        break;
+    }
+    case core::RecordKind::Child: {
+        // The parent journal owns child-creation's attempt and prior mark.
+        owner = core::RecordFields::uuid(first.child->links.front().parent);
+        break;
+    }
+    case core::RecordKind::Close: {
+        owner = core::RecordFields::uuid(first.close->handle);
+        break;
+    }
+    case core::RecordKind::Begin: {
+        owner = core::RecordFields::uuid(first.begin->handle);
+        break;
+    }
+    case core::RecordKind::Merge: {
+        owner = core::RecordFields::uuid(first.merge->destination);
+        break;
+    }
+    default: {
+        throw base::Damaged(base::Damage::invalid_value);
+    }
+    }
+    if (owner != journal_owner.uuid()) {
+        throw DatabaseRefused(Refusal::journal_mismatch, journal_owner, {}, end);
+    }
+}
+
+using NativeReplayEffects = engine::ReplayEffects<NativeReplayTraits>;
+
+template <class Records>
+NativeReplayEffects decode_effects(const journal::CommitSummary &transaction,
+                                   const Records &records, UnitId owner,
+                                   JournalPublication before, const core::DecodeLimits &limits) {
+    bool decoding_commit = true;
+    try {
+        auto body = core::decode_commit(transaction.commit_body, limits);
+        decoding_commit = false;
+        return NativeReplayEffects::read(owner.uuid(), transaction.id.uuid(), std::move(before),
+                                         std::move(body), [&](auto next) {
+            bool first = true;
+            records([&](base::ByteView bytes) {
+                const auto record = core::decode_record(bytes, limits);
+                if (first) {
+                    require_journal_owner(record, owner, transaction.end);
+                    first = false;
+                }
+                next(record);
+            });
+        });
+    } catch (const core::DecodeBudgetExceeded &error) {
+        throw JournalDecodeRefused(error, decoding_commit, owner, transaction.id.uuid(),
+                                   transaction.end);
+    } catch (const base::Damaged &) {
+        throw DatabaseRefused(Refusal::journal_invalid, owner, {}, transaction.end);
+    } catch (const core::ValueError &) {
+        throw DatabaseRefused(Refusal::journal_invalid, owner, {}, transaction.end);
+    }
+}
+
 inline NativeChangeRecords decode_change(const journal::CommittedTransaction &transaction,
                                          UnitId journal_owner, JournalPublication before,
                                          const core::DecodeLimits &limits = {}) {
@@ -136,37 +203,7 @@ inline NativeChangeRecords decode_change(const journal::CommittedTransaction &tr
         if (change.records.empty()) {
             throw base::Damaged(base::Damage::missing);
         }
-        const auto &first = change.records.front().wire();
-        core::Uuid owner;
-        switch (first.kind) {
-        case core::RecordKind::Root: {
-            owner = core::RecordFields::uuid(first.root->handle);
-            break;
-        }
-        case core::RecordKind::Child: {
-            // The parent journal owns child-creation's attempt and prior mark.
-            owner = core::RecordFields::uuid(first.child->links.front().parent);
-            break;
-        }
-        case core::RecordKind::Close: {
-            owner = core::RecordFields::uuid(first.close->handle);
-            break;
-        }
-        case core::RecordKind::Begin: {
-            owner = core::RecordFields::uuid(first.begin->handle);
-            break;
-        }
-        case core::RecordKind::Merge: {
-            owner = core::RecordFields::uuid(first.merge->destination);
-            break;
-        }
-        default: {
-            throw base::Damaged(base::Damage::invalid_value);
-        }
-        }
-        if (owner != journal_owner.uuid()) {
-            throw DatabaseRefused(Refusal::journal_mismatch, journal_owner, {}, transaction.end);
-        }
+        require_journal_owner(change.records.front(), journal_owner, transaction.end);
         // Public Engine validation reuses Core's complete RecordedUnit and
         // determines the authoritative effect plan; this adapter invents none.
         static_cast<void>(engine::validate_change(change));
@@ -257,6 +294,28 @@ template <files::File File> class NativeReplayStream {
     }
 
   public:
+    template <class Visit> journal::JournalEnded effects(Visit &&visit, bool prefix) {
+        auto before = initial_;
+        const auto scan = [&](const journal::CommitSummary &tx, const auto &records) {
+            if (structural_ && main_ && !tx.has_records) {
+                structural_->require_control(tx.commit_body);
+            } else {
+                auto change = decode_effects(tx, records, owner_, before, limits_);
+                const auto &first = change.opening();
+                const auto kind = first.wire().kind;
+                if (structural_ && (kind == core::RecordKind::Child ||
+                                    kind == core::RecordKind::Merge)) {
+                    structural_->require_adoptable(detail::StructuralIntent::from(
+                        owner_.uuid(), tx.id.uuid(), first));
+                }
+                std::invoke(visit, std::move(change), tx.end);
+            }
+            before = {tx.end, tx.id};
+        };
+        return prefix ? reader_.for_each_record_stream_prefix(scan)
+                      : reader_.for_each_record_stream(scan);
+    }
+
     // Each pass resets only this small cursor; the native Reader retains the
     // original EOF. A visitor may retain a change because its documents own
     // their bytes. No vector of all changes is accumulated by this stream.

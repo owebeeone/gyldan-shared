@@ -404,8 +404,9 @@ before any Journal preparation or candidate-file creation:
 NativeReplayPlan plan(root_unit, requested_units, lookup, dependencies);
 plan.validate();
 const auto required_units = plan.units();
-plan.for_each([](const NativeChangeRecords& change, const JournalPosition& end) {
-    // Apply through the public Engine receiver after required durability.
+plan.for_each([&](const NativeReplayEffects& change, const JournalPosition& end) {
+    // After required durability, select the owning journal via
+    // change.header().journal_handle and call change.apply(receiver).
 });
 ```
 
@@ -453,7 +454,7 @@ ordinary source-discovery and birth-proof policy.
 `validate()` checks each required fixed input, committed birth authority,
 structural plans, per-unit progression, duplicate attempts and causal
 eligibility without applying a model effect. It retains only adoption facts
-and one next owning Core plan per required journal, and discards Journal's
+and one next owning effect plan per required journal, and discards Journal's
 transaction-outcome index. `units()` returns stable UUID order for
 authority acquisition. `child_proof(unit)` exposes a required child's parent,
 mode, captured birth view, creation attempt and prior position. `known_file`,
