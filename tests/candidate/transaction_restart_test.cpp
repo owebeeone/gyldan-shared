@@ -96,8 +96,34 @@ void recover(auto &dir, unsigned rows, std::string_view mode) {
     require(activate_fresh(rebuilt) > 0, "missing sealed prefix");
     // Once ready, ordinary unmap retains the file handle.
     p::Space::close_files = false;
+    const auto last = frontier(rebuilt).allocation_mark().segment();
     auto current = rebuilt.backend.latest();
     check_values<engine::ModelLayout<Backend>>(current, rows, rebuilt.space);
+    // Open an independent reader after activation, without handing over
+    // writer pointers, mapping state, or an observed inventory.
+    const auto retained = p::MeasuredMapping::live;
+    p::MeasuredMapping::limit_bytes = retained + (64ULL << 20);
+    if (rows == 1024) {
+        bool refused = false;
+        try {
+            static_cast<void>(p::Space::open(rebuilt.fixture.folder, rebuilt.config));
+        } catch (const p::MappingLimit &) {
+            refused = true;
+        }
+        require(refused && p::MeasuredMapping::live == retained, "eager open control");
+    }
+    {
+        p::Space reader{p::Space::open_windowed_reader(rebuilt.fixture.folder, rebuilt.config)};
+        auto provider = std::make_shared<p::DirectBase>(reader, generations::HeapLock::Name{});
+        Backend backend(provider, rebuilt.config.tree_layout);
+        auto view = backend.latest();
+        check_values<engine::ModelLayout<Backend>>(view, rows, reader);
+        for (auto n = mapped::SegmentNumber::at(2); n <= last; n = n.next()) {
+            const auto slot = reader.context_handle()->slots.segment(n);
+            require(slot && !slot->mapping && !slot->file, "retained reader attachment");
+        }
+    }
+    require(p::MeasuredMapping::live == retained, "reader retained mapping");
     std::cout << "verified " << rows << ' ' << rows * (columns + 1) << " 1\n";
 }
 } // namespace
