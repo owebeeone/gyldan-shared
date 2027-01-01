@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
         } else if (run_fresh<p::DirectUnit>(argc, argv) != 0) {
             return 1;
         }
-        require(Map::live == 0, "unit retained mappings");
+        require(Map::live == 0 && !Map::Charge::head, "unit retained mappings");
         std::cout << "mapped_bytes=" << Map::peak << " evictions=" << p::Space::evictions
                   << " sampled_mappings=" << p::Space::high_water << '\n';
         require(p::Space::evictions > 0, "window did not evict");

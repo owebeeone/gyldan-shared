@@ -35,6 +35,42 @@ auto property(unsigned index) {
     return "field" + std::to_string(index);
 }
 
+// ModelLayout::create issues several independent tree operations. All keys
+// and input values are owned temporaries, and each get result has gone out
+// of scope before the next call. Evict only at those boundaries.
+template <class Backend> struct CreationStorage {
+    using InternId = typename Backend::InternId;
+    using View = typename Backend::View;
+    using KeyView = typename Backend::KeyView;
+    using Bytes = typename Backend::Bytes;
+
+    struct Writer {
+        typename Backend::Writer &target;
+        p::Space &space;
+        unsigned row;
+
+        void prepare(std::string_view phase) {
+            space.reserve_tree();
+            p::MeasuredMapping::mark(phase, row);
+        }
+
+        auto intern(KeyView key) {
+            prepare("create.intern");
+            return target.intern(key);
+        }
+
+        auto get(KeyView key) {
+            prepare("create.get");
+            return target.get(key);
+        }
+
+        void put(KeyView key, Bytes value) {
+            prepare("create.put");
+            target.put(key, value);
+        }
+    };
+};
+
 // This fixture's only accepted grammar is Create followed by exactly 128
 // consecutive fresh string fields in schema order. No overwritten slots.
 template <class Backend> struct Fresh {
@@ -46,6 +82,9 @@ template <class Backend> struct Fresh {
     unsigned fields = columns;
     unsigned rows = 0;
     k::Uuid current{};
+    using Id = typename Backend::InternId;
+    std::optional<Id> current_id{};
+    std::array<std::optional<Id>, columns> names{};
 
     void apply(const k::Record &document) {
         const auto &wire = document.wire();
@@ -54,7 +93,13 @@ template <class Backend> struct Fresh {
             fields = 0;
             current = Fields::uuid(wire.create->instance);
             require(Fields::uuid(wire.create->concept_id) == sample, "incorrect concept");
-            Layout::create(writer, current, sample);
+            if (p::Space::hot) {
+                using Target = CreationStorage<Backend>;
+                typename Target::Writer proxy{writer, space, rows};
+                engine::ModelLayout<Target>::create(proxy, current, sample);
+            } else {
+                Layout::create(writer, current, sample);
+            }
             ++rows;
             return;
         }
@@ -68,8 +113,15 @@ template <class Backend> struct Fresh {
                     !Fields::keyed_placement(set) && value.kind() == k::ValueKind::text,
                 "invalid scalar");
         if (batch) {
-            const auto instance = Layout::intern_uuid(writer, current);
-            const auto field = Layout::intern_name(writer, name);
+            p::MeasuredMapping::mark("intern", rows);
+            if (!fields || !p::Space::hot) {
+                current_id = Layout::intern_uuid(writer, current);
+            }
+            if (!names[fields] || !p::Space::hot) {
+                names[fields] = Layout::intern_name(writer, name);
+            }
+            const auto instance = *current_id;
+            const auto field = *names[fields];
             const auto row = Layout::slot_key(instance, field, key);
             const auto cell = Layout::encode_slot(writer, instance, field, key, value, {},
                                                   model_change, {}, true);
@@ -78,6 +130,8 @@ template <class Backend> struct Fresh {
             pending.emplace_back(std::vector<std::byte>(a.begin(), a.end()),
                                  std::vector<std::byte>(v.begin(), v.end()));
             if (fields + 1 == columns) {
+                space.reserve_tree();
+                p::MeasuredMapping::mark("put", rows);
                 writer.put_fresh(pending);
                 pending.clear();
             }
@@ -85,8 +139,8 @@ template <class Backend> struct Fresh {
             Layout::write(writer, {current, name, key}, value, {}, model_change, {}, true);
         }
         ++fields;
-        if (fields == columns && rows % 32 == 0) {
-            space.trim();
+        if (fields == columns || (p::Space::hot && fields % 8 == 0)) {
+            space.boundary(rows);
         }
     }
 };
@@ -175,15 +229,15 @@ template <class Backend> void replay(auto &capture, Fresh<Backend> &model, unsig
                             record.size() == 17 + count * 16,
                         "invalid creation count");
                 for (unsigned i = 0; i < count; ++i) {
+                    model.space.reserve_tree();
+                    p::MeasuredMapping::mark("rank", static_cast<unsigned>(rank));
                     const auto entry =
                         Layout::instance(model.writer, d::uuid_at(record, 17 + i * 16));
                     ++rank;
                     require(entry && entry->concept_id == sample &&
                                 engine::CreationNumberCodec::to_external(entry->order) == rank,
                             "wrong creation order");
-                    if (rank % 32 == 0) {
-                        model.space.trim();
-                    }
+                    model.space.boundary(rank);
                 }
             } else {
                 require(!pages && operations < rows * (columns + 1), "late operation");
@@ -204,23 +258,56 @@ template <class Backend> void replay(auto &capture, Fresh<Backend> &model, unsig
     require(finished, "missing terminal");
 }
 
+// These point reads return owned values. A mapping refusal leaves no
+// mutation or borrowed address. Retry just that lookup once with a cold
+// cache after unwinding the tree traversal, never a transaction prefix.
+template <class Lookup> auto point_read(p::Space &space, Lookup &&lookup) {
+    try {
+        return lookup();
+    } catch (const p::MappingLimit &) {
+        if (!p::Space::hot) {
+            throw;
+        }
+    }
+    space.trim();
+    ++p::Space::read_retries;
+    return lookup();
+}
+
 template <class Layout> void check_values(auto &read, unsigned rows, p::Space &space) {
     auto ids = b::CountingUuidSource::continuing_after(attempt.uuid());
+    std::array<std::optional<typename Layout::InternId>, columns> names{};
     for (unsigned i = 0; i < rows; ++i) {
+        p::MeasuredMapping::mark("read", i);
         const auto instance = ids.next();
         const auto expected = k::Value::string(std::to_string(i));
-        const auto created = Layout::instance(read, instance);
+        const auto created = point_read(space, [&] { return Layout::instance(read, instance); });
         require(created && created->concept_id == sample &&
                     engine::CreationNumberCodec::to_external(created->order) == i + 1,
                 "missing creation");
+        p::MeasuredMapping::mark("uuid", i);
+        const auto local =
+            p::Space::hot ? point_read(space, [&] { return Layout::find_uuid(read, instance); })
+                          : std::nullopt;
         for (unsigned n = 0; n < columns; ++n) {
-            const auto slot = Layout::slot(read, {instance, property(n), k::Key::none()});
+            if (p::Space::hot && !names[n]) {
+                names[n] = point_read(space, [&] { return Layout::find_name(read, property(n)); });
+            }
+            p::MeasuredMapping::mark("slot", i);
+            const auto slot = point_read(space, [&] {
+                return p::Space::hot
+                           ? Layout::slot(read, local.value(), names[n].value(), k::Key::none())
+                           : Layout::slot(read, {instance, property(n), k::Key::none()});
+            });
             require(slot.value == expected && slot.last_write == model_change,
                     "wrong recovered value");
         }
-        if ((i + 1) % 32 == 0) {
-            space.trim();
+        if (!p::Space::hot) {
+            space.boundary(i + 1);
         }
+    }
+    if (p::Space::hot) {
+        space.trim();
     }
 }
 

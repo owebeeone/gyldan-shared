@@ -28,9 +28,24 @@ struct MappingLimit : std::runtime_error {
 struct MeasuredMapping : f::Mapping {
     inline static thread_local std::uint64_t live = 0, peak = 0;
     inline static thread_local std::uint64_t limit_bytes = UINT64_MAX;
+    inline static thread_local std::uint64_t tick = 0;
+    inline static thread_local std::string_view phase = "setup";
+    inline static thread_local unsigned row = 0;
+    inline static thread_local std::uint64_t start = 0;
+
+    static void mark(std::string_view stage, unsigned at) {
+        phase = stage;
+        row = at;
+        start = live;
+    }
 
     struct Charge {
         std::uint64_t bytes;
+        inline static thread_local Charge *head = nullptr;
+        Charge *next = nullptr;
+        Charge **link = nullptr;
+        const void *base = nullptr;
+        std::uint64_t used = ++tick;
 
         explicit Charge(std::uint64_t n) : bytes(n) {
             if (live > limit_bytes || n > limit_bytes - live) {
@@ -38,9 +53,22 @@ struct MeasuredMapping : f::Mapping {
             }
             live += n;
             peak = std::max(peak, live);
+            link = &head;
+            next = head;
+            if (next) {
+                next->link = &next;
+            }
+            head = this;
         }
 
+        Charge(const Charge &) = delete;
+        Charge &operator=(const Charge &) = delete;
+
         ~Charge() {
+            *link = next;
+            if (next) {
+                next->link = link;
+            }
             live -= bytes;
         }
     };
@@ -53,6 +81,7 @@ struct MeasuredMapping : f::Mapping {
         auto pin = std::make_unique<Charge>(b::NumberAccess::raw(file.length()));
         auto mapped = f::Mapping::map(file, alignment, access, limit);
         require(b::NumberAccess::raw(mapped.length()) == pin->bytes, "private file changed");
+        pin->base = mapped.base();
         return {std::move(mapped), std::move(pin)};
     }
 };
@@ -71,6 +100,17 @@ struct Space : FileSpace {
     inline static thread_local bool windows = false;
     inline static thread_local std::size_t evictions = 0;
     inline static thread_local std::size_t high_water = 0;
+    inline static thread_local unsigned hot = 0;
+    inline static thread_local unsigned read_retries = 0;
+    using Parent::view;
+
+    static g::SegmentView view(context *s, m::SegmentNumber number) {
+        auto result = Parent::view(s, number);
+        if (hot && result.is_known() && number != m::SegmentNumber::control()) {
+            s->slots.segment(number)->mapping->charge->used = ++MeasuredMapping::tick;
+        }
+        return result;
+    }
 
     static void check_registered_payload(const void *payload) {
         if (windows) {
@@ -104,17 +144,41 @@ struct Space : FileSpace {
 
     // Only used in a private, single-threaded unit, between complete
     // operations. No fixed leases or borrowed payloads survive the boundary.
-    void trim() {
+    void reserve_tree() {
+        if (hot && MeasuredMapping::live > 48ULL * 1024 * 1024) {
+            trim(6);
+        }
+    }
+
+    void boundary(std::uint64_t rows) {
+        if (hot) {
+            if (MeasuredMapping::live > 64ULL * 1024 * 1024) {
+                trim(hot);
+            }
+        } else if (rows % 32 == 0) {
+            trim();
+        }
+    }
+
+    void trim(unsigned keep = 0) {
         if (windows) {
-            std::size_t count = 0;
-            for (const auto &item : context_handle()->owned) {
-                const auto n = item->registration.number;
-                if (state(n) == m::MappingState::mapped) {
-                    ++count;
-                    release(n);
+            // Scan active mappings only. Collect coordinates before eviction
+            // since unmap removes the corresponding charge from the list.
+            using Entry = std::pair<std::uint64_t, m::SegmentNumber>;
+            std::vector<Entry> eligible;
+            for (auto *item = MeasuredMapping::Charge::head; item; item = item->next) {
+                const auto found = Parent::locate(item->base);
+                if (found && found->space == context_handle() &&
+                    found->segment != m::SegmentNumber::control() &&
+                    found->segment != m::SegmentNumber::first()) {
+                    eligible.emplace_back(item->used, found->segment);
                 }
             }
-            high_water = std::max(high_water, count);
+            high_water = std::max(high_water, eligible.size() + 1);
+            std::sort(eligible.begin(), eligible.end(), std::greater<>{});
+            for (std::size_t i = keep; i < eligible.size(); ++i) {
+                release(eligible[i].second);
+            }
         }
     }
 
@@ -160,7 +224,8 @@ inline m::UnitSpec spec(m::SegmentSize size = m::SegmentSize::smallest()) {
              {c::DatabaseId::from_uuid(id), c::UnitId::from_uuid(id), {}}},
             c::WorkingSetId::from_uuid(b::Uuid::parse("00000000-0000-4000-8000-000000000002")),
             m::Tier::of(1),
-            size};
+            size,
+            Space::hot ? m::Availability::rebuilding : m::Availability::ready};
 }
 
 struct Fixture {
@@ -200,7 +265,15 @@ template <class Provider, class Storage> struct TestUnit {
     s::NativeUnitStorage<>::AuthorityType authority{fixture.folder};
     s::NativeUnitStorage<>::Lease lease =
         authority.unit(config.naming.handle.database, config.naming.handle.unit);
-    Space space{Space::open(fixture.folder, config, m::Access::writer)};
+    // All test units are private and have an exclusive lease. Use the
+    // rebuild directory to bind files once before any data segments exist.
+    Space space = [&] {
+        if (Space::hot) {
+            auto source = Space::open(fixture.folder, config, m::Access::rebuilding);
+            return Space{source.private_rebuild_peer()};
+        }
+        return Space{Space::open(fixture.folder, config, m::Access::writer)};
+    }();
     std::shared_ptr<Provider> store = std::make_shared<Provider>(space, g::HeapLock::Name{});
     Storage backend{store, config.tree_layout};
 };
