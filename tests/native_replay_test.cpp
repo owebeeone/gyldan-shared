@@ -276,7 +276,8 @@ void indexed_effects_outlive_reader_and_retry_after_io_failure() {
         decisions.push_back({core::NumericCodec::from_external<core::OperationNumber>(n),
                              core::ReplayEffect::effective});
     }
-    tx.commit(core::Commits::make(core::ChangeNumber::first(), zero, decisions, {}).encoded());
+    const auto body = core::Commits::make(core::ChangeNumber::first(), zero, decisions, {});
+    tx.commit(body.encoded());
     std::optional<s::NativeReplayEffects> retained;
     fixture.stream().effects([&](auto plan, const auto &) {
         if (plan.header().transaction == id(201)) {
