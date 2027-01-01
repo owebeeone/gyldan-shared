@@ -116,9 +116,9 @@ template <class Traits, files::TemporaryFolder Folder> class TransactionWorkspac
         Charge pin_;
         typename Index::Snapshot root_;
 
-        explicit Snapshot(const TransactionWorkspace &workspace)
+        Snapshot(const TransactionWorkspace &workspace, const Index &source)
             : pool_(workspace.pool_), owner_(workspace.generation_),
-              pin_(pool_.cache(Traits::pin_budget)), root_(workspace.index_.snapshot()) {}
+              pin_(pool_.cache(Traits::pin_budget)), root_(source.snapshot()) {}
 
       public:
         Snapshot(const Snapshot &) = delete;
@@ -155,10 +155,16 @@ template <class Traits, files::TemporaryFolder Folder> class TransactionWorkspac
     TransactionWorkspace &operator=(const TransactionWorkspace &) = delete;
 
     Snapshot snapshot() const {
-        return Snapshot(*this);
+        return Snapshot(*this, index_);
     }
 
     template <class Producer> void stage(Producer &&produce) {
+        stage_then(std::forward<Producer>(produce), nullptr);
+    }
+
+    // The staging sink can reread the prospective root after the last
+    // preflight write. A throwing sink leaves the installed root alone.
+    template <class Producer, class Accept> void stage_then(Producer &&produce, Accept &&accept) {
         Mutation guard(active_);
         auto worker = pool_.worker();
         auto candidate = index_;
@@ -177,6 +183,10 @@ template <class Traits, files::TemporaryFolder Folder> class TransactionWorkspac
         });
         if (failed) {
             std::rethrow_exception(failed);
+        }
+        if constexpr (!std::is_same_v<std::remove_cvref_t<Accept>, std::nullptr_t>) {
+            const Snapshot pending(*this, candidate);
+            accept(pending);
         }
         index_.install(candidate);
     }

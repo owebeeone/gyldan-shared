@@ -1,5 +1,7 @@
-#include "transaction_ranges.h"
+#include "transaction_journal_fixture.h"
 #include "transaction_decisions.h"
+#include <charconv>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 
@@ -29,48 +31,7 @@ template <class Error> void refused(auto &&fn) {
     throw std::runtime_error("expected range refusal");
 }
 
-template <class Folder> struct Fixture {
-    using File = typename Folder::file;
-    using Lock = typename Folder::lock;
-    using Reopen = j::FileReopener<Folder>;
-    using Traits = j::JournalTraits<File, Lock, f::FixedProcess, Reopen>;
-    Folder &folder;
-    f::SystemUuidSource ids;
-    f::FixedProcess process = f::FixedProcess::identified_by(ids.next());
-    c::CommonHeader header{c::FileKind::journal(),
-                           j::format_version,
-                           c::CommonVersion::current(),
-                           c::DatabaseId::from_uuid(ids.next()),
-                           c::FileId::from_uuid(ids.next()),
-                           c::UnitId::from_uuid(ids.next()),
-                           c::FileRole::root_journal,
-                           c::Coordinates::none(),
-                           {},
-                           {}};
-    c::Catalog<c::CatalogTraits<Folder>> catalog{folder, j::kind_readers()};
-    Lock held{typename Lock::name_type{
-        folder, f::FileName::from_native(
-                    std::string(c::lock_file_of(header.database, header.unit).text()))}};
-    c::NamingContext context{c::DatabaseStem::from_text("stream"),
-                             {header.database, header.unit, {}}};
-    f::FileName name = j::create_journal(catalog, context, header).name;
-
-    explicit Fixture(Folder &dir) : folder(dir) {}
-
-    auto writer(Count buffer) {
-        return j::JournalWriter<Traits>::open(folder.open(name), held, process,
-                                              Reopen{&folder, name},
-                                              j::WriterOptions{buffer, s::range_limits});
-    }
-
-    auto file() {
-        return folder.open(name);
-    }
-
-    auto temp() {
-        return s::private_scratch(folder, {Count::mebibytes(128), Count::kibibytes(4)});
-    }
-};
+using s::test::Fixture;
 
 void interleaved() {
     f::MemoryFolders folders;
@@ -159,6 +120,34 @@ void interleaved() {
 }
 
 // Private generic Journal payloads, never a Shared catalog encoding.
+b::Bytes stage_wide(auto &tx, unsigned operations, std::size_t width) {
+    using core::NumericCodec;
+    b::Bytes input(width, 42);
+    input[0] = 0;
+    for (unsigned i = 1; i <= operations; ++i) {
+        d::put(input, 1, 8, i);
+        tx.add(input);
+    }
+    s::DecisionPacker packer;
+    const auto emit = [&](s::DecisionRange page) {
+        b::Bytes data(17, 1);
+        d::put(data, 1, 8, NumericCodec::to_external(page.first));
+        d::put(data, 9, 8, NumericCodec::to_external(page.count));
+        b::append(data, page.packed);
+        tx.add(data);
+    };
+    for (unsigned i = 1; i <= operations; ++i) {
+        packer.append(
+            {NumericCodec::from_external<core::OperationNumber>(i), core::ReplayEffect::effective},
+            emit);
+    }
+    const auto totals = packer.finish(emit);
+    b::Bytes end(16);
+    d::put(end, 0, 8, NumericCodec::to_external(totals.operations));
+    d::put(end, 8, 8, NumericCodec::to_external(totals.ranges));
+    return end;
+}
+
 void wide(auto &dir, unsigned operations, std::size_t width) {
     Fixture fixture(dir);
     using core::NumericCodec;
@@ -166,29 +155,7 @@ void wide(auto &dir, unsigned operations, std::size_t width) {
     {
         auto writer = fixture.writer(Count::kibibytes(64));
         auto tx = writer.begin(id);
-        b::Bytes input(width, 42);
-        input[0] = 0;
-        for (unsigned i = 1; i <= operations; ++i) {
-            d::put(input, 1, 8, i);
-            tx.add(input);
-        }
-        s::DecisionPacker packer;
-        const auto emit = [&](s::DecisionRange page) {
-            b::Bytes data(17, 1);
-            d::put(data, 1, 8, NumericCodec::to_external(page.first));
-            d::put(data, 9, 8, NumericCodec::to_external(page.count));
-            b::append(data, page.packed);
-            tx.add(data);
-        };
-        for (unsigned i = 1; i <= operations; ++i) {
-            packer.append({NumericCodec::from_external<core::OperationNumber>(i),
-                           core::ReplayEffect::effective},
-                          emit);
-        }
-        const auto totals = packer.finish(emit);
-        b::Bytes end(16);
-        d::put(end, 0, 8, NumericCodec::to_external(totals.operations));
-        d::put(end, 8, 8, NumericCodec::to_external(totals.ranges));
+        const auto end = stage_wide(tx, operations, width);
         tx.commit(end);
     }
     auto temp = fixture.temp();
@@ -228,10 +195,141 @@ void wide(auto &dir, unsigned operations, std::size_t width) {
               << " journal=" << d::raw(fixture.file().length()) << " scratch=" << d::raw(temp.end())
               << '\n';
 }
+
+// Subprocess-only modes use fresh directories owned by the Python harness.
+const auto crash_id =
+    j::TransactionId::from_uuid(b::Uuid::parse("4f696f8a-016e-4e15-89b6-ab21c67b5a95"));
+constexpr std::size_t crash_width = 16;
+
+// Independent of DecisionValidator and the writer's packing helpers. Check
+// each field and bit against the generated stream, including zero spare bits.
+struct Oracle {
+    unsigned expected;
+    unsigned rows = 0;
+    unsigned decisions = 0;
+    unsigned ranges = 0;
+    unsigned commits = 0;
+
+    void record(b::ByteView bytes) {
+        require(commits == 0);
+        if (rows < expected) {
+            ++rows;
+            require(bytes.size() == crash_width && bytes[0] == 0 && d::get(bytes, 1, 8) == rows &&
+                    std::ranges::all_of(bytes.subspan(9), [](auto value) { return value == 42; }));
+            return;
+        }
+        const auto count = std::min(32768U, expected - decisions);
+        require(count != 0 && bytes.size() == 17 + (count + 7) / 8 && bytes[0] == 1 &&
+                d::get(bytes, 1, 8) == decisions + 1 && d::get(bytes, 9, 8) == count);
+        for (unsigned i = 0; i < count; i += 8) {
+            require(bytes[17 + i / 8] == (1U << std::min(8U, count - i)) - 1);
+        }
+        decisions += count;
+        ++ranges;
+    }
+
+    void terminal(b::ByteView bytes) {
+        require(commits == 0 && rows == expected && decisions == expected && bytes.size() == 16 &&
+                d::get(bytes, 0, 8) == expected && d::get(bytes, 8, 8) == ranges);
+        ++commits;
+    }
+};
+
+void verify(auto &dir, const auto &name, unsigned operations, bool committed) {
+    const auto open = [&] { return dir.open(name, {f::FileAccess::read_only}); };
+    auto file = open();
+    const auto headers = d::read_headers(file);
+    const auto checkpoints = d::read_checkpoints(file, headers);
+    const auto limit = Offset::zero() + file.length();
+    // Demonstrate an actual surviving attempt even when replay must be empty.
+    Oracle persisted{operations};
+    d::DiscardOutcomes ignored;
+    const auto scan = d::scan(
+        file, headers, checkpoints, limit, std::nullopt, ignored, [](const auto &) {},
+        s::range_limits, d::ScanMode::discard_payloads,
+        [&](auto first, auto, const auto &, const auto &chunk) {
+            require(first == headers.data && chunk.transaction == crash_id);
+            if (chunk.kind == j::ChunkKind::records) {
+                chunk.visit_records([&](auto bytes) { persisted.record(bytes); });
+            } else {
+                require(chunk.kind == j::ChunkKind::commit);
+                persisted.terminal(chunk.body);
+            }
+        });
+    require(scan.ended.end == j::JournalEnd::clean && persisted.rows == operations &&
+            persisted.decisions >= operations / 32768U * 32768U);
+    if (committed) {
+        require(scan.unfinished.empty() && persisted.commits == 1 && checkpoints.trusted &&
+                checkpoints.latest &&
+                d::PositionAccess::end(checkpoints.latest->position) == limit);
+    } else {
+        require(scan.unfinished.size() == 1 && scan.unfinished.contains(crash_id) &&
+                persisted.commits == 0 && !scan.last_commit);
+    }
+    auto temp = s::private_scratch(dir, {Count::mebibytes(512), Count::kibibytes(4)});
+    s::TransactionRanges capture(open(), temp);
+    Oracle replayed{operations};
+    capture.replay(
+        [&](auto tx, auto first, auto bytes) {
+            require(committed && tx == crash_id && first == headers.data);
+            replayed.record(bytes);
+        },
+        [&](auto tx, auto first, auto bytes) {
+            require(committed && tx == crash_id && first == headers.data);
+            replayed.terminal(bytes);
+        });
+    require(replayed.commits == (committed ? 1U : 0U));
+    std::cout << "verified " << replayed.rows << ' ' << replayed.decisions << ' '
+              << replayed.commits << '\n';
+}
+
+void subprocess(std::string_view mode, std::string_view count) {
+    unsigned operations{};
+    const auto result = std::from_chars(count.data(), count.data() + count.size(), operations);
+    require(result.ec == std::errc{} && result.ptr == count.data() + count.size() &&
+            operations >= 32768U && operations <= 16777216U);
+    f::DiskFolders folders;
+    const auto cwd = std::filesystem::current_path();
+    if (mode == "precommit" || mode == "postcommit") {
+        const auto path = cwd / "writer";
+        require(std::filesystem::create_directory(path));
+        auto dir = folders.open(f::FolderPath::from_native(path));
+        Fixture fixture(dir);
+        // A complete decision page exceeds this threshold. At least one
+        // page and all operations reach the journal before the first exit.
+        auto writer = fixture.writer(Count::kibibytes(4));
+        auto tx = writer.begin(crash_id);
+        const auto end = stage_wide(tx, operations, crash_width);
+        if (mode == "postcommit") {
+            tx.commit(end);
+        }
+        std::cout << mode << ' ' << operations << ' ' << fixture.name.native().string()
+                  << std::endl;
+        std::_Exit(mode == "precommit" ? 73 : 74);
+    }
+    require(mode == "exhaust" || mode == "verify-precommit" || mode == "verify-postcommit");
+    auto dir = folders.open(f::FolderPath::from_native(cwd));
+    const auto entries = dir.entries();
+    require(entries.size() == 1);
+    const auto &name = entries.front();
+    if (mode == "exhaust") {
+        auto temp = s::private_scratch(dir, {Count::bytes(1), Count::kibibytes(4)});
+        refused<s::ScratchFull>([&] {
+            s::TransactionRanges capture(dir.open(name, {f::FileAccess::read_only}), temp);
+        });
+        std::cout << "scratch-full\n";
+    } else {
+        verify(dir, name, operations, mode == "verify-postcommit");
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3) {
+            subprocess(argv[1], argv[2]);
+            return 0;
+        }
         interleaved();
         const auto path = std::filesystem::temp_directory_path() /
                           ("gyldan-ranges-" + f::SystemUuidSource{}.next().text());

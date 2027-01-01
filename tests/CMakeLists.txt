@@ -77,6 +77,11 @@ transaction_candidate(transaction_preflight)
 transaction_candidate(transaction_capacity)
 transaction_candidate(transaction_decisions)
 transaction_candidate(transaction_ranges)
+add_test(NAME shared.transaction_ranges_crash COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/candidate/transaction_ranges_crash.py
+    $<TARGET_FILE:shared_transaction_ranges_test>)
+set_tests_properties(shared.transaction_ranges_crash PROPERTIES TIMEOUT 180)
+transaction_candidate(transaction_stores)
 add_executable(shared_headers_test headers_test.cpp)
 target_link_libraries(shared_headers_test PRIVATE gyldan::shared)
 set_target_properties(shared_headers_test PROPERTIES CXX_EXTENSIONS OFF)
