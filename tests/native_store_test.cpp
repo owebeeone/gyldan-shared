@@ -1,3 +1,4 @@
+#include <array>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -33,7 +34,23 @@ struct RetryObservedFolder : f::DiskFolders::folder {
 };
 
 struct ObservedMapping {
+    struct Lifetime {
+        inline static std::uint64_t live = 0;
+        inline static std::uint64_t peak = 0;
+        std::uint64_t bytes;
+
+        explicit Lifetime(b::ByteCount length) : bytes(b::NumberAccess::raw(length)) {
+            live += bytes;
+            peak = std::max(peak, live);
+        }
+
+        ~Lifetime() {
+            live -= bytes;
+        }
+    };
+
     f::Mapping mapping;
+    std::unique_ptr<Lifetime> lifetime;
     inline static bool fail_next = false;
     inline static unsigned maps = 0;
     inline static unsigned flushes = 0;
@@ -50,7 +67,9 @@ struct ObservedMapping {
             throw f::IoError(f::IoFault::map, std::make_error_code(std::errc::not_enough_memory),
                              f::IoSubject::system(f::SystemResource::address_space));
         }
-        return {f::Mapping::map(file, alignment, access, limit)};
+        auto region = f::Mapping::map(file, alignment, access, limit);
+        auto lifetime = std::make_unique<Lifetime>(region.length());
+        return {std::move(region), std::move(lifetime)};
     }
 
     auto base() const noexcept {
@@ -335,6 +354,29 @@ struct ProbeReservation {
 };
 
 struct ProbeTraits : m::MappedTraits<f::DiskFolders::folder, ObservedMapping, ProbeReservation> {
+    // Fresh fixtures only. Bound the dirty allocation span per segment across
+    // all retries, including gaps and padding between payloads.
+    struct Span {
+        std::uint64_t first = 0;
+        std::uint64_t end = 0;
+    };
+    inline static std::array<Span, 128> spans{};
+    inline static std::uint64_t allocated = 0;
+    inline static std::uint64_t last_segment = 0;
+
+    static void observe_allocation(m::SegmentNumber number, b::ByteOffset offset,
+                                   b::ByteCount bytes) noexcept {
+        allocated += b::NumberAccess::raw(bytes);
+        last_segment =
+            std::max(last_segment, static_cast<std::uint64_t>(b::NumberAccess::raw(number)));
+        if (last_segment < spans.size()) {
+            auto &span = spans[b::NumberAccess::raw(number)];
+            const auto start = b::NumberAccess::raw(offset);
+            span.first = span.end ? std::min(span.first, start) : start;
+            span.end = std::max(span.end, start + b::NumberAccess::raw(bytes));
+        }
+    }
+
     inline static std::size_t restores = 0;
     inline static std::size_t repeats = 0;
     inline static std::size_t repeated_bytes = 0;
@@ -355,6 +397,10 @@ void measure_rollover() {
         for (const unsigned count : {20U, 40U, 80U}) {
             Fixture fixture;
             ObservedMapping::maps = ObservedMapping::flushes = 0;
+            require(ObservedMapping::Lifetime::live == 0, "mapping survived its fixture");
+            ObservedMapping::Lifetime::peak = 0;
+            ProbeTraits::allocated = ProbeTraits::last_segment = 0;
+            ProbeTraits::spans.fill({});
             s::NativeUnitStorage<ProbeTraits> storage(fixture.folder, specification());
             auto writer = storage.begin();
             ProbeTraits::restores = ProbeTraits::repeats = ProbeTraits::repeated_bytes = 0;
@@ -372,12 +418,22 @@ void measure_rollover() {
                 const auto row = view.get(bytes(key(i)));
                 require(row && text(*row) == value(hot ? count - 1 : i), "wrong rollover value");
             }
+            require(ProbeTraits::last_segment < ProbeTraits::spans.size(), "probe span overflow");
+            std::uint64_t dirty = 0;
+            for (const auto &span : ProbeTraits::spans) {
+                dirty += span.end - span.first;
+            }
+            require(dirty > 0 && dirty <= ObservedMapping::Lifetime::peak, "invalid dirty span");
             std::cout << "rollover hot=" << hot << " puts=" << count
                       << " restores=" << ProbeTraits::restores
                       << " repeated=" << ProbeTraits::repeats
                       << " repeated_bytes=" << ProbeTraits::repeated_bytes
                       << " maps=" << ObservedMapping::maps
                       << " flushes=" << ObservedMapping::flushes
+                      << " peak_mapped=" << ObservedMapping::Lifetime::peak
+                      << " dirty_span=" << dirty
+                      << " allocation_payload=" << ProbeTraits::allocated
+                      << " last_segment=" << ProbeTraits::last_segment
                       << " lifetime_leaves=" << ProbeReservation::leaves << '\n';
         }
     }
