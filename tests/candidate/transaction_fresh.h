@@ -41,6 +41,7 @@ template <class Backend> struct Fresh {
     using Layout = engine::ModelLayout<Backend>;
     typename Backend::Writer &writer;
     bool batch;
+    p::Space &space;
     std::vector<typename Backend::FreshRow> pending{};
     unsigned fields = columns;
     unsigned rows = 0;
@@ -84,6 +85,9 @@ template <class Backend> struct Fresh {
             Layout::write(writer, {current, name, key}, value, {}, model_change, {}, true);
         }
         ++fields;
+        if (fields == columns && rows % 32 == 0) {
+            space.trim();
+        }
     }
 };
 
@@ -177,6 +181,9 @@ template <class Backend> void replay(auto &capture, Fresh<Backend> &model, unsig
                     require(entry && entry->concept_id == sample &&
                                 engine::CreationNumberCodec::to_external(entry->order) == rank,
                             "wrong creation order");
+                    if (rank % 32 == 0) {
+                        model.space.trim();
+                    }
                 }
             } else {
                 require(!pages && operations < rows * (columns + 1), "late operation");
@@ -197,7 +204,7 @@ template <class Backend> void replay(auto &capture, Fresh<Backend> &model, unsig
     require(finished, "missing terminal");
 }
 
-template <class Layout> void check_values(auto &read, unsigned rows) {
+template <class Layout> void check_values(auto &read, unsigned rows, p::Space &space) {
     auto ids = b::CountingUuidSource::continuing_after(attempt.uuid());
     for (unsigned i = 0; i < rows; ++i) {
         const auto instance = ids.next();
@@ -210,6 +217,9 @@ template <class Layout> void check_values(auto &read, unsigned rows) {
             const auto slot = Layout::slot(read, {instance, property(n), k::Key::none()});
             require(slot.value == expected && slot.last_write == model_change,
                     "wrong recovered value");
+        }
+        if ((i + 1) % 32 == 0) {
+            space.trim();
         }
     }
 }
@@ -236,7 +246,7 @@ template <class Unit> void exercise(unsigned rows, bool batch) {
         {
             p::Scope scope(shadow.space);
             auto writer = shadow.backend.begin();
-            Fresh<Backend> model{*writer, batch};
+            Fresh<Backend> model{*writer, batch, shadow.space};
             generate(rows, [&](const k::Record &document) {
                 model.apply(document);
                 tx.add(document.encoded());
@@ -245,9 +255,10 @@ template <class Unit> void exercise(unsigned rows, bool batch) {
             static_cast<void>(writer->commit());
         }
         const auto plan = frontier(shadow);
-        live.space.prepare_through(plan.allocation_mark().segment());
+        shadow.space.trim();
+        live.space.provision(plan.allocation_mark().segment());
         auto writer = live.backend.begin();
-        Fresh<Backend> model{*writer, batch};
+        Fresh<Backend> model{*writer, batch, live.space};
         generate(rows, [&](const auto &document) { model.apply(document); });
         const auto body = metadata(tx, rows);
         auto view = writer->commit([&](const auto &pending) {
@@ -257,7 +268,8 @@ template <class Unit> void exercise(unsigned rows, bool batch) {
             ++hooks;
         });
         require(hooks == 1, "expected single hook");
-        check_values<Layout>(view, rows);
+        check_values<Layout>(view, rows, live.space);
+        live.space.trim();
     }
     auto first = b::CountingUuidSource::continuing_after(attempt.uuid());
     require(!Layout::instance(old, first.next()), "previous reader changed");
@@ -271,19 +283,20 @@ template <class Unit> void exercise(unsigned rows, bool batch) {
         {
             p::Scope scope(shadow.space);
             auto writer = shadow.backend.begin();
-            Fresh<Backend> model{*writer, batch};
+            Fresh<Backend> model{*writer, batch, shadow.space};
             replay(capture, model, rows);
             static_cast<void>(writer->commit());
         }
         const auto plan = frontier(shadow);
-        rebuilt.space.prepare_through(plan.allocation_mark().segment());
+        shadow.space.trim();
+        rebuilt.space.provision(plan.allocation_mark().segment());
         auto writer = rebuilt.backend.begin();
-        Fresh<Backend> model{*writer, batch};
+        Fresh<Backend> model{*writer, batch, rebuilt.space};
         replay(capture, model, rows);
         auto view = writer->commit([&](const auto &pending) {
             p::compare(shadow, rebuilt, plan, pending.snapshot().checkpoint());
         });
-        check_values<Layout>(view, rows);
+        check_values<Layout>(view, rows, rebuilt.space);
     }
     const auto plan = frontier(live);
     p::compare(live, rebuilt, plan, frontier(rebuilt));

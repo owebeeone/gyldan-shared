@@ -19,15 +19,104 @@ inline void require(bool ok, const char *reason) {
     }
 }
 
+// The fixture owns each file exclusively. Charge its entire length before
+// mapping, including roots, prepared files and simultaneous replay units.
+struct MappingLimit : std::runtime_error {
+    MappingLimit() : std::runtime_error("private mapping limit") {}
+};
+
+struct MeasuredMapping : f::Mapping {
+    inline static thread_local std::uint64_t live = 0, peak = 0;
+    inline static thread_local std::uint64_t limit_bytes = UINT64_MAX;
+
+    struct Charge {
+        std::uint64_t bytes;
+
+        explicit Charge(std::uint64_t n) : bytes(n) {
+            if (live > limit_bytes || n > limit_bytes - live) {
+                throw MappingLimit{};
+            }
+            live += n;
+            peak = std::max(peak, live);
+        }
+
+        ~Charge() {
+            live -= bytes;
+        }
+    };
+
+    std::unique_ptr<Charge> charge;
+
+    static MeasuredMapping map(f::DiskFolders::folder::file &file, b::Alignment alignment,
+                               f::MappingAccess access,
+                               f::AddressLimit limit = f::AddressLimit::none()) {
+        auto pin = std::make_unique<Charge>(b::NumberAccess::raw(file.length()));
+        auto mapped = f::Mapping::map(file, alignment, access, limit);
+        require(b::NumberAccess::raw(mapped.length()) == pin->bytes, "private file changed");
+        return {std::move(mapped), std::move(pin)};
+    }
+};
+
+using FileSpace = m::SegmentFiles<m::MappedTraits<f::DiskFolders::folder, MeasuredMapping>>;
+
 // Only a disposable shadow may satisfy a segment miss synchronously.
 // On the real pass, inherit the normal refusal even during finalization.
-struct Space : m::SegmentFiles<> {
+struct Space : FileSpace {
     static constexpr bool delegate_fixed_leases = true;
-    using Parent = m::SegmentFiles<>;
+    using Parent = FileSpace;
     inline static thread_local Space *shadow = nullptr;
     inline static thread_local std::size_t accesses = 0;
     inline static thread_local std::size_t access_bytes = 0;
     inline static thread_local std::size_t address_bytes = 0;
+    inline static thread_local bool windows = false;
+    inline static thread_local std::size_t evictions = 0;
+    inline static thread_local std::size_t high_water = 0;
+
+    static void check_registered_payload(const void *payload) {
+        if (windows) {
+            const auto location = Parent::locate(payload);
+            require(location && location->segment == m::SegmentNumber::first(),
+                    "copied object escaped pinned first segment");
+        }
+    }
+
+    void release(m::SegmentNumber number) {
+        if (windows && number != m::SegmentNumber::first() &&
+            state(number) == m::MappingState::mapped) {
+            unmap(number);
+            ++evictions;
+        }
+    }
+
+    void provision(m::SegmentNumber last) {
+        if (!windows) {
+            prepare_through(last);
+            return;
+        }
+        for (auto n = m::SegmentNumber::first();; n = n.next()) {
+            prepare_segment(n);
+            release(n);
+            if (n == last) {
+                break;
+            }
+        }
+    }
+
+    // Only used in a private, single-threaded unit, between complete
+    // operations. No fixed leases or borrowed payloads survive the boundary.
+    void trim() {
+        if (windows) {
+            std::size_t count = 0;
+            for (const auto &item : context_handle()->owned) {
+                const auto n = item->registration.number;
+                if (state(n) == m::MappingState::mapped) {
+                    ++count;
+                    release(n);
+                }
+            }
+            high_water = std::max(high_water, count);
+        }
+    }
 
     static void observe_table(std::size_t count, std::size_t records, std::size_t nodes) noexcept {
         accesses = count;
@@ -141,6 +230,8 @@ inline void compare(auto &shadow, auto &actual, const g::Checkpoint &planned,
             !std::equal(source.address(first), source.address(end), target.address(first))) {
             throw Difference{};
         }
+        shadow.space.release(n);
+        actual.space.release(n);
         if (tail) {
             return;
         }
