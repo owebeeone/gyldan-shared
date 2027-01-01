@@ -101,6 +101,7 @@ struct Space : FileSpace {
     inline static thread_local std::size_t evictions = 0;
     inline static thread_local std::size_t high_water = 0;
     inline static thread_local unsigned hot = 0;
+    inline static thread_local bool close_files = false;
     inline static thread_local unsigned read_retries = 0;
     using Parent::view;
 
@@ -123,7 +124,12 @@ struct Space : FileSpace {
     void release(m::SegmentNumber number) {
         if (windows && number != m::SegmentNumber::first() &&
             state(number) == m::MappingState::mapped) {
-            unmap(number);
+            if (close_files) {
+                detach_private(number);
+                require(!context_handle()->slots.segment(number)->file, "retained cold handle");
+            } else {
+                unmap(number);
+            }
             ++evictions;
         }
     }

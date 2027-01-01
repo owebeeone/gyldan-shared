@@ -36,6 +36,7 @@ int main(int argc, char **argv) {
     Map::limit_bytes = 96ULL * 1024 * 1024;
     p::Space::windows = true;
     p::Space::hot = 9;
+    p::Space::close_files = argc == 1;
     try {
         unsigned rows = 128;
         if (argc == 1) {
@@ -43,7 +44,9 @@ int main(int argc, char **argv) {
         }
         if (argc > 1) {
             const std::string_view mode(argv[1]);
-            require(mode == "cache" || mode == "double", "choose cache or double");
+            require(mode == "cache" || mode == "double" || mode == "handles",
+                    "choose cache, double or handles");
+            p::Space::close_files = mode == "handles";
             rows = mode == "cache" ? 1024U : 2048U;
         }
         exercise<p::DirectUnit>(rows, true);
