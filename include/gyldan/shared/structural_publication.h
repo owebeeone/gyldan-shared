@@ -1,4 +1,5 @@
 #pragma once
+#include <mutex>
 #include <gyldan/shared/structural_index.h>
 #include <gyldan/shared/unit_files.h>
 #include <gyldan/shared/native_replay_plan.h>
@@ -201,21 +202,68 @@ class StructuralJournal {
 
     enum class Evidence { readable, checkpointed };
 
+    // Shared by copies of one session's admission callback. Only the exact
+    // checkpointed prefix is reusable. An unprotected deletion may roll back.
+    struct AdmissionCache {
+        std::mutex mutex;
+        std::optional<base::ByteOffset> checkpointed_end;
+        std::optional<File> main_pin;
+        StructuralSet deleted;
+    };
+
+    bool deleted(StructuralId id, AdmissionCache &cache) {
+        const std::lock_guard lock(cache.mutex);
+        // A pin keeps the validated identity alive. Check its name as well as
+        // EOF so a renamed or unlinked journal never authorizes a field read.
+        if constexpr (requires(File &file) {
+                          file.named_length();
+                          file.pin();
+                      }) {
+            if (cache.checkpointed_end && cache.main_pin) {
+                const auto length = cache.main_pin->named_length();
+                if (length && base::ByteOffset::at(0) + *length == *cache.checkpointed_end) {
+                    return cache.deleted.contains(id);
+                }
+            }
+            cache.main_pin.reset();
+            cache.checkpointed_end.reset();
+        }
+        auto file = open_file(main_, files::FileAccess::read_only);
+        if constexpr (requires {
+                          file.named_length();
+                          file.pin();
+                      }) {
+            cache.main_pin.emplace(file.pin());
+        }
+        if (cache.checkpointed_end &&
+            base::ByteOffset::at(0) + file.length() == *cache.checkpointed_end) {
+            return cache.deleted.contains(id);
+        }
+        cache.checkpointed_end.reset();
+        return inspect_file(std::move(file), Evidence::readable, &cache).deleted(id);
+    }
+
     StructuralIndex inspect(Evidence evidence = Evidence::readable) {
-        // A published read need not decode a later, unpublished model tail.
-        auto reader = journal::JournalReader<File>::open(open_file(main_, files::FileAccess::read_only));
+        return inspect_file(open_file(main_, files::FileAccess::read_only), evidence, nullptr);
+    }
+
+  private:
+    StructuralIndex inspect_file(File file, Evidence evidence, AdmissionCache *cache) {
+        auto reader = journal::JournalReader<File>::open(std::move(file));
         StructuralIndex index;
         JournalPublication previous{reader.beginning_position(), std::nullopt};
         auto latest = previous;
-        const auto end = reader.for_each_committed([&](const journal::CommittedTransaction &tx) {
-            if (tx.records.empty()) {
-                index.apply(tx.commit_body);
-            }
-            if (evidence == Evidence::checkpointed) {
-                previous = latest;
-                latest = {tx.end, tx.id};
-            }
-        }, journal::OutcomeRetention::discard);
+        const auto end = reader.for_each_committed(
+            [&](const journal::CommittedTransaction &tx) {
+                if (tx.records.empty()) {
+                    index.apply(tx.commit_body);
+                }
+                if (cache || evidence == Evidence::checkpointed) {
+                    previous = latest;
+                    latest = {tx.end, tx.id};
+                }
+            },
+            journal::OutcomeRetention::discard);
         if (end.end == journal::JournalEnd::damaged) {
             throw journal::JournalDamaged(end.found, end.good_end);
         }
@@ -224,13 +272,32 @@ class StructuralJournal {
         // local eviction. On a racing append defer eviction until a later poll.
         // This read-only proof never authorizes a namespace mutation.
         if (evidence == Evidence::checkpointed && !index.deletions().empty() &&
-            (!latest.previous || !reader.latest_commit_follows(
-                previous.before, previous.previous, *latest.previous, latest.before))) {
+            (!latest.previous || !reader.latest_commit_follows(previous.before, previous.previous,
+                                                               *latest.previous, latest.before))) {
             throw DatabaseRefused(Refusal::not_trusted, UnitId::from_uuid(main_));
+        }
+        // A clean scan can still end in a pending or aborted transaction.
+        // Never reuse a length that includes any bytes beyond the proven commit.
+        if (cache && latest.previous && end.end == journal::JournalEnd::clean &&
+            end.good_end == latest.before) {
+            try {
+                if (reader.latest_commit_follows(previous.before, previous.previous,
+                                                 *latest.previous, latest.before)) {
+                    cache->deleted.clear();
+                    for (const auto &entry : index.deletions()) {
+                        cache->deleted.insert(entry.first);
+                    }
+                    cache->checkpointed_end = end.at;
+                }
+            } catch (const journal::JournalRecoveryRefused &) {
+                // A racing append is readable before its checkpoint is written.
+                // Fence it for this call only and recheck on the next read.
+            }
         }
         return index;
     }
 
+  public:
     using Selection = DiscoverySelection<Folder>;
 
     Selection select(Access access = Access::read_write) const {

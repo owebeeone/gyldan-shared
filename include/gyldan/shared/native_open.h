@@ -326,18 +326,20 @@ class NativeOpen {
                                    .select(DatabaseSelector::by_id(context.database),
                                            context.access, admitted_root_journal())
                                    .root_journal();
-            supplied.retired = [weak, restricted = main_only,
-                                folder = context.folder, database = context.database,
-                                process = context.process, known,
-                                root = context.root.uuid()](core::Uuid id) {
+            using Protocol = typename Factory::Protocol;
+            auto journal = std::make_shared<Protocol>(
+                context.folder, context.database, context.root.uuid(),
+                std::map<core::Uuid, catalog::KnownFile>{{context.root.uuid(), known}},
+                *context.process);
+            supplied.retired = [weak, restricted = main_only, journal,
+                                cache = std::make_shared<typename Protocol::AdmissionCache>(),
+                                known, root = context.root.uuid()](core::Uuid id) {
                 if (restricted && id != root) {
                     throw DatabaseRefused(Refusal::not_trusted, UnitId::from_uuid(id));
                 }
                 if (id == root) {
                     return false;
                 }
-                // Even a positive observation can be rolled back during data sync.
-                typename Factory::Protocol current(folder, database, root, {{root, known}}, *process);
                 // Without the observed Main no negative result is available.
                 // An open session must also retire its writers on such a loss.
                 const auto lost = [&](const DatabaseRefused &error) {
@@ -347,7 +349,7 @@ class NativeOpen {
                     throw error;
                 };
                 try {
-                    return current.inspect().deleted(id);
+                    return journal->deleted(id, *cache);
                 } catch (const detail::StorageReplaced &error) {
                     lost(error);
                 } catch (const files::NotFound &) {
