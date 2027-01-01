@@ -6,6 +6,7 @@ namespace j = journal;
 namespace f = files;
 namespace c = catalog;
 using Count = base::ByteCount;
+
 template <class Folder> struct Fixture {
     using File = typename Folder::file;
     using Lock = typename Folder::lock;

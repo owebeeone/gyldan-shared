@@ -82,6 +82,7 @@ add_test(NAME shared.transaction_ranges_crash COMMAND ${Python3_EXECUTABLE}
     $<TARGET_FILE:shared_transaction_ranges_test>)
 set_tests_properties(shared.transaction_ranges_crash PROPERTIES TIMEOUT 180)
 transaction_candidate(transaction_stores)
+transaction_candidate(transaction_fresh)
 add_executable(shared_headers_test headers_test.cpp)
 target_link_libraries(shared_headers_test PRIVATE gyldan::shared)
 set_target_properties(shared_headers_test PROPERTIES CXX_EXTENSIONS OFF)

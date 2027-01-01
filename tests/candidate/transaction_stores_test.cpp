@@ -76,10 +76,10 @@ void exercise(Pool &pool, Folder &folder) {
         ++staged;
     };
     const auto compare = [&](auto produce) {
-        produce([&](auto name,const auto &key,const auto &value) {
-            oracle.set_store(name,key,value);
+        produce([&](auto name, const auto &key, const auto &value) {
+            oracle.set_store(name, key, value);
         });
-        candidate.accept(produce,sink);
+        candidate.accept(produce, sink);
     };
     const auto first = [&](auto set) { set("hot", none, next_value); };
     compare(first);
@@ -102,14 +102,13 @@ void exercise(Pool &pool, Folder &folder) {
     require(!candidate.view().resolve([](auto decision, auto, const auto &, const auto &) {
         require(decision.effect == core::ReplayEffect::dropped);
     }));
-    compare(
-        [&](auto set) {
-            for (unsigned i = 0; i < 200; ++i) {
-                set("distinct", core::Key::text(std::to_string(i)),
-                    core::Value::string(std::string(600, 'v')));
-                set("repeat", none, core::Value::string(std::to_string(i)));
-            }
-        });
+    compare([&](auto set) {
+        for (unsigned i = 0; i < 200; ++i) {
+            set("distinct", core::Key::text(std::to_string(i)),
+                core::Value::string(std::string(600, 'v')));
+            set("repeat", none, core::Value::string(std::to_string(i)));
+        }
+    });
     const auto frozen = candidate.freeze();
     refused<std::logic_error>([&] { candidate.accept(first, sink); });
     require(staged == 402 && held.get("hot", none) == next_value && !held.get("repeat", none));
@@ -159,30 +158,35 @@ void exercise(Pool &pool, Folder &folder) {
 
     // Force a short write after the first complete record of the call.
     s::test::Fixture fixture(folder);
-    auto writer=fixture.writer(Count::bytes(1));
-    auto tx=writer.begin(journal::TransactionId::from_uuid(ids.next()));
-    auto failed=fresh();
-    auto fault=fixture.file();
-    unsigned submitted=0;
-    const auto send=[&](const core::Record &r) {
-        if(++submitted==3) {
-            fault.faults().fail_after_bytes(files::IoFault::append, files::FailureOrdinal::at(1),Count::bytes(3),std::make_error_code(std::errc::no_space_on_device));
+    auto writer = fixture.writer(Count::bytes(1));
+    auto tx = writer.begin(journal::TransactionId::from_uuid(ids.next()));
+    auto failed = fresh();
+    auto fault = fixture.file();
+    unsigned submitted = 0;
+    const auto send = [&](const core::Record &r) {
+        if (++submitted == 3) {
+            fault.faults().fail_after_bytes(files::IoFault::append, files::FailureOrdinal::at(1),
+                                            Count::bytes(3),
+                                            std::make_error_code(std::errc::no_space_on_device));
         }
         tx.add(r.encoded());
     };
-    failed.accept(first,send);
-    const auto prior=failed.view();
-    refused<files::IoError>([&]{
-        failed.accept([&](auto set){
-            set("one",none,next_value);
-            set("two",none,next_value);
-        },send);
+    failed.accept(first, send);
+    const auto prior = failed.view();
+    refused<files::IoError>([&] {
+        failed.accept(
+            [&](auto set) {
+                set("one", none, next_value);
+                set("two", none, next_value);
+            },
+            send);
     });
     fault.heal();
-    require(submitted==3 && failed.view().get("hot",none)==seed_value && prior.get("hot",none)==next_value);
-    refused<files::IoError>([&]{failed.abort();});
-    auto scratch=fixture.temp();
-    refused<s::TornRange>([&]{s::TransactionRanges torn(fixture.file(),scratch);});
+    require(submitted == 3 && failed.view().get("hot", none) == seed_value &&
+            prior.get("hot", none) == next_value);
+    refused<files::IoError>([&] { failed.abort(); });
+    auto scratch = fixture.temp();
+    refused<s::TornRange>([&] { s::TransactionRanges torn(fixture.file(), scratch); });
 }
 } // namespace
 
