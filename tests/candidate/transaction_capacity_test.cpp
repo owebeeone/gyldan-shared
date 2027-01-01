@@ -131,7 +131,10 @@ auto apply(Unit &unit, Shape shape, auto hook) {
         }
     }
     require(first == writer->intern(bytes("stable")), "intern changed within apply");
-    return writer->commit(hook);
+    auto view = writer->commit(hook);
+    const auto found = view.find_intern(bytes("stable"));
+    require(found && *found == first, "published intern differs from writer");
+    return view;
 }
 
 struct Difference {};
