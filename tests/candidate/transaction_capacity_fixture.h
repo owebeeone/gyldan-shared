@@ -22,6 +22,7 @@ inline void require(bool ok, const char *reason) {
 // Only a disposable shadow may satisfy a segment miss synchronously.
 // On the real pass, inherit the normal refusal even during finalization.
 struct Space : m::SegmentFiles<> {
+    static constexpr bool delegate_fixed_leases = true;
     using Parent = m::SegmentFiles<>;
     inline static thread_local Space *shadow = nullptr;
     inline static thread_local std::size_t accesses = 0;
@@ -61,6 +62,8 @@ struct Scope {
 
 using Base = g::GenerationStore<Space>;
 using Backend = gyldan::engine::ConfiguredUnitStorage<Base>;
+using DirectBase = g::GenerationStore<Space, g::HeapLock, store::Checking::checked>;
+using DirectBackend = gyldan::engine::ConfiguredUnitStorage<DirectBase, store::Checking::unchecked>;
 
 inline m::UnitSpec spec(m::SegmentSize size = m::SegmentSize::smallest()) {
     const auto id = b::Uuid::parse("00000000-0000-4000-8000-000000000001");
@@ -97,24 +100,28 @@ struct Fixture {
     }
 };
 
-struct Unit {
+template <class Provider, class Storage> struct TestUnit {
+    using BackendType = Storage;
     m::UnitSpec config;
     Fixture fixture;
 
-    explicit Unit(m::SegmentSize size = m::SegmentSize::smallest())
+    explicit TestUnit(m::SegmentSize size = m::SegmentSize::smallest())
         : config(spec(size)), fixture(size) {}
 
     s::NativeUnitStorage<>::AuthorityType authority{fixture.folder};
     s::NativeUnitStorage<>::Lease lease =
         authority.unit(config.naming.handle.database, config.naming.handle.unit);
     Space space{Space::open(fixture.folder, config, m::Access::writer)};
-    std::shared_ptr<Base> store = std::make_shared<Base>(space, g::HeapLock::Name{});
-    Backend backend{store, config.tree_layout};
+    std::shared_ptr<Provider> store = std::make_shared<Provider>(space, g::HeapLock::Name{});
+    Storage backend{store, config.tree_layout};
 };
+
+using Unit = TestUnit<Base, Backend>;
+using DirectUnit = TestUnit<DirectBase, DirectBackend>;
 
 struct Difference {};
 
-inline void compare(Unit &shadow, Unit &actual, const g::Checkpoint &planned,
+inline void compare(auto &shadow, auto &actual, const g::Checkpoint &planned,
                     const g::Checkpoint &candidate) {
     if (planned != candidate) {
         throw Difference{};
