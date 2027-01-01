@@ -16,8 +16,9 @@ template <class Factory> class EngineRecoveryReceiver {
     using Storage = typename Factory::Storage;
     using View = typename Storage::View;
     using EngineReceiver = typename Database::template BasicReplayReceiver<NativeMarkEncoding>;
-    using Plan = engine::ValidatedChange<NativeReplayTraits>;
-    using Header = typename Plan::header_type;
+    using StreamRecords = void;
+    using Plan = NativeReplayEffects;
+    using Header = engine::BasicReplayHeader<JournalPublication>;
 
     struct Candidate {
         Plan plan;
@@ -235,14 +236,13 @@ template <class Factory> class EngineRecoveryReceiver {
         }
     }
 
-    void verify_represented(const journal::CommittedTransaction &transaction) {
+    void verify_represented(const auto &transaction) {
         if (!represented_ || transaction.id != represented_->own) {
             mismatch();
         }
         verify_current(*represented_);
-        const auto change =
-            decode_change(transaction, unit_, {represented_->before, represented_->previous}, limits_);
-        const auto plan = engine::validate_change(change);
+        const auto plan = decode_effects(transaction, transaction.records, unit_,
+                                         {represented_->before, represented_->previous}, limits_);
         const auto &header = plan.header();
         if (header.change.value_or(header.after_change) != descriptor_->change) {
             mismatch();
@@ -250,9 +250,8 @@ template <class Factory> class EngineRecoveryReceiver {
         represented_input_ = transaction.id;
     }
 
-    void validate_dependencies(const journal::CommittedTransaction &transaction) {
-        const auto change = decode_change(transaction, unit_, cursor_, limits_);
-        const auto plan = engine::validate_change(change);
+    void validate_dependencies(const auto &transaction) {
+        const auto plan = decode_effects(transaction, transaction.records, unit_, cursor_, limits_);
         const auto &header = plan.header();
         try {
             // Engine enumerates dependencies; the witness authorizes only
@@ -266,29 +265,30 @@ template <class Factory> class EngineRecoveryReceiver {
         if (represented_input_ != transaction.id) {
             advance(header);
         }
+        represented_input_.reset();
         last_preflight_ = transaction.id;
         cursor_ = {transaction.end, transaction.id};
     }
 
-    void preflight(const journal::CommittedTransaction &transaction) const {
+    void preflight(const auto &transaction) const {
         if (last_preflight_ != transaction.id) {
             mismatch();
         }
     }
 
-    Candidate prepare(const journal::CommittedTransaction &transaction,
+    Candidate prepare(const auto &transaction,
                       const RecoveryAnchor &anchor) {
-        const auto change = decode_change(transaction, unit_, {anchor.before, anchor.previous},
-                                          limits_);
-        return {engine::validate_change(change), anchor, recovery_view(storage_), {}, false, false};
+        return {decode_effects(transaction, transaction.records, unit_,
+                               {anchor.before, anchor.previous}, limits_),
+                anchor, recovery_view(storage_), {}, false, false};
     }
 
-    void apply(Candidate &candidate, const journal::CommittedTransaction &transaction) {
+    void apply(Candidate &candidate, const auto &transaction) {
         if (candidate.anchor.own != transaction.id) {
             mismatch();
         }
         Applying adapter{*this, candidate};
-        engine::apply_change(adapter, candidate.plan);
+        candidate.plan.apply(adapter);
     }
 
     void publish(Candidate &candidate) const {

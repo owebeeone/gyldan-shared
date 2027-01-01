@@ -683,3 +683,15 @@ the physical control last. The final provider graph pins the actual staged
 destination before visibility. Logical root/set/incarnation stay unchanged;
 full journal-only rebuild uses the separate logical-successor protocol. See
 [Mapped's sealed replay contract](../../gyldan-mapped/dev-docs/SEALED_REPLAY.md).
+
+### Native catch-up input
+
+EngineRecoveryReceiver and its observation wrapper select streamed
+transactions for both passes. Each callback borrows the record enumerator.
+Verify represented state and dependencies before the durability barrier.
+During apply, decode again into owning replay effects before preparation.
+A receiver without StreamRecords continues to receive owning transactions.
+Checkpoint repair admission also validates logical records incrementally,
+including records omitted from application. Pending charges and decode
+limits still apply. Effective data and the commit body can grow with the
+transaction.

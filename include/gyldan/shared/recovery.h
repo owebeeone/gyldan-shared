@@ -5,6 +5,7 @@
 #include <exception>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <gyldan/journal/reader.h>
 
@@ -92,6 +93,26 @@ class PublishedRecoveryFailure : public std::runtime_error {
 };
 
 namespace recovery_detail {
+
+// This range borrows the captured journal only for the duration of visit.
+// Native receivers finish validation before preparing an Engine candidate.
+template <class Records> struct StreamedTransaction : journal::CommitSummary {
+    const Records &records;
+};
+
+template <class Receiver, class Reader, class Visit>
+auto scan(Reader &reader, Visit &&visit) {
+    if constexpr (requires { typename Receiver::StreamRecords; }) {
+        return reader.for_each_record_stream(
+            [&](journal::CommitSummary summary, const auto &records) {
+                visit(StreamedTransaction<std::remove_cvref_t<decltype(records)>>{
+                    std::move(summary), records});
+            });
+    } else {
+        return reader.for_each_committed(std::forward<Visit>(visit));
+    }
+}
+
 template <class Source> void verify_latest_successor(Source &source, const RecoveryAnchor &anchor) {
     if (!source.latest_commit_follows(anchor.before, anchor.previous, anchor.own)) {
         throw RecoveryRefused(RecoveryFault::journal_mismatch, anchor.before);
@@ -157,7 +178,7 @@ RecoveryResult catch_up(Source &source, const std::optional<RecoveryAnchor> &rep
     bool found_represented = !represented;
     std::optional<journal::JournalPosition> represented_end;
     const auto validated =
-        reader.for_each_committed([&](const journal::CommittedTransaction &transaction) {
+        recovery_detail::scan<Receiver>(reader, [&](const auto &transaction) {
             if (!found_represented) {
                 if (transaction.id != represented->own) {
                     throw RecoveryRefused(RecoveryFault::journal_mismatch, represented->before);
@@ -191,7 +212,7 @@ RecoveryResult catch_up(Source &source, const std::optional<RecoveryAnchor> &rep
     auto applied = AppliedChanges::none();
     bool skip_represented = represented.has_value();
     const auto ended =
-        reader.for_each_committed([&](const journal::CommittedTransaction &transaction) {
+        recovery_detail::scan<Receiver>(reader, [&](const auto &transaction) {
             if (skip_represented) {
                 if (transaction.id != represented->own || transaction.end != *represented_end) {
                     throw RecoveryRefused(RecoveryFault::journal_mismatch, represented->before);

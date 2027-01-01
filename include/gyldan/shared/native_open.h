@@ -577,11 +577,12 @@ class NativeOpen {
             JournalPublication cursor =
                 repair_seed ? *repair_seed : JournalPublication{reader.beginning_position(), {}};
             bool represented_found = repair_seed.has_value() || !saved;
-            const auto validate = [&](const journal::CommittedTransaction &transaction) {
-                if (transaction.records.empty() && known.header.unit == context.root) {
+            const auto validate = [&](const journal::CommitSummary &transaction,
+                                      const auto &records) {
+                if (!transaction.has_records && known.header.unit == context.root) {
                     inspect_lifecycle()->require_control(transaction.commit_body);
                 } else {
-                    static_cast<void>(decode_change(transaction, known.header.unit, cursor,
+                    static_cast<void>(decode_effects(transaction, records, known.header.unit, cursor,
                                                     context.options.replay_decode_limits));
                 }
                 if (!repair_seed && saved && cursor.before == saved->before) {
@@ -595,17 +596,17 @@ class NativeOpen {
             auto input = [&] {
                 if (repair_seed) {
                     if constexpr (requires {
-                                      std::move(reader).recovery_input_from(
+                                      std::move(reader).template recovery_input_from<true>(
                                           repair_seed->before, repair_seed->previous, validate);
                                   }) {
-                        return std::move(reader).recovery_input_from(
+                        return std::move(reader).template recovery_input_from<true>(
                             repair_seed->before, repair_seed->previous, validate);
                     } else {
                         throw journal::JournalRecoveryRefused(
                             journal::RecoveryFault::untrusted_commit_boundary);
                     }
                 }
-                return std::move(reader).recovery_input(validate);
+                return std::move(reader).template recovery_input<true>(validate);
             }();
             if (!represented_found) {
                 throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before);
@@ -921,12 +922,13 @@ class NativeOpen {
         }
 
         struct ObservedReceiver {
+            using StreamRecords = void;
             State &state;
             UnitId unit;
             Receiver &receiver;
 
-            bool control(const journal::CommittedTransaction &transaction) const {
-                return unit == state.context.root && transaction.records.empty();
+            bool control(const auto &transaction) const {
+                return unit == state.context.root && !transaction.has_records;
             }
 
             void verify_initial() const {
@@ -937,25 +939,25 @@ class NativeOpen {
                 receiver.verify_current(anchor);
             }
 
-            void verify_represented(const journal::CommittedTransaction &transaction) {
+            void verify_represented(const auto &transaction) {
                 receiver.verify_represented(transaction);
             }
 
-            void validate_dependencies(const journal::CommittedTransaction &transaction) {
+            void validate_dependencies(const auto &transaction) {
                 receiver.validate_dependencies(transaction);
             }
 
-            void preflight(const journal::CommittedTransaction &transaction) const {
+            void preflight(const auto &transaction) const {
                 receiver.preflight(transaction);
             }
 
-            auto prepare(const journal::CommittedTransaction &transaction,
+            auto prepare(const auto &transaction,
                          const RecoveryAnchor &anchor) {
                 return receiver.prepare(transaction, anchor);
             }
 
             void apply(typename Receiver::Candidate &candidate,
-                       const journal::CommittedTransaction &transaction) {
+                       const auto &transaction) {
                 state.context.observer.reached(Point::applying_change, unit);
                 receiver.apply(candidate, transaction);
             }
@@ -993,7 +995,7 @@ class NativeOpen {
             bool found = !saved;
             bool unchanged = true;
             const auto ended =
-                reader.for_each_committed([&](const journal::CommittedTransaction &transaction) {
+                recovery_detail::scan<Receiver>(reader, [&](const auto &transaction) {
                     if (!found) {
                         if (transaction.id != saved->own) {
                             throw RecoveryRefused(RecoveryFault::journal_mismatch, saved->before);
@@ -1001,7 +1003,7 @@ class NativeOpen {
                         receiver.verify_represented(transaction);
                         found = true;
                     } else {
-                        if (transaction.records.empty()) {
+                        if (!transaction.has_records) {
                             // NativeReplayPlan has already checked Main's controls.
                             return;
                         }
@@ -1684,8 +1686,8 @@ class NativeOpen {
                         context.folder.open(admission.journal.name, {files::FileAccess::read_only}),
                         boundary->before, pending_limits);
                     bool own_found = false;
-                    const auto checked = exact.for_each_committed_prefix(
-                        [&](const journal::CommittedTransaction &transaction) {
+                    const auto checked = exact.for_each_record_stream_prefix(
+                        [&](const journal::CommitSummary &transaction, const auto &) {
                             if (own_found) {
                                 return;
                             }
