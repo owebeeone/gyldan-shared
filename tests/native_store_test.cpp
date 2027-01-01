@@ -36,6 +36,7 @@ struct ObservedMapping {
     f::Mapping mapping;
     inline static bool fail_next = false;
     inline static unsigned maps = 0;
+    inline static unsigned flushes = 0;
 
     static constexpr auto unit() noexcept {
         return f::Mapping::unit();
@@ -69,6 +70,7 @@ struct ObservedMapping {
     }
 
     auto make_durable(b::ByteOffset at, b::ByteCount count) {
+        ++flushes;
         return mapping.make_durable(at, count);
     }
 };
@@ -315,6 +317,70 @@ void rollback_reuses_allocations_without_stale_bytes() {
     rejected->abort();
     require(text(*storage.latest().get(bytes(key))) == small,
             "failed transaction changed the prior publication");
+}
+
+struct ProbeReservation {
+    f::Reservation memory;
+    inline static unsigned leaves = 0;
+
+    static ProbeReservation reserve(b::ByteCount size) {
+        auto memory = f::Reservation::reserve(size);
+        ++leaves;
+        return {std::move(memory)};
+    }
+
+    auto base() const noexcept {
+        return memory.base();
+    }
+};
+
+struct ProbeTraits : m::MappedTraits<f::DiskFolders::folder, ObservedMapping, ProbeReservation> {
+    inline static std::size_t restores = 0;
+    inline static std::size_t repeats = 0;
+    inline static std::size_t repeated_bytes = 0;
+
+    static void observe_restore() noexcept {
+        ++restores;
+    }
+
+    // This workload uses scalar puts only. Count accepted key and value bytes.
+    static void observe_replay(const auto &operation) noexcept {
+        ++repeats;
+        repeated_bytes += operation.key.size() + operation.value.size();
+    }
+};
+
+void measure_rollover() {
+    for (const bool hot : {false, true}) {
+        for (const unsigned count : {20U, 40U, 80U}) {
+            Fixture fixture;
+            ObservedMapping::maps = ObservedMapping::flushes = 0;
+            s::NativeUnitStorage<ProbeTraits> storage(fixture.folder, specification());
+            auto writer = storage.begin();
+            ProbeTraits::restores = ProbeTraits::repeats = ProbeTraits::repeated_bytes = 0;
+            unsigned hooks = 0;
+            const auto key = [hot](unsigned i) { return "entry-" + std::to_string(hot ? 0 : i); };
+            const auto value = [](unsigned i) {
+                return std::string(48000, 'z') + std::to_string(i);
+            };
+            for (unsigned i = 0; i < count; ++i) {
+                writer->put(bytes(key(i)), bytes(value(i)));
+            }
+            const auto view = writer->commit([&] { ++hooks; });
+            require(hooks == 1, "expected a single durability hook");
+            for (unsigned i = 0; i < count; ++i) {
+                const auto row = view.get(bytes(key(i)));
+                require(row && text(*row) == value(hot ? count - 1 : i), "wrong rollover value");
+            }
+            std::cout << "rollover hot=" << hot << " puts=" << count
+                      << " restores=" << ProbeTraits::restores
+                      << " repeated=" << ProbeTraits::repeats
+                      << " repeated_bytes=" << ProbeTraits::repeated_bytes
+                      << " maps=" << ObservedMapping::maps
+                      << " flushes=" << ObservedMapping::flushes
+                      << " lifetime_leaves=" << ProbeReservation::leaves << '\n';
+        }
+    }
 }
 
 void independent_unit_authority_and_capacity_retry() {
@@ -939,6 +1005,7 @@ int main() {
         abandoned_candidates_do_not_poison_shared_reader_indexes();
         rollback_reuses_allocations_without_stale_bytes();
         independent_unit_authority_and_capacity_retry();
+        measure_rollover();
         operation_log_replays_in_order_across_growth();
         replay_identity_mismatch_closes_the_writer();
         intern_cache_grows_with_distinct_keys_and_retires_on_abort();

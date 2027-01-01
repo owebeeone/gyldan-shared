@@ -588,11 +588,19 @@ class NativeUnitStorage {
                 for (;;) {
                     open_candidate(prepare, retry_peer(retry));
                     retry.reset();
+                    if constexpr (requires { MappedTraits::observe_restore(); }) {
+                        static_assert(noexcept(MappedTraits::observe_restore()));
+                        MappedTraits::observe_restore();
+                    }
                     try {
                         // Resolve directly on the replacement writer. The log
                         // verifies all cached IDs before the writer resumes.
                         for (const auto &operation : operations_) {
                             const auto result = invoke(operation);
+                            if constexpr (requires { MappedTraits::observe_replay(operation); }) {
+                                static_assert(noexcept(MappedTraits::observe_replay(operation)));
+                                MappedTraits::observe_replay(operation);
+                            }
                             if (operation.intern && result != operation.intern) {
                                 throw base::Damaged(base::Damage::inconsistent,
                                                     "native retry changed intern identity");
