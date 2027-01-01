@@ -13,7 +13,9 @@ using Count = base::ByteCount;
 using Mark = journal::JournalPosition;
 
 void check(bool ok) {
-    if (!ok) throw std::runtime_error("pipeline invariant");
+    if (!ok) {
+        throw std::runtime_error("pipeline invariant");
+    }
 }
 
 template <class Tx> struct Adapter final : es::Attempt<Mark> {
@@ -24,12 +26,16 @@ template <class Tx> struct Adapter final : es::Attempt<Mark> {
     const Mark &before() const noexcept override { return start; }
     void stage(const es::Sequence<es::Operation> &call) override {
         auto cursor = call.open();
-        while (auto row = cursor->next()) tx.add(row->record.encoded());
+        while (auto row = cursor->next()) {
+            tx.add(row->record.encoded());
+        }
     }
     bool poisoned() const noexcept override { return false; }
     engine::JournalResult make_durable(const es::Commit &terminal,
                                         const es::Sequence<es::Metadata> &metadata) override {
-        if (outcome != engine::Durability::confirmed) return {outcome, engine::JournalFailure::io};
+        if (outcome != engine::Durability::confirmed) {
+            return {outcome, engine::JournalFailure::io};
+        }
         const auto bytes = core::stream::encode_metadata(terminal, metadata,
             [&](base::ByteView page) { tx.add(page); });
         tx.commit(bytes);
@@ -52,7 +58,11 @@ struct Receiver final : es::Receiver<Mark> {
         explicit Pending(Receiver &target) : receiver(target) {}
         void publish_storage() override { published = true; }
         bool visible() const noexcept override { return published; }
-        void install() noexcept override { if (published) receiver.installed = count; }
+        void install() noexcept override {
+            if (published) {
+                receiver.installed = count;
+            }
+        }
     };
     std::unique_ptr<es::Publication> prepare(const Mark &, const es::Resolved &change) override {
         auto result = std::make_unique<Pending>(*this);
@@ -133,7 +143,9 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
     auto &pool = ss::ProcessBudget::process({Count::mebibytes(2048), Count::mebibytes(64),
                                              Count::mebibytes(1), Count::mebibytes(128),
                                              Count::mebibytes(768)});
-    if (!selected) return boundary(folder, pool);
+    if (!selected) {
+        return boundary(folder, pool);
+    }
     const auto outcome = *selected;
     ss::ScratchVolume volume(Count::mebibytes(256));
     ss::Admission admission(folder, pool, volume,
@@ -161,7 +173,9 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
         } catch (const std::domain_error &) {}
         check(workspace->snapshot()->position().operations == 1);
         es::stage_call(*workspace, attempt, false, [](auto put) {
-            for (unsigned n = 0; n < 260; ++n) put(row(n, "final"));
+            for (unsigned n = 0; n < 260; ++n) {
+                put(row(n, "final"));
+            }
         });
         es::OrdinaryResolver resolver(*workspace, after,
             [](const auto &, const auto &) { return es::Disposition::effective; });
@@ -183,7 +197,9 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
         });
         check(scan.end == journal::JournalEnd::clean && bool(captured) == success);
     }
-    if (!success) return;
+    if (!success) {
+        return;
+    }
     auto workspace = admission.acquire(es::Purpose::recovery, owner, id);
     es::WorkspaceReplayResolver resolver(captured, [&](const auto &change) {
         check(change.commit().after_change == after);
