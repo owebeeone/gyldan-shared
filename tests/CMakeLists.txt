@@ -77,6 +77,7 @@ transaction_candidate(transaction_preflight)
 transaction_candidate(transaction_capacity)
 transaction_candidate(transaction_decisions)
 transaction_candidate(transaction_ranges)
+transaction_candidate(transaction_evidence)
 add_test(NAME shared.transaction_ranges_crash COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/candidate/transaction_ranges_crash.py
     $<TARGET_FILE:shared_transaction_ranges_test>)
