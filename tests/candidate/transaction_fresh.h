@@ -315,6 +315,56 @@ auto frontier(auto &unit) {
     return unit.store->latest().snapshot().checkpoint();
 }
 
+template <class Unit> void rebuild_fresh(Unit &rebuilt, auto &capture, unsigned rows, bool batch) {
+    using Backend = typename Unit::BackendType;
+    using Layout = engine::ModelLayout<Backend>;
+    const auto size = rebuilt.config.capacity;
+    Unit shadow(size);
+    {
+        p::Scope scope(shadow.space);
+        auto writer = shadow.backend.begin();
+        Fresh<Backend> model{*writer, batch, shadow.space};
+        replay(capture, model, rows);
+        static_cast<void>(writer->commit());
+    }
+    const auto plan = frontier(shadow);
+    shadow.space.trim();
+    rebuilt.space.provision(plan.allocation_mark().segment());
+    auto writer = rebuilt.backend.begin();
+    Fresh<Backend> model{*writer, batch, rebuilt.space};
+    replay(capture, model, rows);
+    auto view = writer->commit([&](const auto &pending) {
+        p::compare(shadow, rebuilt, plan, pending.snapshot().checkpoint());
+    });
+    check_values<Layout>(view, rows, rebuilt.space);
+}
+
+template <class Unit> unsigned activate_fresh(Unit &rebuilt) {
+    using Layout = engine::ModelLayout<typename Unit::BackendType>;
+    const auto plan = frontier(rebuilt);
+    auto &space = rebuilt.space;
+    using Progress = mapped::SealProgress;
+    unsigned sealed = 0;
+    for (;;) {
+        const auto job = space.seal_next();
+        if (job.progress == Progress::idle) {
+            break;
+        }
+        require(job.progress == Progress::completed && job.durable_seal, "seal failed");
+        ++sealed;
+    }
+    require(sealed + 1 == d::raw(plan.allocation_mark().segment()), "incomplete seals");
+    auto token = space.prepare_activation(space.snapshot().head());
+    space.make_candidate_durable(token);
+    require(space.activate(std::move(token)) == p::Space::Activation::ready, "not ready");
+    auto current = rebuilt.backend.latest();
+    auto id = b::CountingUuidSource::continuing_after(attempt.uuid());
+    const auto slot = Layout::slot(current, {id.next(), property(0), k::Key::none()});
+    require(slot.value == k::Value::string("0") && slot.last_write == model_change,
+            "first ready read mismatch");
+    return sealed;
+}
+
 template <class Unit> void exercise(unsigned rows, bool batch) {
     using Backend = typename Unit::BackendType;
     using Layout = engine::ModelLayout<Backend>;
@@ -366,48 +416,12 @@ template <class Unit> void exercise(unsigned rows, bool batch) {
     {
         auto temp = journal_fixture.temp();
         sc::TransactionRanges capture(journal_fixture.file(), temp);
-        Unit shadow(size);
-        {
-            p::Scope scope(shadow.space);
-            auto writer = shadow.backend.begin();
-            Fresh<Backend> model{*writer, batch, shadow.space};
-            replay(capture, model, rows);
-            static_cast<void>(writer->commit());
-        }
-        const auto plan = frontier(shadow);
-        shadow.space.trim();
-        rebuilt.space.provision(plan.allocation_mark().segment());
-        auto writer = rebuilt.backend.begin();
-        Fresh<Backend> model{*writer, batch, rebuilt.space};
-        replay(capture, model, rows);
-        auto view = writer->commit([&](const auto &pending) {
-            p::compare(shadow, rebuilt, plan, pending.snapshot().checkpoint());
-        });
-        check_values<Layout>(view, rows, rebuilt.space);
+        rebuild_fresh(rebuilt, capture, rows, batch);
     }
     const auto plan = frontier(live);
     p::compare(live, rebuilt, plan, frontier(rebuilt));
     if (p::Space::activate_cold) {
-        auto &space = rebuilt.space;
-        using Progress = mapped::SealProgress;
-        unsigned sealed = 0;
-        for (;;) {
-            const auto job = space.seal_next();
-            if (job.progress == Progress::idle) {
-                break;
-            }
-            require(job.progress == Progress::completed && job.durable_seal, "seal failed");
-            ++sealed;
-        }
-        require(sealed + 1 == d::raw(plan.allocation_mark().segment()), "incomplete seals");
-        auto token = space.prepare_activation(space.snapshot().head());
-        space.make_candidate_durable(token);
-        require(space.activate(std::move(token)) == p::Space::Activation::ready, "not ready");
-        auto current = rebuilt.backend.latest();
-        auto id = b::CountingUuidSource::continuing_after(attempt.uuid());
-        const auto slot = Layout::slot(current, {id.next(), property(0), k::Key::none()});
-        require(slot.value == k::Value::string("0") && slot.last_write == model_change,
-                "first ready read mismatch");
+        const auto sealed = activate_fresh(rebuilt);
         std::cout << "verified_seals=" << sealed << ' ';
     }
     std::cout << "batch=" << batch << " accesses=" << p::Space::accesses

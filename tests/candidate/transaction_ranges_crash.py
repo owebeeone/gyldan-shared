@@ -6,6 +6,7 @@ are generated in fresh directories and the only imported file is a journal.
 
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,7 +18,7 @@ def run_child(binary, cwd, mode, operations, large, expected=0):
     if large:
         command.append("--34-gib")
     result = subprocess.run(
-        command, cwd=cwd, check=False,
+        command, cwd=cwd, check=False, env=dict(os.environ, TEMP=str(cwd), TMP=str(cwd), TMPDIR=str(cwd)),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
     )
     if result.returncode != expected:
@@ -33,7 +34,7 @@ def digest(path):
     return checksum.digest()
 
 
-def exercise(binary, operations, mode, exit_code, large):
+def exercise(binary, operations, mode, exit_code, large, model=False):
     with TemporaryDirectory(prefix="gyldan-range-crash-") as root:
         cwd = Path(root)
         if large and shutil.disk_usage(cwd).free < (72 << 30):
@@ -55,7 +56,8 @@ def exercise(binary, operations, mode, exit_code, large):
         if digest(journal) != original:
             raise RuntimeError("journal copy differs from writer input")
 
-        expected = f"{operations} {operations} 1" if mode == "postcommit" else "0 0 0"
+        decisions = operations * 129 if model else operations
+        expected = f"{operations} {decisions} 1" if mode == "postcommit" else "0 0 0"
         for step, output in [
             ("exhaust", "scratch-full\n"),
             (f"verify-{mode}", f"verified {expected}\n"),
@@ -74,6 +76,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path, help="candidate transaction ranges test executable")
     size = parser.add_mutually_exclusive_group()
+    size.add_argument("--model-rows", type=int, choices=(128, 1024),
+                      help="use the model restart executable and 128 properties per row")
     size.add_argument("--34-gib", dest="large", action="store_true",
                       help="use 34,816 one-MiB records, requires 72 GiB temporary space")
     size.add_argument("--operations", type=int, default=65535,
@@ -83,7 +87,8 @@ def main():
         parser.error("--operations must be between 32768 and 16777216")
     binary = args.executable.resolve(strict=True)
     for mode, exit_code in (("precommit", 73), ("postcommit", 74)):
-        exercise(binary, 34816 if args.large else args.operations, mode, exit_code, args.large)
+        count = args.model_rows or (34816 if args.large else args.operations)
+        exercise(binary, count, mode, exit_code, args.large, args.model_rows is not None)
 
 
 if __name__ == "__main__":
