@@ -12,9 +12,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-def run_child(binary, cwd, mode, operations, expected=0):
+def run_child(binary, cwd, mode, operations, large, expected=0):
+    command = [binary, mode, str(operations)]
+    if large:
+        command.append("--34-gib")
     result = subprocess.run(
-        [binary, mode, str(operations)], cwd=cwd, check=False,
+        command, cwd=cwd, check=False,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
     )
     if result.returncode != expected:
@@ -30,10 +33,12 @@ def digest(path):
     return checksum.digest()
 
 
-def exercise(binary, operations, mode, exit_code):
+def exercise(binary, operations, mode, exit_code, large):
     with TemporaryDirectory(prefix="gyldan-range-crash-") as root:
         cwd = Path(root)
-        marker = run_child(binary, cwd, mode, operations, exit_code)
+        if large and shutil.disk_usage(cwd).free < (72 << 30):
+            raise RuntimeError("34 GiB test needs space for two journals and verification")
+        marker = run_child(binary, cwd, mode, operations, large, exit_code)
         prefix = f"{mode} {operations} "
         if not marker.startswith(prefix) or marker.count("\n") != 1 or not marker.endswith("\n"):
             raise RuntimeError(f"missing {mode} boundary marker: {marker!r}")
@@ -56,7 +61,7 @@ def exercise(binary, operations, mode, exit_code):
             (f"verify-{mode}", f"verified {expected}\n"),
             (f"verify-{mode}", f"verified {expected}\n"),
         ]:
-            observed = run_child(binary, isolated, step, operations)
+            observed = run_child(binary, isolated, step, operations, large)
             if observed != output:
                 raise RuntimeError(f"{step} returned {observed!r}, expected {output!r}")
             if list(isolated.iterdir()) != [journal] or digest(journal) != original:
@@ -68,14 +73,17 @@ def exercise(binary, operations, mode, exit_code):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path, help="candidate transaction ranges test executable")
-    parser.add_argument("--operations", type=int, default=65535,
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--34-gib", dest="large", action="store_true",
+                      help="use 34,816 one-MiB records, requires 72 GiB temporary space")
+    size.add_argument("--operations", type=int, default=65535,
                         help="operations per case, 32768 to 16777216 (default 65535)")
     args = parser.parse_args()
     if not 32768 <= args.operations <= 16777216:
         parser.error("--operations must be between 32768 and 16777216")
     binary = args.executable.resolve(strict=True)
     for mode, exit_code in (("precommit", 73), ("postcommit", 74)):
-        exercise(binary, args.operations, mode, exit_code)
+        exercise(binary, 34816 if args.large else args.operations, mode, exit_code, args.large)
 
 
 if __name__ == "__main__":

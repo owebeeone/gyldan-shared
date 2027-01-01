@@ -200,11 +200,13 @@ void wide(auto &dir, unsigned operations, std::size_t width) {
 const auto crash_id =
     j::TransactionId::from_uuid(b::Uuid::parse("4f696f8a-016e-4e15-89b6-ab21c67b5a95"));
 constexpr std::size_t crash_width = 16;
+constexpr std::size_t large_width = 1U << 20;
 
 // Independent of DecisionValidator and the writer's packing helpers. Check
 // each field and bit against the generated stream, including zero spare bits.
 struct Oracle {
     unsigned expected;
+    std::size_t width;
     unsigned rows = 0;
     unsigned decisions = 0;
     unsigned ranges = 0;
@@ -214,7 +216,7 @@ struct Oracle {
         require(commits == 0);
         if (rows < expected) {
             ++rows;
-            require(bytes.size() == crash_width && bytes[0] == 0 && d::get(bytes, 1, 8) == rows &&
+            require(bytes.size() == width && bytes[0] == 0 && d::get(bytes, 1, 8) == rows &&
                     std::ranges::all_of(bytes.subspan(9), [](auto value) { return value == 42; }));
             return;
         }
@@ -235,14 +237,14 @@ struct Oracle {
     }
 };
 
-void verify(auto &dir, const auto &name, unsigned operations, bool committed) {
+void verify(auto &dir, const auto &name, unsigned operations, bool committed, std::size_t width) {
     const auto open = [&] { return dir.open(name, {f::FileAccess::read_only}); };
     auto file = open();
     const auto headers = d::read_headers(file);
     const auto checkpoints = d::read_checkpoints(file, headers);
     const auto limit = Offset::zero() + file.length();
     // Demonstrate an actual surviving attempt even when replay must be empty.
-    Oracle persisted{operations};
+    Oracle persisted{operations, width};
     d::DiscardOutcomes ignored;
     const auto scan = d::scan(
         file, headers, checkpoints, limit, std::nullopt, ignored, [](const auto &) {},
@@ -268,7 +270,7 @@ void verify(auto &dir, const auto &name, unsigned operations, bool committed) {
     }
     auto temp = s::private_scratch(dir, {Count::mebibytes(512), Count::kibibytes(4)});
     s::TransactionRanges capture(open(), temp);
-    Oracle replayed{operations};
+    Oracle replayed{operations, width};
     capture.replay(
         [&](auto tx, auto first, auto bytes) {
             require(committed && tx == crash_id && first == headers.data);
@@ -283,11 +285,12 @@ void verify(auto &dir, const auto &name, unsigned operations, bool committed) {
               << replayed.commits << '\n';
 }
 
-void subprocess(std::string_view mode, std::string_view count) {
+void subprocess(std::string_view mode, std::string_view count, std::size_t width) {
     unsigned operations{};
     const auto result = std::from_chars(count.data(), count.data() + count.size(), operations);
     require(result.ec == std::errc{} && result.ptr == count.data() + count.size() &&
             operations >= 32768U && operations <= 16777216U);
+    require(width == crash_width || operations == 34816U);
     f::DiskFolders folders;
     const auto cwd = std::filesystem::current_path();
     if (mode == "precommit" || mode == "postcommit") {
@@ -299,7 +302,7 @@ void subprocess(std::string_view mode, std::string_view count) {
         // page and all operations reach the journal before the first exit.
         auto writer = fixture.writer(Count::kibibytes(4));
         auto tx = writer.begin(crash_id);
-        const auto end = stage_wide(tx, operations, crash_width);
+        const auto end = stage_wide(tx, operations, width);
         if (mode == "postcommit") {
             tx.commit(end);
         }
@@ -319,15 +322,16 @@ void subprocess(std::string_view mode, std::string_view count) {
         });
         std::cout << "scratch-full\n";
     } else {
-        verify(dir, name, operations, mode == "verify-postcommit");
+        verify(dir, name, operations, mode == "verify-postcommit", width);
     }
 }
 } // namespace
 
 int main(int argc, char **argv) {
     try {
-        if (argc == 3) {
-            subprocess(argv[1], argv[2]);
+        if (argc == 3 || argc == 4) {
+            require(argc == 3 || std::string_view(argv[3]) == "--34-gib");
+            subprocess(argv[1], argv[2], argc == 3 ? crash_width : large_width);
             return 0;
         }
         interleaved();
