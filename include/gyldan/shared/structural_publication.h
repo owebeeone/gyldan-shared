@@ -253,17 +253,16 @@ class StructuralJournal {
         StructuralIndex index;
         JournalPublication previous{reader.beginning_position(), std::nullopt};
         auto latest = previous;
-        const auto end = reader.for_each_committed(
-            [&](const journal::CommittedTransaction &tx) {
-                if (tx.records.empty()) {
+        const auto end = reader.for_each_commit_summary(
+            [&](const journal::CommitSummary &tx) {
+                if (!tx.has_records) {
                     index.apply(tx.commit_body);
                 }
                 if (cache || evidence == Evidence::checkpointed) {
                     previous = latest;
                     latest = {tx.end, tx.id};
                 }
-            },
-            journal::OutcomeRetention::discard);
+            });
         if (end.end == journal::JournalEnd::damaged) {
             throw journal::JournalDamaged(end.found, end.good_end);
         }

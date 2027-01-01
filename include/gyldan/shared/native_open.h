@@ -691,10 +691,10 @@ class NativeOpen {
             }
             bool controls = false;
             std::optional<journal::JournalPosition> represented_end;
-            const auto ended = reader.for_each_committed(
-                [&](const journal::CommittedTransaction &transaction) {
+            const auto ended = reader.for_each_commit_summary(
+                [&](const journal::CommitSummary &transaction) {
                     if (represented_end && known.header.unit == context.root &&
-                        transaction.records.empty()) {
+                        !transaction.has_records) {
                         inspect_lifecycle()->require_control(transaction.commit_body);
                         controls = true;
                         return;
@@ -703,8 +703,7 @@ class NativeOpen {
                         refuse();
                     }
                     represented_end = transaction.end;
-                },
-                journal::OutcomeRetention::discard);
+                });
             // A pending or aborted ordinary writer does not alter committed state.
             // Any extra commit, torn bytes, or untrusted boundary requires regular admission.
             if (ended.end != journal::JournalEnd::clean ||
@@ -1222,18 +1221,18 @@ class NativeOpen {
                 std::optional<journal::JournalPosition> end;
                 bool controls_only = true;
                 const auto index = inspect_lifecycle();
-                const auto result = suffix.for_each_committed([&](const auto &tx) {
+                const auto result = suffix.for_each_commit_summary([&](const auto &tx) {
                     if (!end) {
-                        if (tx.id != saved->own || tx.records.empty()) {
+                        if (tx.id != saved->own || !tx.has_records) {
                             throw DatabaseRefused(Refusal::journal_mismatch, unit);
                         }
-                    } else if (tx.records.empty()) {
+                    } else if (!tx.has_records) {
                         index->require_control(tx.commit_body);
                     } else {
                         controls_only = false;
                     }
                     end = tx.end;
-                }, journal::OutcomeRetention::discard);
+                });
                 if (controls_only && end == input.position() &&
                     suffix.protection() == journal::Protection::trusted &&
                     result.end == journal::JournalEnd::clean) {
