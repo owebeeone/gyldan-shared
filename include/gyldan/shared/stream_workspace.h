@@ -86,7 +86,8 @@ template <files::File File> struct Provider {
         Backing(ProcessBudget &budget, const ScratchVolume &storage, Folder &folder,
                 ScratchLimits limits)
             : pool(budget), volume(storage.reserve(limits.quota)),
-              charge(pool.cache(Count::kibibytes(16))), scratch(private_scratch(folder, limits)) {}
+              charge(pool.cache(Count::kibibytes(16) + limits.resident())),
+              scratch(private_scratch(folder, limits)) {}
 
         Count cursor_budget() const {
             return traversal + scratch.window() + scratch.window();

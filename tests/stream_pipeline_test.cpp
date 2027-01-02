@@ -42,7 +42,15 @@ core::Record row(unsigned n, std::string value) {
                                     core::Value::string(value));
 }
 
+struct MemoryOnly : files::DiskFolder {
+    template <class Action>
+    std::invoke_result_t<Action &, file &> with_temporary_file(const files::FileName &, Action &&) {
+        throw std::runtime_error("small transaction attempted scratch I/O");
+    }
+};
+
 struct Receiver final : es::Receiver<Mark> {
+    unsigned expected_rows = 260;
     unsigned installed = 0;
     struct Pending final : es::Publication {
         Receiver &receiver;
@@ -64,7 +72,7 @@ struct Receiver final : es::Receiver<Mark> {
             const auto expected = row(result->count++, "final");
             check(std::ranges::equal(expected.encoded(), op->record.encoded()));
         }
-        check(result->count == 260);
+        check(result->count == expected_rows);
         return result;
     }
 };
@@ -129,7 +137,9 @@ void boundary(files::DiskFolders::folder &folder, ss::ProcessBudget &pool) {
     check(volume.allocated().is_zero());
 }
 
-void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durability> selected) {
+template <class ScratchFolder>
+void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durability> selected,
+              ScratchFolder &scratch, unsigned rows) {
     auto &pool = ss::ProcessBudget::process({Count::mebibytes(2048), Count::mebibytes(64),
                                              Count::mebibytes(1), Count::mebibytes(128),
                                              Count::mebibytes(768)});
@@ -138,7 +148,7 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
     }
     const auto outcome = *selected;
     ss::ScratchVolume volume(Count::mebibytes(256));
-    ss::Admission admission(folder, pool, volume,
+    ss::Admission admission(scratch, pool, volume,
                             ss::ScratchLimits{Count::mebibytes(64), Count::kibibytes(4)});
     shared::candidate::test::Fixture fixture(folder);
     const auto owner = fixture.header.unit.uuid(), id = fixture.ids.next();
@@ -161,19 +171,20 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
             check(false);
         } catch (const std::domain_error &) {}
         check(workspace->snapshot()->position().operations == 1);
-        es::stage_call(*workspace, attempt, false, [](auto put) {
-            for (unsigned n = 0; n < 260; ++n) {
+        es::stage_call(*workspace, attempt, false, [rows](auto put) {
+            for (unsigned n = 0; n < rows; ++n) {
                 put(row(n, "final"));
             }
         });
         es::OrdinaryResolver resolver(*workspace, after,
             [](const auto &, const auto &) { return es::Disposition::effective; });
         auto frozen = resolver.freeze(owner, id, opening, *workspace->snapshot());
-        check(frozen && frozen->commit().totals.operations == 261);
+        check(frozen && frozen->commit().totals.operations == rows + 1);
         Receiver live;
+        live.expected_rows = rows;
         auto prepared = live.prepare(before, *frozen);
         check(ss::commit_change(attempt, *frozen, *prepared).durability == outcome);
-        check(prepared->visible() == success && live.installed == (success ? 260u : 0u));
+        check(prepared->visible() == success && live.installed == (success ? rows : 0u));
         return before;
     }();
     check(volume.allocated().is_zero());
@@ -195,11 +206,12 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
     });
     auto recovered = resolver.validate(*captured, *workspace);
     Receiver replay;
+    replay.expected_rows = rows;
     auto ready = replay.prepare(start, *recovered);
     check(replay.installed == 0);
     ready->publish_storage();
     ready->install();
-    check(replay.installed == 260);
+    check(replay.installed == rows);
 }
 } // namespace
 
@@ -217,9 +229,14 @@ int main() {
                     const auto keys = path / "boundary";
                     check(std::filesystem::create_directory(keys));
                     auto isolated = folders.open(files::FolderPath::from_native(keys));
-                    exercise(isolated, std::nullopt);
+                    exercise(isolated, std::nullopt, isolated, 0);
+                    const auto small = path / "memory";
+                    check(std::filesystem::create_directory(small));
+                    auto small_dir = folders.open(files::FolderPath::from_native(small));
+                    MemoryOnly memory{small_dir};
+                    exercise(small_dir, outcome, memory, 16);
                 }
-                exercise(folder, outcome);
+                exercise(folder, outcome, folder, 260);
             }
             std::filesystem::remove_all(path);
         }

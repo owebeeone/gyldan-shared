@@ -1,9 +1,11 @@
-// Unnamed append-only storage. Immutable ranges keep the file alive.
+// A bounded tail in memory and an unnamed append-only file for older pages.
 #pragma once
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -14,6 +16,12 @@ namespace gyldan::shared::stream {
 struct ScratchLimits {
     base::ByteCount quota;
     base::ByteCount window;
+    // Scratch bytes, including copy-on-write index pages, not user payload.
+    base::ByteCount memory = base::ByteCount::mebibytes(1);
+
+    base::ByteCount resident() const noexcept {
+        return std::min(memory, quota);
+    }
 };
 
 struct ScratchFull : std::runtime_error {
@@ -21,21 +29,30 @@ struct ScratchFull : std::runtime_error {
 };
 
 // One exclusive append owner. Readers of handed-off ranges do not consult the
-// mutable frontier. An immutable range keeps the unnamed backing file alive.
+// mutable frontier. Logical offsets never move as old pages spill.
 template <files::File File> class Scratch {
     using Count = base::ByteCount;
     using Offset = base::ByteOffset;
 
     struct Store {
-        File file;
         ScratchLimits limits;
+        std::function<File()> create;
+        std::optional<File> file;
+        std::unique_ptr<std::uint8_t[]> memory;
+        mutable std::mutex pages;
+        const std::size_t capacity;
+        Offset on_disk = Offset::zero();
         Offset end = Offset::zero();
         bool failed = false;
 
-        Store(File input, ScratchLimits bounds) : file(std::move(input)), limits(bounds) {
-            if (!file.length().is_zero() || file.names() != files::NameCount::none() ||
-                limits.window.is_zero() || limits.quota.is_zero()) {
-                throw std::invalid_argument("expected private empty scratch and positive limits");
+        Store(std::function<File()> open, ScratchLimits bounds)
+            : limits(bounds), create(std::move(open)), capacity(base::NumberAccess::raw(bounds.resident())) {
+            if (limits.window.is_zero() || limits.quota.is_zero()) {
+                throw std::invalid_argument("expected positive scratch limits");
+            }
+            if (!limits.resident().is_zero()) {
+                memory = std::make_unique_for_overwrite<std::uint8_t[]>(
+                    base::NumberAccess::raw(limits.resident()));
             }
         }
 
@@ -43,11 +60,68 @@ template <files::File File> class Scratch {
             if (count > limits.window) {
                 throw std::length_error("scratch window");
             }
-            auto bytes = file.read(at, count);
-            if (bytes.size() != base::NumberAccess::raw(count)) {
-                throw std::runtime_error("short scratch read");
+            std::lock_guard lock(pages);
+            base::Bytes bytes;
+            if (at < on_disk) {
+                const auto n = std::min(count, distance(at, on_disk));
+                bytes = file->read(at, n);
+                if (bytes.size() != base::NumberAccess::raw(n)) {
+                    throw std::runtime_error("short scratch read");
+                }
+                at = at + n;
+            }
+            auto left = base::NumberAccess::raw(count) - bytes.size();
+            while (left) {
+                const auto offset = base::NumberAccess::raw(at) % capacity;
+                const auto n = std::min<std::size_t>(left, capacity - offset);
+                base::append(bytes, base::ByteView(memory.get() + offset, n));
+                at = at + Count::bytes(n);
+                left -= n;
             }
             return bytes;
+        }
+
+        // Advance the disk frontier only after the entire page was appended.
+        // A failed write poisons this writer but cannot invalidate old ranges.
+        void spill(base::ByteView page) {
+            if (!file) {
+                file.emplace(create());
+                if (!file->length().is_zero() || file->names() != files::NameCount::none()) {
+                    throw std::invalid_argument("expected private empty scratch");
+                }
+            }
+            file->append(page);
+            const auto next = on_disk + Count::bytes(page.size());
+            if (Offset::zero() + file->length() != next) {
+                throw std::runtime_error("short scratch append");
+            }
+            on_disk = next;
+        }
+
+        void append(base::ByteView input) {
+            std::lock_guard lock(pages);
+            const auto window = base::NumberAccess::raw(limits.window);
+            auto cursor = end;
+            while (!input.empty()) {
+                const auto used = base::NumberAccess::raw(distance(on_disk, cursor));
+                if (!used && input.size() > capacity) {
+                    // Bypass the ring for old pages of a single large append.
+                    const auto n = std::min<std::size_t>(window, input.size() - capacity);
+                    spill(input.first(n));
+                    cursor = on_disk;
+                    input = input.subspan(n);
+                } else if (used == capacity) {
+                    const auto first = base::NumberAccess::raw(on_disk) % capacity;
+                    spill(base::ByteView(memory.get() + first,
+                        std::min<std::size_t>(window, capacity - first)));
+                } else {
+                    const auto offset = base::NumberAccess::raw(cursor) % capacity;
+                    const auto n = std::min({input.size(), capacity - offset, capacity - used});
+                    std::copy_n(input.begin(), n, memory.get() + offset);
+                    cursor = cursor + Count::bytes(n);
+                    input = input.subspan(n);
+                }
+            }
         }
     };
 
@@ -94,8 +168,8 @@ template <files::File File> class Scratch {
         }
     };
 
-    explicit Scratch(File file, ScratchLimits limits)
-        : store_(std::make_shared<Store>(std::move(file), limits)) {}
+    explicit Scratch(std::function<File()> create, ScratchLimits limits)
+        : store_(std::make_shared<Store>(std::move(create), limits)) {}
 
     Scratch(const Scratch &) = delete;
     Scratch &operator=(const Scratch &) = delete;
@@ -125,16 +199,7 @@ template <files::File File> class Scratch {
             throw ScratchFull();
         }
         try {
-            while (!bytes.empty()) {
-                const auto n = std::min(
-                    bytes.size(),
-                    static_cast<std::size_t>(base::NumberAccess::raw(store_->limits.window)));
-                store_->file.append(bytes.first(n));
-                bytes = bytes.subspan(n);
-            }
-            if (Offset::zero() + store_->file.length() != at + count) {
-                throw std::runtime_error("short scratch append");
-            }
+            store_->append(bytes);
         } catch (...) {
             // Do not retry on a partially written suffix. Prior ranges stay readable.
             store_->failed = true;
@@ -148,9 +213,10 @@ template <files::File File> class Scratch {
 template <files::TemporaryFolder Folder>
 auto private_scratch(Folder &folder, ScratchLimits limits) {
     using File = typename Folder::file;
-    auto file = folder.with_temporary_file(files::FileName::from_native("txn-scratch"),
-                                           [](File &candidate) { return std::move(candidate); });
-    return Scratch<File>(std::move(file), limits);
+    return Scratch<File>([directory = folder]() mutable {
+        return directory.with_temporary_file(files::FileName::from_native("txn-scratch"),
+            [](File &candidate) { return std::move(candidate); });
+    }, limits);
 }
 
 // Share one volume instance across all writers and readers using the same

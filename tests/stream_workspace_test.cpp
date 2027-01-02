@@ -1,5 +1,6 @@
 #include <gyldan/shared/stream_workspace.h>
 #include <filesystem>
+#include <chrono>
 #include <iostream>
 
 namespace {
@@ -23,6 +24,97 @@ template <class Error> void refused(auto &&action) {
     throw std::runtime_error("missing workspace refusal");
 }
 
+struct ObservedFolder : files::DiskFolder {
+    unsigned &opens;
+    bool &deny;
+
+    template <class Action>
+    decltype(auto) with_temporary_file(const files::FileName &name, Action &&action) {
+        ++opens;
+        if (deny) {
+            throw ss::ScratchFull();
+        }
+        return files::DiskFolder::with_temporary_file(name, std::forward<Action>(action));
+    }
+};
+
+void spill(files::DiskFolder &folder, ss::ProcessBudget &pool, core::Uuid owner, core::Uuid id) {
+    unsigned opens = 0;
+    bool deny = true;
+    ObservedFolder observed{folder, opens, deny};
+    const ss::ScratchLimits limits{Count::mebibytes(8), Count::bytes(512), Count::bytes(1024)};
+    const base::Bytes a(1000, 9), b(1000, 7);
+    using Offset = base::ByteOffset;
+    {
+        auto scratch = ss::private_scratch(observed, limits);
+        auto old = scratch.append(a);
+        scratch.append(base::ByteView(b).first(24));
+        check(opens == 0);
+        refused<ss::ScratchFull>([&] { scratch.append(b); });
+        check(opens == 1 && old.read(Offset::zero(), Count::bytes(1)) == base::Bytes{9});
+    }
+    deny = false;
+    opens = 0;
+    {
+        auto scratch = ss::private_scratch(observed, limits);
+        auto old = scratch.append(a);
+        auto cross = scratch.append(b);
+        scratch.append(a);
+        check(opens == 1 && old.read(Offset::at(999), Count::bytes(1)) == base::Bytes{9});
+        base::Bytes data;
+        cross.visit([&](auto part) { base::append(data, part); });
+        check(data == b);
+        check(scratch.range(Offset::at(999), Count::bytes(26)).read(
+            Offset::zero(), Count::bytes(26)).front() == 9);
+    }
+    {
+        // Non-aligned threshold. Repeated wrap, direct large append and a
+        // read spanning the flushed prefix and live tail.
+        const ss::ScratchLimits odd{limits.quota, Count::bytes(512), Count::bytes(777)};
+        opens = 0;
+        auto scratch = ss::private_scratch(observed, odd);
+        base::Bytes expected;
+        for (unsigned i = 0; i < 20; ++i) {
+            const base::Bytes chunk(i == 3 ? 2301 : 259, static_cast<std::uint8_t>(i));
+            scratch.append(chunk);
+            base::append(expected, chunk);
+            check(opens == (i < 3 ? 0u : 1u));
+            base::Bytes all;
+            scratch.range(Offset::zero(), Count::bytes(expected.size())).visit(
+                [&](auto part) { base::append(all, part); });
+            check(all == expected);
+        }
+    }
+    ss::ScratchVolume volume(limits.quota);
+    // Compare identical admitted batches. Report wall time without a timing gate.
+    for (const bool memory : {true, false}) {
+        opens = 0;
+        deny = memory;
+        ss::ScratchLimits budget{limits.quota, limits.window};
+        if (!memory) {
+            budget.memory = Count::zero();
+        }
+        ss::Admission admission(observed, pool, volume, budget);
+        const auto start = std::chrono::steady_clock::now();
+        constexpr unsigned repetitions = 50;
+        for (unsigned i = 0; i < repetitions; ++i) {
+            auto workspace = admission.acquire(es::Purpose::writer, owner, id);
+            auto batch = workspace->begin();
+            for (unsigned n = 0; n < 16; ++n) {
+                batch->put(es::Table::slots, base::Bytes{static_cast<std::uint8_t>(n)}, a);
+            }
+            batch->seal({core::RevisionNumber::initial(), 0});
+            batch->install();
+            check(workspace->snapshot()->find(es::Table::slots, base::Bytes{15}) == a);
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        std::cout << repetitions << " batches, " << opens << " scratch files, "
+                  << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+                  << " us" << std::endl;
+        check(opens == (memory ? 0u : repetitions));
+    }
+}
+
 void exercise(files::DiskFolders::folder &folder) {
     auto &pool = ss::ProcessBudget::process({Count::mebibytes(2048), Count::mebibytes(64),
                                              Count::mebibytes(1), Count::mebibytes(128),
@@ -33,6 +125,8 @@ void exercise(files::DiskFolders::folder &folder) {
     ss::Admission admission(folder, pool, volume, limits);
     const auto unit = files::SystemUuidSource{}.next();
     const auto attempt = files::SystemUuidSource{}.next();
+    spill(folder, pool, unit, attempt);
+    check(pool.usage() == idle);
     const auto record = core::Records::create(unit, attempt);
     const auto initial = core::RevisionNumber::initial();
     const auto one = core::OperationNumber::first();
