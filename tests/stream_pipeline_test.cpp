@@ -1,4 +1,5 @@
 #include <gyldan/shared/stream_pipeline.h>
+#include <gyldan/shared/stream_attempt.h>
 #include <gyldan/core/transaction_stream_legacy.h>
 #include <gyldan/shared/stream_workspace.h>
 #include "candidate/transaction_journal_fixture.h"
@@ -18,30 +19,22 @@ void check(bool ok) {
     }
 }
 
-template <class Tx> struct Adapter final : es::Attempt<Mark> {
-    Tx &tx;
-    Mark start;
-    engine::Durability outcome = engine::Durability::confirmed;
-    Adapter(Tx &input, Mark position) : tx(input), start(position) {}
-    const Mark &before() const noexcept override { return start; }
-    void stage(const es::Sequence<es::Operation> &call) override {
-        auto cursor = call.open();
-        while (auto row = cursor->next()) {
-            tx.add(row->record.encoded());
-        }
-    }
-    bool poisoned() const noexcept override { return false; }
+struct InjectOutcome final : es::Attempt<Mark> {
+    es::Attempt<Mark> &attempt;
+    engine::Durability outcome;
+    InjectOutcome(es::Attempt<Mark> &input, engine::Durability result)
+        : attempt(input), outcome(result) {}
+    const Mark &before() const noexcept override { return attempt.before(); }
+    void stage(const es::Sequence<es::Operation> &call) override { attempt.stage(call); }
+    bool poisoned() const noexcept override { return attempt.poisoned(); }
     engine::JournalResult make_durable(const es::Commit &terminal,
                                         const es::Sequence<es::Metadata> &metadata) override {
         if (outcome != engine::Durability::confirmed) {
             return {outcome, engine::JournalFailure::io};
         }
-        const auto bytes = core::stream::encode_metadata(terminal, metadata,
-            [&](base::ByteView page) { tx.add(page); });
-        tx.commit(bytes);
-        return engine::JournalResult::confirmed();
+        return attempt.make_durable(terminal, metadata);
     }
-    void rollback() noexcept override { tx.rollback(); }
+    void rollback() noexcept override { attempt.rollback(); }
 };
 
 core::Record row(unsigned n, std::string value) {
@@ -98,10 +91,7 @@ void boundary(files::DiskFolders::folder &folder, ss::ProcessBudget &pool) {
     {
         auto workspace = admission.acquire(es::Purpose::writer, owner, id);
         auto writer = fixture.writer(Count::kibibytes(64));
-        const auto start = writer.position();
-        auto tx = writer.begin(journal::TransactionId::from_uuid(id));
-        tx.add(opening.encoded());
-        Adapter attempt(tx, start);
+        ss::JournalAttempt attempt(writer, owner, id, opening);
         es::stage_call(*workspace, attempt, false, [&](auto put) { put(large); put(neighbor); });
         const auto key = es::writer_detail::target(large).second;
         check(key.size() > 16777216);
@@ -159,10 +149,9 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
         auto workspace = admission.acquire(es::Purpose::writer, owner, id);
         auto writer = fixture.writer(Count::kibibytes(64));
         const auto before = writer.position();
-        auto tx = writer.begin(journal::TransactionId::from_uuid(id));
-        tx.add(opening.encoded());
-        Adapter attempt(tx, before);
-        attempt.outcome = outcome;
+        ss::JournalAttempt native(writer, owner, id, opening);
+        InjectOutcome attempt(native, outcome);
+        check(attempt.before() == before);
         es::stage_call(*workspace, attempt, false, [](auto put) { put(row(0, "old")); });
         try {
             es::stage_call(*workspace, attempt, false, [](auto put) {

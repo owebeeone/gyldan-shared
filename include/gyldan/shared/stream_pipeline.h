@@ -1,6 +1,5 @@
 // Candidate assembly only. The catalog must select the encoding separately.
 #pragma once
-#include <deque>
 #include <gyldan/core/transaction_stream_codec.h>
 #include <gyldan/engine/stream_recovery.h>
 #include <gyldan/engine/stream_writer.h>
@@ -17,23 +16,34 @@ class Pages final : public cs::Sequence<cs::Metadata> {
     struct Reader final : cs::Cursor<cs::Metadata> {
         std::unique_ptr<cs::Cursor<es::Cell>> pages;
         cs::MetadataDecoder decoder;
-        std::deque<cs::Metadata> pending;
+        bool failed = false;
+        bool done = false;
 
         explicit Reader(const Pages &source)
             : pages(source.snapshot_->scan(es::Table::payloads, {})), decoder(source.terminal_) {}
 
         std::optional<cs::Metadata> next() override {
-            while (pending.empty()) {
-                const auto page = pages->next();
+            if (failed) {
+                throw std::logic_error("abandoned metadata cursor");
+            }
+            if (done) {
+                return {};
+            }
+            failed = true;
+            for (;;) {
+                if (auto item = decoder.next()) {
+                    failed = false;
+                    return item;
+                }
+                auto page = pages->next();
                 if (!page) {
                     decoder.finish();
+                    done = true;
+                    failed = false;
                     return {};
                 }
-                decoder.consume(page->value, [&](auto item) { pending.emplace_back(std::move(item)); });
+                decoder.load(std::move(page->value));
             }
-            auto item = std::move(pending.front());
-            pending.pop_front();
-            return item;
         }
     };
   public:
