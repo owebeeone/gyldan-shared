@@ -747,7 +747,7 @@ class NativeUnitStorage {
                 if (changed_publication()) {
                     throw generations::InvalidUse(generations::UsageFault::publication_moved);
                 }
-                plan->provision();
+                plan->capture();
                 verify_stream_ = [plan](const auto &after) { plan->verify(after); };
                 apply(*writer_);
             } catch (...) {

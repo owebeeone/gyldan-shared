@@ -8,12 +8,13 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <new>
+#include <limits>
 #include <span>
 #include <utility>
 #include <vector>
 #include <gyldan/engine/configured_storage.h>
 #include <gyldan/mapped/mapped.h>
+#include <gyldan/shared/stream_scratch.h>
 
 namespace gyldan::shared::capacity_detail {
 
@@ -23,57 +24,25 @@ template <class Traits, class Source> class Shadow {
     using View = generations::SegmentView;
     using Checkpoint = generations::Checkpoint;
     using Offset = base::ByteOffset;
-    using Mapping = typename Traits::mapping;
     using Folder = typename Traits::folder;
-
-    struct DeleteImage {
-        void operator()(std::byte *p) const noexcept {
-            ::operator delete(p, std::align_val_t{4096});
-        }
-    };
-
-    struct Page {
-        std::unique_ptr<std::byte, DeleteImage> resident;
-        std::optional<Mapping> mapping;
-        generations::AllocationIndex allocations;
-
-        Page(Folder &folder, Size size, std::uint64_t &remaining)
-            : allocations(size.bytes()) {
-            const auto n = base::NumberAccess::raw(size.bytes());
-            if (n <= remaining) {
-                resident.reset(static_cast<std::byte *>(::operator new(n, std::align_val_t{4096})));
-                remaining -= n;
-            } else {
-                mapping.emplace(folder.with_temporary_file(files::FileName::from_native("capacity"),
-                    [&](auto &file) {
-                        file.allocate(size.bytes());
-                        return Mapping::map(file, base::Alignment::bytes(4096),
-                                            files::MappingAccess::read_write);
-                    }));
-            }
-        }
-
-        std::byte *address() const noexcept {
-            return resident ? resident.get() : mapping->base();
-        }
-    };
+    using Trace = stream::Scratch<typename Folder::file>;
 
   public:
     struct context {
         Source source;
-        Folder folder;
         Checkpoint before;
-        std::uint64_t remaining;
+        Trace trace;
         generations::SpaceIdentity identity = generations::SpaceIdentity::fresh();
         std::atomic<std::uint64_t> publication;
-        std::map<Number, Page> pages;
-        std::map<std::uintptr_t, Number> addresses;
+        std::map<Number, generations::AllocationIndex> allocations;
         std::optional<Checkpoint> plan;
         std::vector<generations::UsedExtent> used;
 
         context(Source original, Folder directory, Checkpoint start, base::ByteCount memory)
-            : source(std::move(original)), folder(std::move(directory)), before(start),
-              remaining(base::NumberAccess::raw(memory)),
+            : source(std::move(original)), before(start),
+              trace(stream::private_scratch(directory, {
+                  base::ByteCount::bytes(std::numeric_limits<std::uint64_t>::max()),
+                  base::ByteCount::kibibytes(64), memory})),
               publication(Source::publication(source.context_handle()).load(std::memory_order_acquire)) {}
     };
 
@@ -99,12 +68,7 @@ template <class Traits, class Source> class Shadow {
   public:
     Shadow(Source source, Folder directory, Checkpoint start, base::ByteCount memory)
         : state_(std::make_shared<context>(std::move(source), std::move(directory), start, memory)) {
-        const auto mark = start.allocation_mark();
-        const auto old = state_->source.view(mark.segment());
-        const auto tail = create(state_.get(), mark.segment(), capacity(state_.get()));
-        const auto from = old.first_object();
-        std::memcpy(tail.address(from), old.address(from),
-                    base::NumberAccess::raw(distance(from, mark.next_free())));
+        state_->allocations.try_emplace(start.allocation_mark().segment(), capacity(state_.get()).bytes());
     }
 
     auto pin() const noexcept { return state_; }
@@ -113,54 +77,42 @@ template <class Traits, class Source> class Shadow {
     static auto &publication(context *s) noexcept { return s->publication; }
     static Size capacity(context *s) noexcept { return Source::capacity(s->source.context_handle()); }
 
+    // Under the exclusive lease, only bytes beyond the captured allocation
+    // mark are writable. Reuse that unpublished suffix as a sizing arena.
+    // The shadow has its own allocation index and publication word. An
+    // abandoned pass leaves the same reusable space as an aborted writer.
     static View view(context *s, Number number) {
-        if (number < s->before.allocation_mark().segment()) {
-            return s->source.view(number);
-        }
-        const auto found = s->pages.find(number);
-        if (found == s->pages.end()) {
+        if (number > s->before.allocation_mark().segment() &&
+            !s->allocations.contains(number)) {
             return View::unknown();
         }
-        return View::whole(found->second.address(), capacity(s))
-            .metadata(number, generations::Tier::of(0), capacity(s));
+        return s->source.view(number);
     }
 
     static View create(context *s, Number number, Size size) {
-        auto page = s->pages.try_emplace(number, s->folder, size, s->remaining).first;
-        const auto address = reinterpret_cast<std::uintptr_t>(page->second.address());
-        s->addresses.emplace(address, number);
+        s->source.prepare_segment(number);
+        s->allocations.try_emplace(number, size.bytes());
         return view(s, number);
     }
 
     static std::optional<Located> locate(const void *pointer) noexcept {
-        auto *s = active_;
-        const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-        auto found = s->addresses.upper_bound(address);
-        if (found != s->addresses.begin()) {
-            --found;
-            const auto offset = address - found->first;
-            if (offset < base::NumberAccess::raw(capacity(s).bytes())) {
-                return Located{s, found->second, Offset::at(offset)};
-            }
-        }
         if (const auto old = Source::locate(pointer);
-            old && old->space == s->source.context_handle() &&
-            old->segment < s->before.allocation_mark().segment()) {
-            return Located{s, old->segment, old->offset};
+            old && old->space == active_->source.context_handle()) {
+            return Located{active_, old->segment, old->offset};
         }
         return {};
     }
 
     static void register_allocation(context *s, Number n, Offset at, base::ByteCount bytes,
                                     generations::AllocationMetadata *header) {
-        s->pages.at(n).allocations.insert(at, bytes, header);
+        s->allocations.at(n).insert(at, bytes, header);
     }
 
     static auto *allocation_at(context *s, Number n, Offset at) {
         if (n < s->before.allocation_mark().segment()) {
             return Source::allocation_at(s->source.context_handle(), n, at);
         }
-        return s->pages.at(n).allocations.find(view(s, n), at);
+        return s->allocations.at(n).find(view(s, n), at);
     }
 
     static void begin_generation(context *, const Checkpoint &) {}
@@ -182,12 +134,18 @@ template <class Traits, class Source> class Shadow {
         writer->commit();
     }
 
-    void provision() {
-        const auto last = state_->plan->allocation_mark().segment();
-        for (auto number = state_->before.allocation_mark().segment(); number < last;) {
-            number = number.next();
-            state_->source.prepare_segment(number);
+    // Save only the bytes produced by this projection. Neither the
+    // committed prefix nor the unused capacity counts toward the trace.
+    void capture() {
+        const auto mark = state_->before.allocation_mark();
+        for (const auto &extent : state_->used) {
+            const auto image = view(state_.get(), extent.segment);
+            const auto first = extent.segment == mark.segment() ? mark.next_free() : image.first_object();
+            const auto bytes = base::NumberAccess::raw(distance(first, extent.end));
+            state_->trace.append(base::ByteView(
+                reinterpret_cast<const std::uint8_t *>(image.address(first)), bytes));
         }
+        state_->allocations.clear();
     }
 
     void verify(const Checkpoint &candidate) const {
@@ -195,19 +153,28 @@ template <class Traits, class Source> class Shadow {
             throw base::Damaged(base::Damage::inconsistent, "capacity checkpoint mismatch");
         }
         const auto mark = state_->before.allocation_mark();
+        auto cursor = Offset::zero();
         for (const auto &extent : state_->used) {
             const auto number = extent.segment;
-            const auto expected = view(state_.get(), number);
+
             const auto actual = state_->source.view(number);
-            const auto first = number == mark.segment() ? mark.next_free() : expected.first_object();
+            const auto first = number == mark.segment() ? mark.next_free() : actual.first_object();
             // Mapped has already frozen the prior segments at their exact
             // used ends. The active tail still exposes its full capacity.
             const auto end = number == candidate.allocation_mark().segment()
                                  ? candidate.allocation_mark().next_free() : actual.end();
-            if (end != extent.end || std::memcmp(expected.address(first), actual.address(first),
-                    base::NumberAccess::raw(distance(first, end))) != 0) {
+            if (end != extent.end) {
                 throw base::Damaged(base::Damage::inconsistent, "capacity extent mismatch");
             }
+            auto at = first;
+            const auto length = distance(first, end);
+            state_->trace.range(cursor, length).visit([&](base::ByteView expected) {
+                if (std::memcmp(expected.data(), actual.address(at), expected.size()) != 0) {
+                    throw base::Damaged(base::Damage::inconsistent, "capacity projection mismatch");
+                }
+                at = at + base::ByteCount::bytes(expected.size());
+            });
+            cursor = cursor + length;
         }
     }
 };

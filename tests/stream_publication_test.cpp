@@ -8,17 +8,32 @@
 namespace {
 using namespace gyldan;
 namespace ss = shared::stream;
-using Store = shared::NativeUnitStorage<>;
+struct TestFolder : files::DiskFolders::folder {
+    using Base = files::DiskFolders::folder;
+    bool deny_scratch;
+    TestFolder(Base dir, bool deny) : Base(std::move(dir)), deny_scratch(deny) {}
+
+    template <class Action>
+    std::invoke_result_t<Action &, file &> with_temporary_file(
+        const files::FileName &target, Action &&action) {
+        if (deny_scratch) {
+            throw std::runtime_error("small transaction opened temporary storage");
+        }
+        return Base::with_temporary_file(target, std::forward<Action>(action));
+    }
+};
+
+using Store = shared::NativeUnitStorage<mapped::MappedTraits<TestFolder>>;
 using SeedLayout = engine::ModelLayout<Store>;
 using View = engine::ModelView<Store>;
 using SeedMetadata = engine::UnitMetadata<Store>;
 using SessionBytes = base::ByteCount;
-using Folder = files::DiskFolders::folder;
+using Folder = TestFolder;
 using Fixture = shared::candidate::test::Fixture<Folder>;
 using Mark = shared::JournalPublication;
 const auto none = core::Key::none();
 const auto seed_change = core::ChangeNumber::first();
-constexpr unsigned fixture_rows = 260;
+
 
 void check(bool ok, const char *message) {
     if (!ok) {
@@ -69,8 +84,8 @@ void verify(Store &storage, const Schema &schema, const Mark &before, core::Uuid
     check(anchor && anchor->attempt == attempt &&
               Mark::decode(anchor->prior) == before, "lost journal boundary");
     check(model.version().layers().front().change == seed_change.next(), "wrong version");
-    check(history.creations == schema.items && history.touched.size() == fixture_rows, "history size");
-    for (unsigned i = 0; i < fixture_rows; ++i) {
+    check(history.creations == schema.items && history.touched.size() == schema.items.size(), "history size");
+    for (unsigned i = 0; i < schema.items.size(); ++i) {
         const auto item = schema.items[i];
         const auto expected = core::Value::string(std::to_string(i));
         check(history.touched[i].instance == item && history.touched[i].property == "payload",
@@ -82,29 +97,33 @@ void verify(Store &storage, const Schema &schema, const Mark &before, core::Uuid
     }
 }
 
-void exercise(const std::filesystem::path &path) {
+void exercise(const std::filesystem::path &path, bool small) {
     files::DiskFolders folders;
     const auto directory = [&](const char *name) {
         const auto sub = path / name;
         check(std::filesystem::create_directory(sub), "test directory");
-        return folders.open(files::FolderPath::from_native(sub));
+        return TestFolder(folders.open(files::FolderPath::from_native(sub)), small);
     };
     auto journals = directory("journal");
     Fixture db(journals, journal::RecordEncoding::of(6));
     const auto owner = db.header.unit.uuid();
     const auto attempt = db.ids.next();
     Schema schema{db.ids.next(), db.ids.next(), {}};
-    for (unsigned i = 0; i < fixture_rows; ++i) {
+    for (unsigned i = 0; i < (small ? 1u : 260u); ++i) {
         schema.items.push_back(db.ids.next());
     }
     const mapped::UnitSpec spec{db.context, catalog::WorkingSetId::from_uuid(db.ids.next()),
-                                mapped::Tier::of(1), mapped::SegmentSize::smallest()};
+                                mapped::Tier::of(1), small
+                                    ? mapped::SegmentSize::of(SessionBytes::mebibytes(128))
+                                    : mapped::SegmentSize::smallest()};
     auto &budget = ss::ProcessBudget::process({SessionBytes::mebibytes(2048), SessionBytes::mebibytes(64),
                                                SessionBytes::mebibytes(1), SessionBytes::mebibytes(128),
                                                SessionBytes::mebibytes(768)});
     ss::ScratchVolume volume(SessionBytes::mebibytes(512));
     shared::Options options;
-    options.transaction_memory_bytes = SessionBytes::kibibytes(8);
+    if (!small) {
+        options.transaction_memory_bytes = SessionBytes::kibibytes(8);
+    }
     ss::Admission admission(journals, budget, volume, options.transaction_scratch_limits(
         SessionBytes::mebibytes(128), SessionBytes::kibibytes(64)));
     const auto initialize = [&](Folder folder) {
@@ -122,7 +141,7 @@ void exercise(const std::filesystem::path &path) {
         ss::WriteSession session(writer, admission, owner, attempt, opening);
         engine::stream::LiveTransaction live(session.workspace(), session.attempt(), owner,
                                               attempt, opening, previous);
-        for (unsigned i = 0; i < fixture_rows; ++i) {
+        for (unsigned i = 0; i < schema.items.size(); ++i) {
             const auto item = schema.items[i];
             const auto value = core::Value::string(std::to_string(i));
             live.stage_checked([&](auto put) {
@@ -184,7 +203,9 @@ int main() {
                       ("gyldan-publication-" + files::SystemUuidSource{}.next().text());
     try {
         check(std::filesystem::create_directory(path), "test root");
-        exercise(path);
+        exercise(path, false);
+        check(std::filesystem::create_directory(path / "small"), "small test root");
+        exercise(path / "small", true);
         std::filesystem::remove_all(path);
     } catch (const std::exception &error) {
         std::cerr << error.what() << " in " << path << '\n';
