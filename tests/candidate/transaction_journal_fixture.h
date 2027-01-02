@@ -31,9 +31,14 @@ template <class Folder> struct Fixture {
                     std::string(c::lock_file_of(header.database, header.unit).text()))}};
     c::NamingContext context{c::DatabaseStem::from_text("stream"),
                              {header.database, header.unit, {}}};
-    f::FileName name = j::create_journal(catalog, context, header).name;
+    f::FileName name;
 
-    explicit Fixture(Folder &dir) : folder(dir) {}
+    explicit Fixture(Folder &dir, j::RecordEncoding encoding = j::RecordEncoding::of(1))
+        : folder(dir), name(j::create_journal(catalog, context, header, [&] {
+              j::JournalHeader format;
+              format.records = encoding;
+              return format;
+          }()).name) {}
 
     auto writer(Count buffer) {
         return j::JournalWriter<Traits>::open(folder.open(name), held, process,

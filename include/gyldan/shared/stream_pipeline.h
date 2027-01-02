@@ -114,11 +114,8 @@ template <class Mark>
 engine::JournalResult commit_change(engine::stream::Attempt<Mark> &attempt,
                                     const engine::stream::Resolved &change,
                                     engine::stream::Publication &prepared) {
-    auto result = attempt.make_durable(change.commit(), change.metadata());
-    if (result.durability == engine::Durability::confirmed) {
-        prepared.publish_storage();
-        prepared.install();
-    }
-    return result;
+    return prepared.commit([&] {
+        return attempt.make_durable(change.commit(), change.metadata());
+    });
 }
 } // namespace gyldan::shared::stream

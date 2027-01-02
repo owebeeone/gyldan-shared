@@ -22,6 +22,8 @@
 #include <gyldan/engine/configured_storage.h>
 #include <gyldan/mapped/mapped.h>
 #include <gyldan/shared/authority.h>
+#include <gyldan/shared/native_capacity.h>
+#include <gyldan/shared/stream_limits.h>
 #include <gyldan/shared/journal_router.h>
 #include <gyldan/shared/working_set_binding.h>
 
@@ -372,6 +374,9 @@ class NativeUnitStorage {
         bool closed_ = false;
         bool published_ = false;
         bool hook_started_ = false;
+        std::optional<generations::Checkpoint> checkpoint_;
+        // Keep the mapped shadow out of storage bindings with no mapping type.
+        std::function<void(const generations::Checkpoint &)> verify_stream_;
 
         Writer(std::shared_ptr<Context> context, std::shared_ptr<WriterPresence> presence,
                std::unique_ptr<Lease> owned, std::optional<Space> retained)
@@ -404,6 +409,7 @@ class NativeUnitStorage {
 
         void close_writer() noexcept {
             closed_ = true;
+            verify_stream_ = {};
             intern_ids_.reset();
         }
 
@@ -478,6 +484,7 @@ class NativeUnitStorage {
                     throw generations::InvalidUse(generations::UsageFault::publication_moved);
                 }
                 start_ = snapshot.allocation_mark();
+                checkpoint_ = snapshot.checkpoint();
                 starting_publication_ =
                     Space::publication(space_->context_handle()).load(std::memory_order_acquire);
                 space_->refresh_seals(*start_);
@@ -726,6 +733,29 @@ class NativeUnitStorage {
             return *space_;
         }
 
+        // An exclusive, newly opened writer. The repeatable projection supplies
+        // already resolved operations in deterministic physical order. Bypass
+        // the legacy retry log and intern memo on both passes.
+        template <class Apply>
+        void prepare_stream(Apply &&apply, base::ByteCount memory = stream::default_transaction_memory) {
+            require_open();
+            try {
+                auto plan = std::make_shared<capacity_detail::Shadow<MappedTraits, Space>>(
+                    *space_, context_->folder, *checkpoint_, memory);
+                plan->measure(context_->spec.tree_layout, apply);
+                proof_->check();
+                if (changed_publication()) {
+                    throw generations::InvalidUse(generations::UsageFault::publication_moved);
+                }
+                plan->provision();
+                verify_stream_ = [plan](const auto &after) { plan->verify(after); };
+                apply(*writer_);
+            } catch (...) {
+                abort();
+                throw;
+            }
+        }
+
         void stage_replay_anchor(std::optional<mapped::ReplayAnchor> anchor) {
             require_open();
             space_->stage_replay_anchor(anchor);
@@ -928,6 +958,9 @@ class NativeUnitStorage {
                     std::invoke(observe_space, *space_);
                     std::optional<View> retained;
                     auto result = writer_->commit([&](const typename Base::published &candidate) {
+                        if (verify_stream_) {
+                            verify_stream_(candidate.snapshot().checkpoint());
+                        }
                         if (!context_->private_spaces) {
                             // History needs immutable roots, not a fresh set of
                             // segment indexes and mappings for every commit.
@@ -962,8 +995,8 @@ class NativeUnitStorage {
                         presence_.reset();
                         throw NativePublicationFailure(std::current_exception());
                     }
-                    if (!hook_started_ && error.reason() == mapped::Refusal::preparation_required &&
-                        error.segment()) {
+                    if (!verify_stream_ && !hook_started_ &&
+                        error.reason() == mapped::Refusal::preparation_required && error.segment()) {
                         restore(error.segment());
                         continue;
                     }

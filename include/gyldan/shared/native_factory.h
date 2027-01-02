@@ -460,6 +460,13 @@ class NativeFactory {
                 return native_->space();
             }
 
+            template <class Apply> void prepare_stream(Apply &&apply) {
+                use([&] {
+                    native_->prepare_stream(std::forward<Apply>(apply),
+                                            owner_->context.options.transaction_memory_bytes);
+                });
+            }
+
             template <class Hook> View commit(Hook &&before_visible) {
                 return use([&] {
                     struct Completion {

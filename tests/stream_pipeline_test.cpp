@@ -58,7 +58,10 @@ struct Receiver final : es::Receiver<Mark> {
         unsigned count = 0;
         bool published = false;
         explicit Pending(Receiver &target) : receiver(target) {}
-        void publish_storage() override { published = true; }
+        void publish_storage(const BeforeVisible &hook) override {
+            hook();
+            published = true;
+        }
         bool visible() const noexcept override { return published; }
         void install() noexcept override {
             if (published) {
@@ -215,8 +218,7 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
     replay.expected_rows = rows;
     auto ready = replay.prepare(start, *recovered);
     check(replay.installed == 0);
-    ready->publish_storage();
-    ready->install();
+    ready->publish_recovered();
     check(replay.installed == rows);
 }
 // Existing metric identities, ten changed fields each, one call per field.

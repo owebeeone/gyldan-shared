@@ -357,8 +357,8 @@ struct ProbeTraits : m::MappedTraits<f::DiskFolders::folder, ObservedMapping, Pr
     // Fresh fixtures only. Bound the dirty allocation span per segment across
     // all retries, including gaps and padding between payloads.
     struct Span {
-        std::uint64_t first = 0;
-        std::uint64_t end = 0;
+        std::uint64_t first;
+        std::uint64_t end;
     };
     inline static std::array<Span, 128> spans{};
     inline static std::uint64_t allocated = 0;
@@ -391,6 +391,52 @@ struct ProbeTraits : m::MappedTraits<f::DiskFolders::folder, ObservedMapping, Pr
         repeated_bytes += operation.key.size() + operation.value.size();
     }
 };
+
+void prepared_rollover() {
+    Fixture fixture;
+    s::NativeUnitStorage<ProbeTraits> storage(fixture.folder, specification());
+    auto seed = storage.begin();
+    seed->put(bytes("seed"), bytes("old"));
+    const auto first = seed->commit();
+    for (const auto memory : {b::ByteCount::zero(), b::ByteCount::mebibytes(4)}) {
+        auto writer = storage.begin();
+        ProbeTraits::restores = ProbeTraits::repeats = 0;
+        unsigned passes = 0, hooks = 0;
+        const auto prefix = memory.is_zero() ? "spill" : "ram";
+        writer->prepare_stream([&](auto &target) {
+            ++passes;
+            for (unsigned i = 0; i < 10; ++i) {
+                const auto key = prefix + std::to_string(i);
+                static_cast<void>(target.intern(bytes(key)));
+                target.put(bytes(key), bytes(std::string(48000, 'z') + key));
+            }
+        }, memory);
+        const auto view = writer->commit([&] { ++hooks; });
+        require(passes == 2 && hooks == 1 && !ProbeTraits::restores && !ProbeTraits::repeats,
+                "stream repeated a prefix or invoked another durability hook");
+        for (unsigned i = 0; i < 10; ++i) {
+            const auto key = prefix + std::to_string(i);
+            require(!first.get(bytes(key)) && view.find_intern(bytes(key)) &&
+                        text(*view.get(bytes(key))) == std::string(48000, 'z') + key,
+                    "prepared application changed a value or damaged an older view");
+        }
+        require(text(*view.get(bytes("seed"))) == "old", "lost old value");
+    }
+    auto mismatch = storage.begin();
+    unsigned passes = 0, hooks = 0;
+    bool refused = false;
+    try {
+        mismatch->prepare_stream([&](auto &target) {
+            target.put(bytes("new"), bytes(++passes == 1 ? "a" : "b"));
+        });
+        mismatch->commit([&] { ++hooks; });
+    } catch (const b::Damaged &) {
+        refused = true;
+    }
+    mismatch->abort();
+    require(refused && !hooks && !storage.latest().get(bytes("new")),
+            "divergent physical projection reached durability");
+}
 
 void measure_rollover() {
     for (const bool hot : {false, true}) {
@@ -1061,6 +1107,7 @@ int main() {
         abandoned_candidates_do_not_poison_shared_reader_indexes();
         rollback_reuses_allocations_without_stale_bytes();
         independent_unit_authority_and_capacity_retry();
+        prepared_rollover();
         measure_rollover();
         operation_log_replays_in_order_across_growth();
         replay_identity_mismatch_closes_the_writer();

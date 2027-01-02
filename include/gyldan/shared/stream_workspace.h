@@ -208,6 +208,14 @@ template <files::File File> struct Provider {
         return std::make_unique<Cells>(pin, std::move(charge), root, tagged(table, prefix));
     }
 
+    static core::Record operation_at(const Pin &pin, const Root &root,
+                                     core::OperationNumber number) {
+        auto traversal_charge = pin->pool.cache(pin->cursor_budget());
+        const auto row = root.find(operation_key(number)).value();
+        auto item = pin->pool.cache(pin->pool.window() + row.size());
+        return core::Record::decode(materialize(row));
+    }
+
     struct Operations final : es::Sequence<Operation> {
         Pin pin;
         Root root;
@@ -270,6 +278,10 @@ template <files::File File> struct Provider {
             return records;
         }
 
+        core::Record operation(core::OperationNumber number) const override {
+            return operation_at(records.pin, records.root, number);
+        }
+
         std::optional<base::Bytes> find(es::Table table, base::ByteView key) const override {
             return lookup(records.pin, records.root, table, key);
         }
@@ -317,6 +329,10 @@ template <files::File File> struct Provider {
 
         Root image() const {
             return sealed ? sealed->records.root : candidate.snapshot();
+        }
+
+        core::Record operation(core::OperationNumber number) const override {
+            return operation_at(pin, image(), number);
         }
 
         std::optional<base::Bytes> find(es::Table table, base::ByteView key) const override {
