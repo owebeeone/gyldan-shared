@@ -40,6 +40,7 @@ template <class Factory> class EngineRecoveryReceiver {
     std::optional<RecoveryAnchor> represented_;
     JournalPublication cursor_;
     core::DecodeLimits limits_;
+    detail::ReplayPaging paging_;
     std::shared_ptr<const detail::StructuralIndex> lifecycle_;
     std::optional<journal::TransactionId> represented_input_;
     std::optional<journal::TransactionId> last_preflight_;
@@ -177,11 +178,12 @@ template <class Factory> class EngineRecoveryReceiver {
         typename Database::ReplayMode mode,
         typename Database::ChildReplayPolicy children = Database::ChildReplayPolicy::adoption_only,
         core::DecodeLimits limits = {},
-        std::shared_ptr<const detail::StructuralIndex> lifecycle = {})
+        std::shared_ptr<const detail::StructuralIndex> lifecycle = {},
+        detail::ReplayPaging paging = {})
         : storage_(std::move(storage)), captured_(std::move(captured)), unit_(unit),
           database_(database.uuid()), mode_(mode),
           receiver_(std::move(database), NativeMarkEncoding{}, mode, children),
-          cursor_(std::move(initial)), limits_(limits),
+          cursor_(std::move(initial)), limits_(limits), paging_(std::move(paging)),
           lifecycle_(std::move(lifecycle)) {
         if (!captured_.empty()) {
             descriptor_ = engine::UnitMetadata<Storage>::require(captured_);
@@ -242,7 +244,7 @@ template <class Factory> class EngineRecoveryReceiver {
         }
         verify_current(*represented_);
         const auto plan = decode_effects(transaction, transaction.records, unit_,
-                                         {represented_->before, represented_->previous}, limits_);
+                                         {represented_->before, represented_->previous}, limits_, paging_);
         const auto &header = plan.header();
         if (header.change.value_or(header.after_change) != descriptor_->change) {
             mismatch();
@@ -251,7 +253,7 @@ template <class Factory> class EngineRecoveryReceiver {
     }
 
     void validate_dependencies(const auto &transaction) {
-        const auto plan = decode_effects(transaction, transaction.records, unit_, cursor_, limits_);
+        const auto plan = decode_effects(transaction, transaction.records, unit_, cursor_, limits_, paging_);
         const auto &header = plan.header();
         try {
             // Engine enumerates dependencies; the witness authorizes only
@@ -279,7 +281,7 @@ template <class Factory> class EngineRecoveryReceiver {
     Candidate prepare(const auto &transaction,
                       const RecoveryAnchor &anchor) {
         return {decode_effects(transaction, transaction.records, unit_,
-                               {anchor.before, anchor.previous}, limits_),
+                               {anchor.before, anchor.previous}, limits_, paging_),
                 anchor, recovery_view(storage_), {}, false, false};
     }
 

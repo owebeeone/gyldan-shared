@@ -1197,7 +1197,10 @@ void changed_boot_retains_sealed_files_and_installs_live_physical_control(
                                          plain.options,
                                          Watch{fence},
                                          {}};
+        context.options.transaction_memory_bytes = b::ByteCount::zero();
         exercise.template operator()<Driver>(context);
+        require(fence->scratch_files.load() > 0,
+                "zero threshold did not page the native replay directory");
         require(!fence->lifecycle && fence->lifecycle_reads > 0,
                 "missing independent lifecycle scan");
         require(fence->blocked.load(std::memory_order_relaxed) == 0,

@@ -477,6 +477,13 @@ class NativeOpen {
             }
         }
 
+        detail::ReplayPaging replay_paging() const {
+            if (context.access == Access::read_only) {
+                return {};
+            }
+            return detail::replay_paging(context.folder, context.options.transaction_memory_bytes);
+        }
+
         NativeReplayInput<File> replay_input(const DiscoverySelection<Folder> &selection,
                                              UnitId unit, JournalRescan *rescan) {
             auto known = selection.journal_chain(unit).front().journal;
@@ -484,7 +491,7 @@ class NativeOpen {
             auto file = ObservedJournalReopen{context.folder, known, rescan}.open(
                 files::FileAccess::read_only);
             return {std::move(known), std::move(file), context.options.replay_decode_limits,
-                    context.options.journal_pending_limits};
+                    context.options.journal_pending_limits, replay_paging()};
         }
 
         auto source(const catalog::KnownFile &known, const std::shared_ptr<Proof> &proof,
@@ -583,7 +590,7 @@ class NativeOpen {
                     inspect_lifecycle()->require_control(transaction.commit_body);
                 } else {
                     static_cast<void>(decode_effects(transaction, records, known.header.unit, cursor,
-                                                    context.options.replay_decode_limits));
+                                                    context.options.replay_decode_limits, replay_paging()));
                 }
                 if (!repair_seed && saved && cursor.before == saved->before) {
                     if (cursor.previous != saved->previous || transaction.id != saved->own) {
@@ -1340,7 +1347,7 @@ class NativeOpen {
                               {saved ? saved->before : input.beginning_position(),
                                saved ? saved->previous : std::nullopt},
                               mode, Engine::ChildReplayPolicy::adoption_only,
-                              context.options.replay_decode_limits, inspect_lifecycle());
+                              context.options.replay_decode_limits, inspect_lifecycle(), replay_paging());
             ObservedReceiver observed{*this, unit, receiver};
             const auto recovered = catch_up(input, saved, observed);
             static_cast<void>(receiver.finish());
@@ -1813,12 +1820,12 @@ class NativeOpen {
                 };
                 const auto lookup = [folder = context.folder, selection = fresh.selection,
                                      limits = context.options.replay_decode_limits,
-                                     pending_limits](UnitId wanted) mutable {
+                                     paging = replay_paging(), pending_limits](UnitId wanted) mutable {
                     auto required = selection.journal_chain(wanted);
                     auto journal = required.front().journal;
                     auto file = folder.open(journal.name, {files::FileAccess::read_only});
                     return NativeReplayInput<File>{std::move(journal), std::move(file), limits,
-                                                   pending_limits};
+                                                   pending_limits, paging};
                 };
                 const std::array requested{unit};
                 NativeReplayPlan plan(context.root,
@@ -1960,12 +1967,12 @@ class NativeOpen {
             const auto pending_limits = context.options.journal_pending_limits;
             const auto lookup = [folder = context.folder, selected,
                                  limits = context.options.replay_decode_limits,
-                                 pending_limits](UnitId unit) mutable {
+                                 paging = replay_paging(), pending_limits](UnitId unit) mutable {
                 auto chain = selected.journal_chain(unit);
                 auto journal = chain.front().journal;
                 auto file = folder.open(journal.name, {files::FileAccess::read_only});
                 return NativeReplayInput<File>{std::move(journal), std::move(file), limits,
-                                               pending_limits};
+                                               pending_limits, paging};
             };
             auto receiver = std::make_shared<RawReceiver>(
                 Engine(context.database.uuid(), *factory), NativeMarkEncoding{},

@@ -16,6 +16,7 @@ struct State {
     b::ByteOffset first = b::ByteOffset::zero();
     b::ByteOffset last = b::ByteOffset::zero();
     std::atomic<unsigned> blocked{0};
+    std::atomic<unsigned> scratch_files{0};
     std::atomic<unsigned> lifecycle_reads{0};
     std::atomic<bool> lifecycle{false};
 };
@@ -71,6 +72,9 @@ class Folder : public f::DiskFolder {
 
     template <class Prepare>
     auto with_temporary_file(const f::FileName &target, Prepare &&prepare) {
+        if (fence_ && target.native() == "txn-scratch") {
+            fence_->scratch_files.fetch_add(1);
+        }
         return f::DiskFolder::with_temporary_file(target, [&](f::DiskFile &source) {
             File wrapped(source.pin(), fence_);
             return std::invoke(prepare, wrapped);

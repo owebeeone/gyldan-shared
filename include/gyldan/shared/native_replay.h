@@ -15,6 +15,7 @@
 #include <gyldan/engine/replay.h>
 #include <gyldan/journal/reader.h>
 #include <gyldan/shared/journal_adapter.h>
+#include <gyldan/shared/replay_directory.h>
 #include <gyldan/shared/structural_index.h>
 
 namespace gyldan::shared {
@@ -167,22 +168,32 @@ using NativeReplayEffects = engine::ReplayEffects<NativeReplayTraits>;
 template <class Records>
 NativeReplayEffects decode_effects(const journal::CommitSummary &transaction,
                                    const Records &records, UnitId owner,
-                                   JournalPublication before, const core::DecodeLimits &limits) {
+                                   JournalPublication before, const core::DecodeLimits &limits,
+                                   const detail::ReplayPaging &paging = {}) {
     bool decoding_commit = true;
     try {
         auto body = core::decode_commit(transaction.commit_body, limits);
         decoding_commit = false;
         auto at = base::ByteOffset::zero();
         std::optional<NativeReplayEffects::Backing> backing;
+        std::shared_ptr<detail::NativeDirectory> directory;
         if constexpr (requires { records.index(); }) {
             if (!body.wire().decisions.empty()) {
                 const auto index = records.index();
                 using Window = typename std::remove_reference_t<decltype(*index)>::Window;
-                backing.emplace(NativeReplayEffects::Backing{
-                    [index, &at](const core::Record &record) { index->keep(at, record.encoded()); },
-                    [index, limits, window = Window{}](std::size_t ordinal) mutable {
-                        return core::decode_record(index->read(ordinal, window), limits);
-                    }});
+                if (paging) {
+                    directory = paging();
+                    directory->load = [index, limits, window = Window{}](
+                                          base::ByteOffset offset, std::uint32_t size) mutable {
+                        return core::decode_record(index->read_at(offset, size, window), limits);
+                    };
+                } else {
+                    backing.emplace(NativeReplayEffects::Backing{
+                        [index, &at](const core::Record &record) { index->keep(at, record.encoded()); },
+                        [index, limits, window = Window{}](std::size_t ordinal) mutable {
+                            return core::decode_record(index->read(ordinal, window), limits);
+                        }});
+                }
             }
         }
         const auto source = [&](auto next) {
@@ -194,11 +205,14 @@ NativeReplayEffects decode_effects(const journal::CommitSummary &transaction,
                     first = false;
                 }
                 at = position;
+                if (directory) {
+                    directory->at = position;
+                }
                 next(record);
             });
         };
         return NativeReplayEffects::read(owner.uuid(), transaction.id.uuid(), std::move(before),
-                                         std::move(body), source, std::move(backing));
+                                         std::move(body), source, std::move(backing), directory);
     } catch (const core::DecodeBudgetExceeded &error) {
         throw JournalDecodeRefused(error, decoding_commit, owner, transaction.id.uuid(),
                                    transaction.end);
@@ -242,6 +256,7 @@ template <files::File File> class NativeReplayStream {
     JournalPublication initial_;
     std::shared_ptr<const detail::StructuralIndex> structural_;
     bool main_ = false;
+    detail::ReplayPaging paging_;
     core::DecodeLimits limits_;
 
     NativeReplayStream(Reader reader, UnitId owner, JournalPublication initial,
@@ -255,7 +270,7 @@ template <files::File File> class NativeReplayStream {
                                    const core::DecodeLimits &limits = {},
                                    journal::PendingLimits pending_limits = {},
                                    std::shared_ptr<const detail::StructuralIndex> structural = {},
-                                   bool main = false) {
+                                   bool main = false, detail::ReplayPaging paging = {}) {
         auto reader = start ? Reader::open_from(std::move(file), start->before, pending_limits)
                             : Reader::open(std::move(file), pending_limits);
         constexpr auto encoding = core::NumericCodec::to_external(core::record_encoding_version);
@@ -270,6 +285,7 @@ template <files::File File> class NativeReplayStream {
         NativeReplayStream result(std::move(reader), owner, std::move(initial), limits);
         result.structural_ = std::move(structural);
         result.main_ = main;
+        result.paging_ = std::move(paging);
         return result;
     }
 
@@ -316,7 +332,7 @@ template <files::File File> class NativeReplayStream {
             if (structural_ && main_ && !tx.has_records) {
                 structural_->require_control(tx.commit_body);
             } else {
-                auto change = decode_effects(tx, records, owner_, before, limits_);
+                auto change = decode_effects(tx, records, owner_, before, limits_, paging_);
                 const auto &first = change.opening();
                 const auto kind = first.wire().kind;
                 if (structural_ && (kind == core::RecordKind::Child ||

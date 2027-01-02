@@ -29,9 +29,13 @@ auto db = gyldan::shared::open("./data", gyldan::shared::Access::read_write, opt
 
 The default is 64 MiB. Zero spills immediately. Admission reserves the smaller
 of this allowance and the scratch quota, then allocates pages on demand.
-The threshold includes private indexes. Recovery can retain more than one
-workspace. The setting leaves durable journal writes, process limits and
-the current encoding 5 transaction paths unchanged.
+The threshold includes private indexes. Writable native recovery uses it
+for each pinned replay plan's slot checks, creation lookup and ordered
+journal locations. Pages are allocated on demand and spill to an unnamed
+temporary file in the database folder. Temporary space must be available
+for overflow. Read-only opens do not create scratch. Recovery may hold a
+plan per source unit. The encoding 5 commit decoder, model receiver, live
+writer and durable journal writes have separate storage requirements.
 
 Creation makes `.gyldan` beneath the supplied path and requires Files' durable
 recursive-directory capability. Files now supports this path on local Windows

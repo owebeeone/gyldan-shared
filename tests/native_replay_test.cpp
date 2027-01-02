@@ -258,7 +258,18 @@ struct ReplayProbe {
     }
 };
 
-void indexed_effects_outlive_reader_and_retry_after_io_failure() {
+struct ObservedFolder : f::MemoryFolder {
+    unsigned &opens;
+
+    template <class Action>
+    decltype(auto) with_temporary_file(const f::FileName &name, Action &&action) {
+        ++opens;
+        return f::MemoryFolder::with_temporary_file(name, std::forward<Action>(action));
+    }
+};
+
+void indexed_effects_outlive_reader_and_retry_after_io_failure(
+    std::optional<b::ByteCount> memory = {}) {
     Fixture fixture;
     auto writer = fixture.writer();
     Fixture::root(writer);
@@ -279,12 +290,17 @@ void indexed_effects_outlive_reader_and_retry_after_io_failure() {
     const auto body = core::Commits::make(core::ChangeNumber::first(), zero, decisions, {});
     tx.commit(body.encoded());
     std::optional<s::NativeReplayEffects> retained;
-    fixture.stream().effects([&](auto plan, const auto &) {
+    unsigned opens = 0;
+    auto paging = memory ? s::detail::replay_paging(ObservedFolder{fixture.folder, opens}, *memory)
+                         : s::detail::ReplayPaging{};
+    Fixture::Stream::open(fixture.read_file(), owner(), {}, {}, {}, {}, false, paging)
+        .effects([&](auto plan, const auto &) {
         if (plan.header().transaction == id(201)) {
             retained.emplace(std::move(plan));
         }
     }, false);
     require(retained.has_value(), "missing indexed plan");
+    require(opens == (memory && memory->is_zero() ? 1u : 0u), "wrong replay scratch policy");
     auto file = fixture.read_file();
     file.faults().fail_always(f::IoFault::read, std::make_error_code(std::errc::io_error));
     ReplayProbe probe;
@@ -312,6 +328,44 @@ void indexed_effects_outlive_reader_and_retry_after_io_failure() {
                     core::RecordFields::key(item.key) == core::Key::text(std::to_string(n)),
                 "indexed window lost record ownership or order");
     }
+}
+
+void paged_order() {
+    Fixture fixture;
+    auto writer = fixture.writer();
+    auto tx = writer.begin(attempt(215));
+    const auto zero = core::ChangeNumber::before_first();
+    tx.add(core::encode(core::Records::begin(owner().uuid(),
+                                             core::Version::compose({owner().uuid(), zero}))));
+    const auto set = core::Records::set({id(1), "name", core::Key::none()}, core::Value::null());
+    std::vector<core::ReplayDecision> decisions;
+    auto number = core::OperationNumber::first();
+    for (const auto &row : {core::Records::create(id(1), id(8)), set,
+                            core::Records::create(id(2), id(8)),
+                            core::Records::set_store("name", core::Key::none(), core::Value::null()),
+                            set}) {
+        tx.add(core::encode(row));
+        decisions.push_back({number, decisions.size() == 1 ? core::ReplayEffect::dropped
+                                                           : core::ReplayEffect::effective});
+        number = number.next();
+    }
+    const auto body = core::Commits::make(core::ChangeNumber::first(), zero, decisions,
+                                          {id(2), id(1)});
+    tx.commit(body.encoded());
+    struct Check : ReplayProbe {
+        std::vector<std::uint64_t> order;
+        void apply(Candidate &, const core::Record &, std::optional<core::OperationNumber> n) {
+            order.push_back(core::NumericCodec::to_external(n.value()));
+        }
+    } check;
+    auto paging = s::detail::replay_paging(fixture.folder, b::ByteCount::bytes(17));
+    Fixture::Stream::open(fixture.read_file(), owner(), {}, {}, {}, {}, false, paging)
+        .effects([&](auto plan, const auto &) {
+            plan.apply(check);
+            plan.apply(check);
+        }, false);
+    require(check.order == std::vector<std::uint64_t>{3, 1, 4, 5, 3, 1, 4, 5},
+            "paged replay changed creation rank or retained a dropped record");
 }
 
 void public_engine_plan_pairs_the_native_prior_mark() {
@@ -391,6 +445,10 @@ void decoding_refusals_and_limits() {
         auto stream = fixture.stream();
         refused(s::Refusal::journal_invalid,
                 [&] { stream.for_each([](const auto &, const auto &) {}); });
+        auto paging = s::detail::replay_paging(fixture.folder, b::ByteCount::zero());
+        auto paged = Fixture::Stream::open(fixture.read_file(), owner(), {}, {}, {}, {}, false, paging);
+        refused(s::Refusal::journal_invalid,
+                [&] { paged.effects([](const auto &, const auto &) {}, false); });
     }
     {
         Fixture fixture;
@@ -464,6 +522,9 @@ int main() {
         native_positions_owning_documents_and_child_parent();
         fixed_eof_rescans_and_copied_location();
         indexed_effects_outlive_reader_and_retry_after_io_failure();
+        indexed_effects_outlive_reader_and_retry_after_io_failure(b::ByteCount::zero());
+        indexed_effects_outlive_reader_and_retry_after_io_failure(b::ByteCount::mebibytes(64));
+        paged_order();
         public_engine_plan_pairs_the_native_prior_mark();
         decoding_refusals_and_limits();
         streaming_is_read_only_and_io_is_not_absence();
