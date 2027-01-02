@@ -27,7 +27,7 @@ options.transaction_memory_bytes = gyldan::shared::ByteCount::mebibytes(64);
 auto db = gyldan::shared::open("./data", gyldan::shared::Access::read_write, options);
 ```
 
-The default is 8 MiB. Zero spills immediately. Admission reserves the smaller
+The default is 64 MiB. Zero spills immediately. Admission reserves the smaller
 of this allowance and the scratch quota, then allocates pages on demand.
 The threshold includes private indexes. Recovery can retain more than one
 workspace. The setting leaves durable journal writes, process limits and

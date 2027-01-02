@@ -262,7 +262,7 @@ void session_scratch_limits() {
     options.transaction_memory_bytes = Count::zero();
     auto second = s::open(fixture.place.path, s::Access::read_only, options);
     auto defaults = s::open(fixture.place.path);
-    require(defaults.storage->transaction_memory_bytes() == Count::mebibytes(8),
+    require(defaults.storage->transaction_memory_bytes() == Count::mebibytes(64),
             "custom scratch threshold leaked into another open");
     auto limits = [](const auto &session) {
         return session.storage->transaction_scratch_limits(Count::mebibytes(16), Count::bytes(512));

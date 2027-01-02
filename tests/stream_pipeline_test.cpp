@@ -226,7 +226,7 @@ void metric_updates(files::DiskFolder &folder) {
                                              Count::mebibytes(1), Count::mebibytes(128),
                                              Count::mebibytes(768)});
     shared::Options options;
-    options.transaction_memory_bytes = Count::mebibytes(64);
+    check(options.transaction_memory_bytes == Count::mebibytes(64));
     MemoryOnly memory{folder};
     ss::ScratchVolume volume(Count::mebibytes(512));
     ss::Admission admission(memory, pool, volume,

@@ -3,7 +3,7 @@
 #include <gyldan/base/byte_quantity.h>
 
 namespace gyldan::shared::stream {
-inline constexpr auto default_transaction_memory = base::ByteCount::mebibytes(8);
+inline constexpr auto default_transaction_memory = base::ByteCount::mebibytes(64);
 
 struct ScratchLimits {
     base::ByteCount quota;
