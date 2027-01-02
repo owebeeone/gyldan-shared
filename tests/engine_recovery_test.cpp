@@ -206,7 +206,14 @@ struct Target {
 void fresh_replay_incremental_catch_up_and_healthy_fast_path() {
     fixture_phase = "live bootstrap";
     Live live;
-    live.set("first");
+    live.root.start_transaction();
+    live.root.set_store("payload", core::Key::none(), core::Value::string("first"));
+    for (unsigned i = 0; i < 320; ++i) {
+        const auto key = core::Key::text(std::to_string(i));
+        live.root.set_store("metric", key, core::Value::string("obsolete"));
+        live.root.set_store("metric", key, core::Value::string(std::to_string(i)));
+    }
+    live.root.commit();
     auto child = live.root.create_handle(core::HandleMode::overlay);
     const auto child_id = child.uuid();
     Target target(live.files);
@@ -219,7 +226,8 @@ void fresh_replay_incremental_catch_up_and_healthy_fast_path() {
     auto captured = target.storage->latest();
     Receiver receiver(empty, *target.storage, captured, c::UnitId::from_uuid(fixture_root),
                       {input.beginning_position(), {}}, Database::ReplayMode::fresh,
-                      Database::ChildReplayPolicy::full);
+                      Database::ChildReplayPolicy::full, {}, {},
+                      s::detail::replay_paging(target.files.folder, b::ByteCount::bytes(8193)));
     const auto source_bytes = bytes(target.files, journal(target.files).name);
     fixture_phase = "fresh streaming recovery";
     const auto result = s::catch_up(input, receiver.represented(), receiver);
@@ -233,6 +241,11 @@ void fresh_replay_incremental_catch_up_and_healthy_fast_path() {
     require(root.version().layers().front().change == core::ChangeNumber::first().next() &&
                 root.try_get_store("payload") == core::Value::string("first"),
             "native replay diverged from live Engine model");
+    for (unsigned i = 0; i < 320; ++i) {
+        const auto key = core::Key::text(std::to_string(i));
+        require(root.try_get_store("metric", key) == core::Value::string(std::to_string(i)),
+                "streamed store replay lost an effective write");
+    }
     require(root.find_concept("concept") == core::builtins::concept_id &&
                 root.children().size() == 1,
             "bootstrap or child adoption was not replayed");
@@ -254,7 +267,9 @@ void fresh_replay_incremental_catch_up_and_healthy_fast_path() {
     require(link.has_value(), "recovered publication lacked native anchor");
     Receiver incremental(
         adopted, *target.storage, represented_view, c::UnitId::from_uuid(fixture_root),
-        s::JournalPublication::decode(link->prior), Database::ReplayMode::catch_up);
+        s::JournalPublication::decode(link->prior), Database::ReplayMode::catch_up,
+        Database::ChildReplayPolicy::adoption_only, {}, {},
+        s::detail::replay_paging(target.files.folder, b::ByteCount::zero()));
     fixture_phase = "incremental streaming catch-up";
     const auto advanced = s::catch_up(delta, incremental.represented(), incremental);
     require(advanced.applied == s::AppliedChanges::none().next() && delta.barriers == 1,

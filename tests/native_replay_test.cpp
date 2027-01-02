@@ -295,10 +295,10 @@ void indexed_effects_outlive_reader_and_retry_after_io_failure(
                          : s::detail::ReplayPaging{};
     Fixture::Stream::open(fixture.read_file(), owner(), {}, {}, {}, {}, false, paging)
         .effects([&](auto plan, const auto &) {
-        if (plan.header().transaction == id(201)) {
-            retained.emplace(std::move(plan));
-        }
-    }, false);
+            if (plan.header().transaction == id(201)) {
+                retained.emplace(std::move(plan));
+            }
+        }, false);
     require(retained.has_value(), "missing indexed plan");
     require(opens == (memory && memory->is_zero() ? 1u : 0u), "wrong replay scratch policy");
     auto file = fixture.read_file();
@@ -328,6 +328,54 @@ void indexed_effects_outlive_reader_and_retry_after_io_failure(
                     core::RecordFields::key(item.key) == core::Key::text(std::to_string(n)),
                 "indexed window lost record ownership or order");
     }
+}
+
+void deferred_store_dispatch(bool receipt) {
+    Fixture fixture;
+    auto writer = fixture.writer();
+    auto tx = writer.begin(attempt(218));
+    const auto zero = core::ChangeNumber::before_first();
+    tx.add(core::encode(core::Records::begin(owner().uuid(),
+                                             core::Version::compose({owner().uuid(), zero}))));
+    tx.add(core::encode(core::Records::set_store(receipt ? "migration_applied" : "metric",
+                                                 core::Key::none(), core::Value::null())));
+    const auto body = core::Commits::make(core::ChangeNumber::first(), zero,
+        {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {});
+    tx.commit(body.encoded());
+    struct Probe : ReplayProbe {
+        using Directory = gyldan::engine::replay_detail::EffectDirectory;
+        std::shared_ptr<const Directory> pinned;
+        unsigned deferred = 0;
+        void defer_stores(Candidate &, std::shared_ptr<const Directory> input) {
+            ++deferred;
+            pinned = std::move(input);
+        }
+        void publish(Candidate &candidate) {
+            if (pinned) {
+                pinned->visit({}, [&](const auto &row, auto number) {
+                    apply(candidate, row, number);
+                });
+                pinned.reset();
+            }
+            ReplayProbe::publish(candidate);
+        }
+    } probe;
+    auto paging = s::detail::replay_paging(fixture.folder, b::ByteCount::zero());
+    Fixture::Stream::open(fixture.read_file(), owner(), {}, {}, {}, {}, false, paging)
+        .effects([&](auto plan, const auto &) {
+            auto file = fixture.read_file();
+            file.faults().fail_always(f::IoFault::read, std::make_error_code(std::errc::io_error));
+            try {
+                plan.apply(probe);
+                throw std::runtime_error("missing store input error");
+            } catch (const f::IoError &) {
+                file.heal();
+            }
+            require(probe.aborts == 1 && probe.publications == 0, "failed store plan published");
+            plan.apply(probe);
+        }, false);
+    require(probe.deferred == (receipt ? 0u : 2u) && probe.effects == 1 && probe.publications == 1,
+            "store dispatch bypassed receipt validation or failed retry");
 }
 
 void paged_order() {
@@ -525,6 +573,8 @@ int main() {
         indexed_effects_outlive_reader_and_retry_after_io_failure(b::ByteCount::zero());
         indexed_effects_outlive_reader_and_retry_after_io_failure(b::ByteCount::mebibytes(64));
         paged_order();
+        deferred_store_dispatch(false);
+        deferred_store_dispatch(true);
         public_engine_plan_pairs_the_native_prior_mark();
         decoding_refusals_and_limits();
         streaming_is_read_only_and_io_is_not_absence();

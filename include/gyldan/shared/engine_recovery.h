@@ -154,6 +154,10 @@ template <class Factory> class EngineRecoveryReceiver {
             owner.receiver_.apply(*candidate.engine, record, operation);
         }
 
+        void defer_stores(Token &, std::shared_ptr<const engine::replay_detail::EffectDirectory> stores) {
+            owner.receiver_.defer_stores(*candidate.engine, std::move(stores));
+        }
+
         void publish(Token &) {
             try {
                 owner.receiver_.publish(*candidate.engine);
