@@ -12,6 +12,7 @@
 #include <gyldan/core/record_codec.h>
 #include <gyldan/journal/types.h>
 #include <gyldan/mapped/types.h>
+#include <gyldan/shared/stream_limits.h>
 
 namespace gyldan::shared {
 using DatabaseId = catalog::DatabaseId;
@@ -49,6 +50,12 @@ struct Options {
     std::optional<base::TreeLayout> default_tree_layout{};
     core::DecodeLimits replay_decode_limits{};
     journal::PendingLimits journal_pending_limits{};
+    // Tail per streamed workspace. Zero spills on the first scratch write.
+    ByteCount transaction_memory_bytes = stream::default_transaction_memory;
+
+    stream::ScratchLimits transaction_scratch_limits(ByteCount quota, ByteCount window) const {
+        return {quota, window, transaction_memory_bytes};
+    }
 };
 
 enum class CreationWarningCode { refs_directory_durability_unconfirmed };

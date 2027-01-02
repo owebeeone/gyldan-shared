@@ -2,6 +2,7 @@
 #pragma once
 #include <gyldan/shared/stream_scratch.h>
 #include <optional>
+#include <bit>
 #include <span>
 
 namespace gyldan::shared::stream {
@@ -117,30 +118,32 @@ template <files::File File> class TransactionIndex {
     };
 
     static Page load(const Range &image, Location node) {
-        if (node.bytes != Count::bytes(page_bytes)) {
+        const auto data = image.read(node.at, node.bytes);
+        if (data.size() < 3) {
             throw std::runtime_error("invalid scratch page length");
         }
-        const auto data = image.read(node.at, node.bytes);
-        std::size_t pos = 0;
-        const auto next = [&] {
+        Page page;
+        page.size = data[0];
+        const auto offsets = data[1], lengths = data[2];
+        if (!page.size || page.size > fanout || offsets > word || lengths > word ||
+            data.size() != 3 + 2 * page.size * (offsets + lengths)) {
+            throw std::runtime_error("invalid scratch page layout");
+        }
+        std::size_t pos = 3;
+        const auto next = [&](std::size_t width) {
             std::uint64_t value = 0;
-            for (std::size_t i = 0; i < word; ++i) {
+            for (std::size_t i = 0; i < width; ++i) {
                 value |= std::uint64_t{data[pos++]} << (8 * i);
             }
             return value;
         };
         const auto location = [&] {
-            const Location item{Offset::at(next()), Count::bytes(next())};
+            const Location item{Offset::at(next(offsets)), Count::bytes(next(lengths))};
             if (item.at + item.bytes > node.at) {
                 throw std::runtime_error("scratch forward reference");
             }
             return item;
         };
-        Page page;
-        page.size = next();
-        if (page.size == 0 || page.size > fanout) {
-            throw std::runtime_error("invalid scratch page count");
-        }
         for (std::size_t i = 0; i < page.size; ++i) {
             page.items[i] = {location(), location()};
         }
@@ -198,20 +201,31 @@ template <files::File File> class TransactionIndex {
 
     Entry store(std::span<const Entry> items) {
         std::array<std::uint8_t, page_bytes> data{};
-        std::size_t pos = 0;
-        const auto put = [&](std::uint64_t value) {
-            for (std::size_t i = 0; i < word; ++i) {
+        // Scratch pages are never persisted across opens. Use the actual
+        // widths of offsets and lengths, including all 64 bits when needed.
+        std::uint64_t offsets = 0, lengths = 0;
+        for (const auto &item : items) {
+            for (const auto loc : {item.key, item.target}) {
+                offsets |= base::NumberAccess::raw(loc.at);
+                lengths |= base::NumberAccess::raw(loc.bytes);
+            }
+        }
+        data[0] = static_cast<std::uint8_t>(items.size());
+        data[1] = static_cast<std::uint8_t>((std::bit_width(offsets) + 7) / 8);
+        data[2] = static_cast<std::uint8_t>((std::bit_width(lengths) + 7) / 8);
+        std::size_t pos = 3;
+        const auto put = [&](std::uint64_t value, std::size_t width) {
+            for (std::size_t i = 0; i < width; ++i) {
                 data[pos++] = static_cast<std::uint8_t>(value >> (8 * i));
             }
         };
-        put(items.size());
         for (const auto &item : items) {
             for (const auto loc : {item.key, item.target}) {
-                put(base::NumberAccess::raw(loc.at));
-                put(base::NumberAccess::raw(loc.bytes));
+                put(base::NumberAccess::raw(loc.at), data[1]);
+                put(base::NumberAccess::raw(loc.bytes), data[2]);
             }
         }
-        return {items.front().key, append(data)};
+        return {items.front().key, append(base::ByteView(data).first(pos))};
     }
 
     Split update(const Range &image, Root current, base::ByteView key, Entry replacement) {

@@ -376,6 +376,7 @@ template <DatabaseTraits Traits = DiskTraits> class Database {
         if (writable) {
             supported.unused_handles = std::move(unused);
         }
+        supported.transaction_memory_bytes = options.transaction_memory_bytes;
         supported.delete_handle = std::move(remove);
         supported.handle_state = std::move(state);
         supported.pending_deletions = std::move(pending);

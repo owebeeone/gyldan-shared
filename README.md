@@ -18,6 +18,21 @@ auto reader = gyldan::shared::open("./data", gyldan::shared::Access::read_only);
 auto value = reader.storage->get_handle("main").try_get_store("message");
 ```
 
+Pass `Options` to create or open to set the per-workspace streamed scratch
+threshold. Each session chooses its own value. For example, to use 64 MiB,
+
+```cpp
+gyldan::shared::Options options;
+options.transaction_memory_bytes = gyldan::shared::ByteCount::mebibytes(64);
+auto db = gyldan::shared::open("./data", gyldan::shared::Access::read_write, options);
+```
+
+The default is 8 MiB. Zero spills immediately. Admission reserves the smaller
+of this allowance and the scratch quota, then allocates pages on demand.
+The threshold includes private indexes. Recovery can retain more than one
+workspace. The setting leaves durable journal writes, process limits and
+the current encoding 5 transaction paths unchanged.
+
 Creation makes `.gyldan` beneath the supplied path and requires Files' durable
 recursive-directory capability. Files now supports this path on local Windows
 NTFS with ordinary directory write permissions. ReFS and unqualified Windows

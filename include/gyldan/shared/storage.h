@@ -79,6 +79,7 @@ class Storage {
         std::function<std::vector<Uuid>()> unused_handles{};
         std::shared_ptr<void> reconciliation{};
         std::function<std::vector<HandleRelationship>()> relationships{};
+        ByteCount transaction_memory_bytes = stream::default_transaction_memory;
     };
 
   private:
@@ -147,6 +148,15 @@ class Storage {
         : services_(std::make_shared<const Services>(std::move(services))),
           core_(std::make_unique<core::Storage>(
               std::make_shared<Provider>(std::move(engine), services_))) {}
+
+    ByteCount transaction_memory_bytes() const {
+        require_owner();
+        return services_->transaction_memory_bytes;
+    }
+
+    stream::ScratchLimits transaction_scratch_limits(ByteCount quota, ByteCount window) const {
+        return {quota, window, transaction_memory_bytes()};
+    }
 
     Storage(const Storage &) = delete;
     Storage &operator=(const Storage &) = delete;

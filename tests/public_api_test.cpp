@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <thread>
 #include <gyldan/shared/shared.h>
+#include <gyldan/shared/stream_scratch.h>
 
 namespace {
 namespace s = gyldan::shared;
@@ -250,6 +251,30 @@ void read_only_open_needs_the_lock_file_a_writable_session_makes() {
     require(opened.storage->get_handle("main").get(fixture.item, "payload") ==
                 core::Value::string("second"),
             "readonly open after a writable session read the wrong value");
+}
+
+void session_scratch_limits() {
+    Fixture fixture;
+    using Count = s::ByteCount;
+    s::Options options;
+    options.transaction_memory_bytes = Count::bytes(1001);
+    auto first = s::open(fixture.place.path, s::Access::read_write, options);
+    options.transaction_memory_bytes = Count::zero();
+    auto second = s::open(fixture.place.path, s::Access::read_only, options);
+    auto defaults = s::open(fixture.place.path);
+    require(defaults.storage->transaction_memory_bytes() == Count::mebibytes(8),
+            "custom scratch threshold leaked into another open");
+    auto limits = [](const auto &session) {
+        return session.storage->transaction_scratch_limits(Count::mebibytes(16), Count::bytes(512));
+    };
+    require(limits(second).memory.is_zero(), "read-only session ignored zero threshold");
+    auto scratch = s::stream::private_scratch(fixture.folder, limits(first));
+    const b::Bytes row(1001, 7);
+    auto saved = scratch.append(row);
+    require(scratch.allocated_memory() == Count::bytes(1001), "wrong session scratch tail");
+    scratch.append(row);
+    require(saved.read(b::ByteOffset::zero(), Count::bytes(1)) == b::Bytes{7},
+            "old range unavailable after spill");
 }
 
 void public_pending_journal_limits_apply_to_outcomes_and_writes() {
@@ -656,6 +681,7 @@ int main() {
          read_only_public_model_query_history_and_native_outcomes},
         {"readonly open needs the open-lock file",
          read_only_open_needs_the_lock_file_a_writable_session_makes},
+        {"session scratch limits", session_scratch_limits},
         {"public journal pending limits", public_pending_journal_limits_apply_to_outcomes_and_writes},
         {"writer exclusion/live snapshots",
          independent_open_writers_live_refresh_and_fixed_snapshots},

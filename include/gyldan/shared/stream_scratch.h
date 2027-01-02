@@ -9,20 +9,11 @@
 #include <mutex>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #include <gyldan/files/files.h>
+#include <gyldan/shared/stream_limits.h>
 
 namespace gyldan::shared::stream {
-
-struct ScratchLimits {
-    base::ByteCount quota;
-    base::ByteCount window;
-    // Scratch bytes, including copy-on-write index pages, not user payload.
-    base::ByteCount memory = base::ByteCount::mebibytes(1);
-
-    base::ByteCount resident() const noexcept {
-        return std::min(memory, quota);
-    }
-};
 
 struct ScratchFull : std::runtime_error {
     ScratchFull() : std::runtime_error("transaction scratch quota exceeded") {}
@@ -38,7 +29,10 @@ template <files::File File> class Scratch {
         ScratchLimits limits;
         std::function<File()> create;
         std::optional<File> file;
-        std::unique_ptr<std::uint8_t[]> memory;
+        // Admission reserves the maximum. Allocate only the pages actually
+        // reached, without copying a growing contiguous tail on each resize.
+        static constexpr std::size_t page_size = 64 * 1024;
+        std::vector<std::unique_ptr<std::uint8_t[]>> memory;
         mutable std::mutex pages;
         const std::size_t capacity;
         Offset on_disk = Offset::zero();
@@ -50,9 +44,20 @@ template <files::File File> class Scratch {
             if (limits.window.is_zero() || limits.quota.is_zero()) {
                 throw std::invalid_argument("expected positive scratch limits");
             }
-            if (!limits.resident().is_zero()) {
-                memory = std::make_unique_for_overwrite<std::uint8_t[]>(
-                    base::NumberAccess::raw(limits.resident()));
+        }
+
+        std::size_t contiguous(std::size_t at) const noexcept {
+            return std::min(capacity - at, page_size - at % page_size);
+        }
+
+        auto data(std::size_t at) const noexcept {
+            return memory[at / page_size].get() + at % page_size;
+        }
+
+        void ensure_page(std::size_t at) {
+            while (memory.size() <= at / page_size) {
+                memory.push_back(std::make_unique_for_overwrite<std::uint8_t[]>(
+                    contiguous(memory.size() * page_size)));
             }
         }
 
@@ -73,8 +78,8 @@ template <files::File File> class Scratch {
             auto left = base::NumberAccess::raw(count) - bytes.size();
             while (left) {
                 const auto offset = base::NumberAccess::raw(at) % capacity;
-                const auto n = std::min<std::size_t>(left, capacity - offset);
-                base::append(bytes, base::ByteView(memory.get() + offset, n));
+                const auto n = std::min<std::size_t>(left, contiguous(offset));
+                base::append(bytes, base::ByteView(data(offset), n));
                 at = at + Count::bytes(n);
                 left -= n;
             }
@@ -112,12 +117,13 @@ template <files::File File> class Scratch {
                     input = input.subspan(n);
                 } else if (used == capacity) {
                     const auto first = base::NumberAccess::raw(on_disk) % capacity;
-                    spill(base::ByteView(memory.get() + first,
-                        std::min<std::size_t>(window, capacity - first)));
+                    spill(base::ByteView(data(first),
+                        std::min<std::size_t>(window, contiguous(first))));
                 } else {
                     const auto offset = base::NumberAccess::raw(cursor) % capacity;
-                    const auto n = std::min({input.size(), capacity - offset, capacity - used});
-                    std::copy_n(input.begin(), n, memory.get() + offset);
+                    const auto n = std::min({input.size(), contiguous(offset), capacity - used});
+                    ensure_page(offset);
+                    std::copy_n(input.begin(), n, data(offset));
                     cursor = cursor + Count::bytes(n);
                     input = input.subspan(n);
                 }
@@ -176,6 +182,11 @@ template <files::File File> class Scratch {
 
     Offset end() const noexcept {
         return store_->end;
+    }
+
+    Count allocated_memory() const {
+        std::lock_guard lock(store_->pages);
+        return Count::bytes(std::min(store_->capacity, store_->memory.size() * Store::page_size));
     }
 
     Count window() const noexcept {

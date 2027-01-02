@@ -1,4 +1,5 @@
 #include <gyldan/shared/stream_pipeline.h>
+#include <gyldan/shared/types.h>
 #include <gyldan/shared/stream_attempt.h>
 #include <gyldan/core/transaction_stream_legacy.h>
 #include <gyldan/shared/stream_workspace.h>
@@ -148,8 +149,13 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
     }
     const auto outcome = *selected;
     ss::ScratchVolume volume(Count::mebibytes(256));
+    shared::Options options;
+    if (rows > 16) {
+        options.transaction_memory_bytes = Count::bytes(65539);
+    }
     ss::Admission admission(scratch, pool, volume,
-                            ss::ScratchLimits{Count::mebibytes(64), Count::kibibytes(4)});
+                            options.transaction_scratch_limits(Count::mebibytes(64),
+                                                               Count::kibibytes(4)));
     shared::candidate::test::Fixture fixture(folder);
     const auto owner = fixture.header.unit.uuid(), id = fixture.ids.next();
     const auto after = core::ChangeNumber::before_first();
@@ -213,6 +219,66 @@ void exercise(files::DiskFolders::folder &folder, std::optional<engine::Durabili
     ready->install();
     check(replay.installed == rows);
 }
+// Existing metric identities, ten changed fields each, one call per field.
+// Deny temporary files during live staging, physical capture and resolution.
+void metric_updates(files::DiskFolder &folder) {
+    auto &pool = ss::ProcessBudget::process({Count::mebibytes(2048), Count::mebibytes(64),
+                                             Count::mebibytes(1), Count::mebibytes(128),
+                                             Count::mebibytes(768)});
+    shared::Options options;
+    options.transaction_memory_bytes = Count::mebibytes(64);
+    MemoryOnly memory{folder};
+    ss::ScratchVolume volume(Count::mebibytes(512));
+    ss::Admission admission(memory, pool, volume,
+                            options.transaction_scratch_limits(Count::mebibytes(192),
+                                                               Count::kibibytes(64)));
+    shared::candidate::test::Fixture fixture(folder);
+    const auto owner = fixture.header.unit.uuid(), id = fixture.ids.next();
+    const auto after = core::ChangeNumber::before_first();
+    const auto opening = core::Records::begin(owner, core::Version::compose({owner, after}));
+    const auto before = fixture.file().length();
+    std::size_t encoded = 0;
+    {
+        auto workspace = admission.acquire(es::Purpose::writer, owner, id);
+        auto writer = fixture.writer(Count::kibibytes(64));
+        ss::JournalAttempt attempt(writer, owner, id, opening);
+        const auto value = core::Value::integer(core::NumericCodec::integer(12345678));
+        for (unsigned i = 0; i < 4000; ++i) {
+            const auto instance = fixture.ids.next();
+            for (const auto *key : {"cpu", "rss", "shared", "threads", "idle_wakeups",
+                                    "gpu_percent", "gpu_time_ns", "disk_read_bytes",
+                                    "disk_written_bytes", "network_bytes_sent"}) {
+                auto record = core::Records::set({instance, key, core::Key::none()}, value);
+                encoded += record.encoded().size();
+                es::stage_call(*workspace, attempt, false, [&](auto put) { put(record); });
+            }
+        }
+        es::OrdinaryResolver resolver(*workspace, after,
+            [](const auto &, const auto &) { return es::Disposition::effective; });
+        auto frozen = resolver.freeze(owner, id, opening, *workspace->snapshot());
+        check(attempt.make_durable(frozen->commit(), frozen->metadata()).durability ==
+              engine::Durability::confirmed);
+    }
+    check(volume.allocated().is_zero());
+    auto reader = journal::JournalReader<decltype(fixture.file())>::open(fixture.file());
+    unsigned count = 0;
+    const auto scan = reader.for_each_record_stream([&](const auto &summary, const auto &range) {
+        auto captured = ss::capture_change(admission, owner, summary, range);
+        auto workspace = admission.acquire(es::Purpose::recovery, owner, id);
+        es::WorkspaceReplayResolver resolver(captured, [](const auto &) {});
+        auto recovered = resolver.validate(*captured, *workspace);
+        auto cursor = recovered->effects().open();
+        recovered.reset();
+        while (auto row = cursor->next()) {
+            ++count;
+            check(core::NumericCodec::to_external(row->number) == count);
+        }
+    });
+    check(scan.end == journal::JournalEnd::clean && count == 40000 && volume.allocated().is_zero());
+    std::cout << count << " metric updates, " << encoded << " encoded bytes, "
+              << base::NumberAccess::raw(fixture.file().length()) - base::NumberAccess::raw(before)
+              << " journal bytes" << std::endl;
+}
 } // namespace
 
 int main() {
@@ -235,6 +301,10 @@ int main() {
                     auto small_dir = folders.open(files::FolderPath::from_native(small));
                     MemoryOnly memory{small_dir};
                     exercise(small_dir, outcome, memory, 16);
+                    const auto metrics = path / "metrics";
+                    check(std::filesystem::create_directory(metrics));
+                    auto metric_dir = folders.open(files::FolderPath::from_native(metrics));
+                    metric_updates(metric_dir);
                 }
                 exercise(folder, outcome, folder, 260);
             }

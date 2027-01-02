@@ -85,7 +85,41 @@ void spill(files::DiskFolder &folder, ss::ProcessBudget &pool, core::Uuid owner,
             check(all == expected);
         }
     }
-    ss::ScratchVolume volume(limits.quota);
+    {
+        opens = 0;
+        const ss::ScratchLimits paged{limits.quota, Count::kibibytes(128), Count::bytes(131077)};
+        auto scratch = ss::private_scratch(observed, paged);
+        check(scratch.allocated_memory().is_zero());
+        scratch.append(a);
+        check(scratch.allocated_memory() == Count::kibibytes(64));
+        base::Bytes expected = a;
+        for (auto n : {130077u, 1u, 131076u, 400000u}) {
+            base::Bytes chunk(n, static_cast<std::uint8_t>(n));
+            scratch.append(chunk);
+            base::append(expected, chunk);
+            check(opens == (expected.size() > 131077 ? 1u : 0u));
+            check(scratch.allocated_memory() == paged.memory);
+            base::Bytes all;
+            scratch.range(Offset::zero(), Count::bytes(expected.size())).visit(
+                [&](auto part) { base::append(all, part); });
+            check(all == expected);
+        }
+    }
+    ss::ScratchVolume volume(Count::mebibytes(32));
+    for (unsigned mib : {1u, 8u}) {
+        opens = 0;
+        ss::Admission probe(observed, pool, volume,
+                            {Count::mebibytes(32), limits.window, Count::mebibytes(mib)});
+        auto workspace = probe.acquire(es::Purpose::writer, owner, id);
+        auto batch = workspace->begin();
+        unsigned n = 0;
+        while (!opens && n < 8192) {
+            batch->put(es::Table::slots, base::Bytes{static_cast<std::uint8_t>(n >> 8),
+                                                       static_cast<std::uint8_t>(n)}, a);
+            ++n;
+        }
+        std::cout << mib << " MiB first spill at 1000-byte slot " << n << std::endl;
+    }
     // Compare identical admitted batches. Report wall time without a timing gate.
     for (const bool memory : {true, false}) {
         opens = 0;
